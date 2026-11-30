@@ -648,7 +648,26 @@ void heapstat_report(void)
     memcpy(hs_prev, hs_bytes, sizeof hs_prev);
 }
 
+/* MINA_ALLOCSTAT: time in each of the heap's paths (slabs, the mid-size heap, newlib,
+ * calloc's clearing); the [spike] lines give a long update's share of them */
+uint64_t g_al_us[4];
+uint32_t g_al_n[4];
+int g_alstat = -1;
+static uint32_t gmalloc_(uint64_t size);
 uint32_t gmalloc(uint64_t size)
+{
+    if (g_alstat < 0)
+        g_alstat = getenv("MINA_ALLOCSTAT") != NULL;
+    if (!g_alstat)
+        return gmalloc_(size);
+    const uint64_t t0 = slow_now();
+    const uint32_t a = gmalloc_(size);
+    const int k = slab_on && size <= SLAB_MAX ? 0 : mid_on && size <= MID_MAX ? 1 : 2;
+    __atomic_add_fetch(&g_al_us[k], slow_now() - t0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_al_n[k], 1, __ATOMIC_RELAXED);
+    return a;
+}
+static uint32_t gmalloc_(uint64_t size)
 {
     if (size > 0x20000000ull)
         return 0;
@@ -810,6 +829,10 @@ uint32_t gcalloc(uint64_t n, uint64_t size)
     if (a)
         memset(G(a), 0, (size_t)total);
     slow_note("calloc's memset", t0, total);
+    if (g_alstat > 0) {
+        __atomic_add_fetch(&g_al_us[3], slow_now() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_al_n[3], 1, __ATOMIC_RELAXED);
+    }
     return a;
 }
 uint32_t grealloc(uint32_t a, uint64_t size)
@@ -1158,6 +1181,9 @@ static void *heapcheck_thread(void *arg)
     return NULL;
 }
 
+uint64_t g_al_us[4];
+uint32_t g_al_n[4];
+int g_alstat = 0;
 uint32_t gmalloc(uint64_t size)
 {
     uint64_t cap;

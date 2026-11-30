@@ -136,7 +136,10 @@ volatile int g_game_stage; /* the watchdog's view: 2 in Game::FixedUpdate, 1 in 
 extern uint64_t g_spk_io_us[32], g_spk_lock_us[32], g_spk_tex_us[32], g_spk_wait_us[32];
 extern uint32_t g_spk_io_n[32];
 extern char g_spk_io_file[32][64];
-typedef struct { uint64_t t, io, lock, tex, wait; uint32_t n; } Spk;
+typedef struct { uint64_t t, io, lock, tex, wait, al[4]; uint32_t n, aln[4]; } Spk;
+extern uint64_t g_al_us[4];
+extern uint32_t g_al_n[4];
+extern int g_alstat;
 static int spk_on(void)
 {
     static int on = -1;
@@ -153,6 +156,8 @@ static void spk_take(Ctx *c, Spk *k)
     k->lock = g_spk_lock_us[id];
     k->tex = g_spk_tex_us[id];
     k->wait = g_spk_wait_us[id];
+    memcpy(k->al, g_al_us, sizeof k->al);
+    memcpy(k->aln, g_al_n, sizeof k->aln);
 }
 static void spk_check(Ctx *c, const Spk *k, const char *what)
 {
@@ -164,6 +169,11 @@ static void spk_check(Ctx *c, const Spk *k, const char *what)
            "waiting %.1f ms\n", what, dt / 1000.0, (g_spk_io_us[id] - k->io) / 1000.0, g_spk_io_n[id] - k->n,
            g_spk_io_n[id] != k->n ? g_spk_io_file[id] : "-", (g_spk_tex_us[id] - k->tex) / 1000.0,
            (g_spk_lock_us[id] - k->lock) / 1000.0, (g_spk_wait_us[id] - k->wait) / 1000.0);
+    if (g_alstat > 0)
+        rt_log("[spike]   heap (all threads): small %.1f ms (%u), mid %.1f ms (%u), newlib %.1f ms (%u), "
+               "clearing %.1f ms (%u)\n", (g_al_us[0] - k->al[0]) / 1000.0, g_al_n[0] - k->aln[0],
+               (g_al_us[1] - k->al[1]) / 1000.0, g_al_n[1] - k->aln[1], (g_al_us[2] - k->al[2]) / 1000.0,
+               g_al_n[2] - k->aln[2], (g_al_us[3] - k->al[3]) / 1000.0, g_al_n[3] - k->aln[3]);
     void rt_profile_spike(uint64_t t0, uint64_t t1);
     rt_profile_spike(k->t, now_us());
 }
