@@ -6407,8 +6407,13 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
                 /* the most called callbacks straight to their natives */
                 if (fn == 0x19a7af0ull)
                     nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(c);
-                else if (fn == 0x19a7b04ull)
-                    nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(c);
+                else if (fn == 0x19a7b04ull) {
+                    /* PostUpdate with nothing to do (no transform asked for, not leaving its
+                     * queue; bit 5 already clear): ~85% of its 700 calls a step */
+                    const uint32_t af = rt_ld32(GP(x0 + 0x1e4));
+                    if (gameanim_uq_off != 0 || (af & 0x0c000030u) != 0)
+                        nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(c);
+                }
                 else if (fn == 0x1981fc4ull)
                     nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(c);
                 else
