@@ -407,6 +407,8 @@ class Func:
         if op in ("logic_imm", "logic_reg") and ins.opc in ("ands", "bics"):
             return ("logic", 64 if ins.sf else 32)
         if op == "fcmp":
+            if ins.ft == 32 and ins.zero:
+                return ("fcmpz", 32)       # single against 0.0: tested on its bits (no VFP compare)
             return ("fcmp", 32 if ins.ft == 32 else 0)     # single: compared as float
         if op in ("ccmp", "fccmp"):
             return ("nzcv", 0)
@@ -662,6 +664,22 @@ class Lower:
             if w == 32:
                 return "cond_holds(flags_add32((uint32_t)fa, (uint32_t)fb), %d)" % c
             return "cond_holds(flags_add64(fa, fb), %d)" % c
+        if kind == "fcmpz":
+            # x against +0.0 on x's bits u (exact: -0 equals 0, NaN unordered); the VFP compare and
+            # its flag transfer (vcmp, vmrs) stall the Vita's core
+            u = "((uint32_t)fa)"
+            eq = "((%s & 0x7fffffffu) == 0)" % u
+            gt = "((int32_t)%s > 0 && %s <= 0x7f800000u)" % (u, u)
+            lt = "(%s > 0x80000000u && %s <= 0xff800000u)" % (u, u)
+            nan = "((%s & 0x7fffffffu) > 0x7f800000u)" % u
+            return {
+                "eq": eq, "ne": "!%s" % eq,
+                "gt": gt, "le": "!%s" % gt,
+                "ge": "(%s || %s)" % (gt, eq), "lt": "!(%s || %s)" % (gt, eq),
+                "mi": lt, "pl": "!%s" % lt, "lo": lt, "hs": "!%s" % lt,
+                "ls": "(%s || %s)" % (lt, eq), "hi": "!(%s || %s)" % (lt, eq),
+                "vs": nan, "vc": "!%s" % nan,
+            }[name]
         if kind == "fcmp":
             a, b = ("ffa", "ffb") if w == 32 else ("fda", "fdb")
             return {
@@ -680,6 +698,11 @@ class Lower:
         """Flag setter: operands into fa/fb (or fda/fdb), nzcv if needed."""
         self.uses_flags = True
         k, w = kind
+        if k == "fcmpz":
+            self.emit("fa = %s;" % a)
+            if ins.addr in self.fn.materialize:
+                self.emit("nzcv = flags_fcmp(u2f((uint32_t)fa), 0.0f);")
+            return
         if k == "fcmp":
             fa_, fb_ = ("ffa", "ffb") if w == 32 else ("fda", "fdb")
             self.emit("%s = %s; %s = %s;" % (fa_, a, fb_, b))
@@ -1879,6 +1902,9 @@ class Lower:
     def i_fcmp(self, ins):
         a = self.F(ins.rn, ins.ft)
         b = "0.0" if ins.zero else self.F(ins.rm, ins.ft)
+        if ins.ft == 32 and ins.zero:
+            self.set_flags(ins, ("fcmpz", 32), "%s.s[0]" % self.V(ins.rn), None)
+            return
         if ins.ft == 32:     # exact as float: no conversions to double
             b = "0.0f" if ins.zero else b
             self.set_flags(ins, ("fcmp", 32), a, b)
