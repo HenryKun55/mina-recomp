@@ -245,7 +245,10 @@ static void rate_frame(uint64_t update_us)
     if (fps >= 60) {
         /* behind: frames with 2 steps while the steps are long (a load's single long
          * step makes frames late too, with short steps around it) */
-        if ((late >= 4 && avg > 10.0) || avg > 15.0) {
+        /* (the console's hub at 10-13 ms dropped with 4 late frames of 30 and tried again a few
+         * seconds later, over and over: each switch a jolt. A late frame now and then at 60 is
+         * smoother than that) */
+        if ((late >= 8 && avg > 11.0) || avg > 14.5) {
             /* a window with a long hitch (a load, a room) says little: soon again; else the
              * wait doubles while tries fail (a failed try is half a second of 2-step frames) */
             /* (the window's average without its worst frame: a hitch on top of steps that

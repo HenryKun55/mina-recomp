@@ -1258,8 +1258,13 @@ static uint32_t used_len(uint32_t a, uint32_t len)
     const uint8_t *m = G(a);
     uint32_t last = 0;          /* end of the last 256-byte block with data */
     uint32_t i = 0;
+    /* every 32-byte line asked for 1 KiB ahead (the console read this memory at ~125 MB/s, a cache
+     * miss at a time: 10 ms a buffer with one prefetch per 256 bytes) */
+    for (uint32_t k = 0; k < 1024 && k < len; k += 32)
+        __builtin_prefetch(m + k);
     for (; i + 256 <= len; i += 256) {
-        __builtin_prefetch(m + i + 1024);
+        for (int k = 0; k < 256; k += 32)
+            __builtin_prefetch(m + i + 1024 + k);
         uint8x16_t acc = vld1q_u8(m + i);
         for (int k = 16; k < 256; k += 16)
             acc = vorrq_u8(acc, vld1q_u8(m + i + k));
