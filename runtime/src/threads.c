@@ -471,7 +471,24 @@ static void imp_pthread_mutex_destroy(Ctx *c)
     memset(G(A0), 0, 16);
     RET(0);
 }
-static void imp_pthread_mutex_lock(Ctx *c) { RET(pthread_mutex_lock(host_mutex((uint32_t)A0, 0))); }
+/* time each thread spent blocked (mutexes taken by another, condition variables, semaphores,
+ * groups, sleeps): the [spike] lines say how much of a long update was waiting */
+uint64_t g_spk_wait_us[32];
+uint64_t a_now(void);
+#define WAIT_T0 const uint64_t wt0_ = a_now()
+#define WAIT_T1 (g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0] += a_now() - wt0_)
+static void imp_pthread_mutex_lock(Ctx *c)
+{
+    pthread_mutex_t *m = host_mutex((uint32_t)A0, 0);
+    if (pthread_mutex_trylock(m) == 0) {
+        RET(0);
+        return;
+    }
+    WAIT_T0;
+    const int r = pthread_mutex_lock(m);
+    WAIT_T1;
+    RET(r);
+}
 static void imp_pthread_mutex_trylock(Ctx *c) { RET(pthread_mutex_trylock(host_mutex((uint32_t)A0, 0))); }
 static void imp_pthread_mutex_unlock(Ctx *c) { RET(pthread_mutex_unlock(host_mutex((uint32_t)A0, 0))); }
 
@@ -507,14 +524,19 @@ static void imp_pthread_cond_signal(Ctx *c) { RET(pthread_cond_signal(host_cond(
 static void imp_pthread_cond_broadcast(Ctx *c) { RET(pthread_cond_broadcast(host_cond((uint32_t)A0))); }
 static void imp_pthread_cond_wait(Ctx *c)
 {
-    RET(pthread_cond_wait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0)));
+    WAIT_T0;
+    const int r = pthread_cond_wait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0));
+    WAIT_T1;
+    RET(r);
 }
 static void imp_pthread_cond_timedwait(Ctx *c)
 {
     struct timespec ts;
     ts.tv_sec = (time_t)rt_ld64(G(A2));
     ts.tv_nsec = (long)rt_ld64(G(A2 + 8));
+    WAIT_T0;
     int r = pthread_cond_timedwait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0), &ts);
+    WAIT_T1;
     RET(r == ETIMEDOUT ? 60 : r);   /* macOS ETIMEDOUT = 60 */
 }
 
@@ -683,7 +705,10 @@ static void imp_dispatch_semaphore_wait(Ctx *c)
     if (on < 0)
         on = getenv("MINA_SEMWHO") != NULL;
     if (!on) {
-        RET(hsem_wait(dobj_host(A0), A1));
+        WAIT_T0;
+        const int r = hsem_wait(dobj_host(A0), A1);
+        WAIT_T1;
+        RET(r);
         return;
     }
     const uint32_t lr = (uint32_t)A0, tid = c->thread_id;      /* the semaphore (the import's caller is not known) */
@@ -879,10 +904,12 @@ static void imp_dispatch_group_async(Ctx *c)
 static void imp_dispatch_group_wait(Ctx *c)
 {
     HGroup *g = dobj_host(A0);
+    WAIT_T0;
     pthread_mutex_lock(&g->m);
     while (g->pending > 0)
         pthread_cond_wait(&g->cv, &g->m);
     pthread_mutex_unlock(&g->m);
+    WAIT_T1;
     RET(0);
 }
 
@@ -899,11 +926,13 @@ static void main_q_init(uint32_t a) { rt_st32(G(a), DOBJ_QUEUE); }
 
 /* ---- misc ------------------------------------------------------------------------- */
 
-static void imp_usleep(Ctx *c) { usleep((useconds_t)A0); RET(0); }
+static void imp_usleep(Ctx *c) { WAIT_T0; usleep((useconds_t)A0); WAIT_T1; RET(0); }
 static void imp_nanosleep(Ctx *c)
 {
     struct timespec ts = { (time_t)rt_ld64(G(A0)), (long)rt_ld64(G(A0 + 8)) };
+    WAIT_T0;
     nanosleep(&ts, NULL);
+    WAIT_T1;
     RET(0);
 }
 static void imp_sched_yield(Ctx *c) { sched_yield(); RET(0); }

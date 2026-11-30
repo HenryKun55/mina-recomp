@@ -7,6 +7,7 @@
  */
 #include <ctype.h>
 #include "metal_gl.h"
+#include <arm_neon.h>
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
@@ -1248,14 +1249,30 @@ static void stage_free(uint32_t a, uint32_t len, uint32_t used)
     }
     gfree(a);
 }
+/* A tile staging buffer has a few KiB written at its start: scanning back from the end, 8
+ * bytes at a time, read the whole 1.25 MiB against the prefetcher (the console: 15 ms of each
+ * give-back, 17 ms a new buffer, 40 in a load and several at a room's change). Forward, 256
+ * bytes a step with NEON, remembering the last block with a nonzero byte; then bytes. */
 static uint32_t used_len(uint32_t a, uint32_t len)
 {
     const uint8_t *m = G(a);
-    while (len >= 8 && rt_ld64((const void *)(m + len - 8)) == 0)
-        len -= 8;
-    while (len && m[len - 1] == 0)
-        len--;
-    return len;
+    uint32_t last = 0;          /* end of the last 256-byte block with data */
+    uint32_t i = 0;
+    for (; i + 256 <= len; i += 256) {
+        __builtin_prefetch(m + i + 1024);
+        uint8x16_t acc = vld1q_u8(m + i);
+        for (int k = 16; k < 256; k += 16)
+            acc = vorrq_u8(acc, vld1q_u8(m + i + k));
+        const uint64x2_t w = vreinterpretq_u64_u8(acc);
+        if (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1))
+            last = i + 256;
+    }
+    for (; i < len; i++)
+        if (m[i])
+            last = i + 1;
+    while (last && m[last - 1] == 0)
+        last--;
+    return last;
 }
 static void buf_dealloc(void *h)
 {

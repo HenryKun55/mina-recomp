@@ -133,10 +133,10 @@ static int g_in_fixed;     /* in Game::FixedUpdate (MINA_RPU_STATS: where the pa
 volatile int g_game_stage; /* the watchdog's view: 2 in Game::FixedUpdate, 1 in Game::Update */
 /* MINA_FPS: a game update longer than 40 ms logs where its time went: files
  * (the last one opened), texture uploads, waiting for the GPU lock */
-extern uint64_t g_spk_io_us[32], g_spk_lock_us[32], g_spk_tex_us[32];
+extern uint64_t g_spk_io_us[32], g_spk_lock_us[32], g_spk_tex_us[32], g_spk_wait_us[32];
 extern uint32_t g_spk_io_n[32];
 extern char g_spk_io_file[32][64];
-typedef struct { uint64_t t, io, lock, tex; uint32_t n; } Spk;
+typedef struct { uint64_t t, io, lock, tex, wait; uint32_t n; } Spk;
 static int spk_on(void)
 {
     static int on = -1;
@@ -152,6 +152,7 @@ static void spk_take(Ctx *c, Spk *k)
     k->n = g_spk_io_n[id];
     k->lock = g_spk_lock_us[id];
     k->tex = g_spk_tex_us[id];
+    k->wait = g_spk_wait_us[id];
 }
 static void spk_check(Ctx *c, const Spk *k, const char *what)
 {
@@ -159,10 +160,10 @@ static void spk_check(Ctx *c, const Spk *k, const char *what)
     if (dt < 40000)
         return;
     const uint32_t id = c->thread_id < 32 ? c->thread_id : 0;
-    rt_log("[spike] %s %.1f ms: files %.1f ms (%u calls, last %s), texture uploads %.1f ms, GPU lock %.1f ms\n", what,
-           dt / 1000.0, (g_spk_io_us[id] - k->io) / 1000.0, g_spk_io_n[id] - k->n,
+    rt_log("[spike] %s %.1f ms: files %.1f ms (%u calls, last %s), texture uploads %.1f ms, GPU lock %.1f ms, "
+           "waiting %.1f ms\n", what, dt / 1000.0, (g_spk_io_us[id] - k->io) / 1000.0, g_spk_io_n[id] - k->n,
            g_spk_io_n[id] != k->n ? g_spk_io_file[id] : "-", (g_spk_tex_us[id] - k->tex) / 1000.0,
-           (g_spk_lock_us[id] - k->lock) / 1000.0);
+           (g_spk_lock_us[id] - k->lock) / 1000.0, (g_spk_wait_us[id] - k->wait) / 1000.0);
     void rt_profile_spike(uint64_t t0, uint64_t t1);
     rt_profile_spike(k->t, now_us());
 }
@@ -6162,6 +6163,8 @@ static uint32_t uq_runs;
 static uint64_t uq_total_us;
 static void uq_note(uint32_t fn, uint64_t us)
 {
+    if (us > 10000)
+        rt_log("[uq] long callback 0x1%08x (level %d): %.1f ms\n", fn - 0x1000000u, uq_depth, us / 1000.0);
     fn |= (uint32_t)(uq_depth > 3 ? 3 : uq_depth) << 30;      /* the nesting level in the top bits */
     uint32_t h = (fn >> 2) * 2654435761u >> 24;
     for (int k = 0; k < 256; k++, h = (h + 1) & 255) {
@@ -7945,6 +7948,33 @@ typedef struct {
     uint8_t idx[PM_COLS];
 } PalMemo;
 static PalMemo pm_slot[PM_SLOTS];
+/* equal / all zero, 16 bytes a step with no early out (equal is the usual case: newlib's
+ * memcmp went a byte at a time, 5% of the hub's world step) */
+static inline int pm_eq(const void *a_, const void *b_, size_t n)
+{
+    const uint8_t *a = a_, *b = b_;
+    uint8x16_t acc = vdupq_n_u8(0);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    const uint64x2_t w = vreinterpretq_u64_u8(acc);
+    uint32_t r = (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1)) != 0;
+    for (; i < n; i++)
+        r |= a[i] ^ b[i];
+    return !r;
+}
+static inline int pm_zero(const uint8_t *a, size_t n)
+{
+    uint8x16_t acc = vdupq_n_u8(0);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        acc = vorrq_u8(acc, vld1q_u8(a + i));
+    const uint64x2_t w = vreinterpretq_u64_u8(acc);
+    uint32_t r = (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1)) != 0;
+    for (; i < n; i++)
+        r |= a[i];
+    return !r;
+}
 static uint32_t pm_use;
 static PalMemo *pm_find(uint32_t comp, int make)
 {
@@ -8119,43 +8149,39 @@ static int pm_signature(Ctx *c, uint8_t *gm_, uint64_t comp, float dt, uint32_t 
 static uint32_t pm_why[8];
 static int pm_same(uint8_t *gm_, const PalMemo *m, const PmState *s, uint64_t comp)
 {
-    if (memcmp(m->hdr, s->hdr, 0x40)) {
+    if (!pm_eq(m->hdr, s->hdr, 0x40)) {
         pm_why[0]++;
         return 0;
     }
-    if (memcmp(m->ghdr, s->ghdr, 0x40) || m->gn != s->gn) {
+    if (!pm_eq(m->ghdr, s->ghdr, 0x40) || m->gn != s->gn) {
         pm_why[1]++;
         return 0;
     }
-    if (memcmp(m->bhdr, s->bhdr, 0x40) || m->n != s->n || m->bn != s->bn) {
+    if (!pm_eq(m->bhdr, s->bhdr, 0x40) || m->n != s->n || m->bn != s->bn) {
         pm_why[2]++;
         return 0;
     }
     const uint64_t P = lp(comp + 0x88);
     if (s->n) {
-        if (memcmp(m->cols, GP(s->ncol), s->n * 4)) {
+        if (!pm_eq(m->cols, GP(s->ncol), s->n * 4)) {
             pm_why[3]++;
             return 0;
         }
-        if (s->idx && memcmp(m->idx, GP(s->idx), s->n)) {
+        if (s->idx && !pm_eq(m->idx, GP(s->idx), s->n)) {
             pm_why[4]++;
             return 0;
         }
         const uint64_t dirty = lp(P + 0x20);
-        if (dirty) {
-            const uint8_t *d = GP(dirty);
-            for (uint32_t i = 0; i < s->n; i++)
-                if (d[i]) {
-                    pm_why[5]++;
-                    return 0;
-                }
+        if (dirty && !pm_zero(GP(dirty), s->n)) {
+            pm_why[5]++;
+            return 0;
         }
     }
-    if (s->gn && memcmp(m->gcols, GP(s->gcol), s->gn * 4)) {
+    if (s->gn && !pm_eq(m->gcols, GP(s->gcol), s->gn * 4)) {
         pm_why[6]++;
         return 0;
     }
-    if (s->bn && memcmp(m->bcols, GP(s->bcol), s->bn * 4))
+    if (s->bn && !pm_eq(m->bcols, GP(s->bcol), s->bn * 4))
         return 0;
     return 1;
 }
@@ -8200,12 +8226,12 @@ static int pm_try(Ctx *c, float dt)
     PalMemo *m = pm_find((uint32_t)comp, 1);
     m->used = ++pm_use;
     PmState s;
-    if (m->valid && !((int)m->nsig == n && !memcmp(m->sig, pm_sig_tmp, n * 4)))
+    if (m->valid && !((int)m->nsig == n && pm_eq(m->sig, pm_sig_tmp, n * 4)))
         pm_why[7]++;
     if (g_calls_on && (pm_use & 0x3fff) == 0)
         rt_log("[pm] not skipped: header %u, global %u, base %u, colors %u, indices %u, dirty %u, global colors %u, signature %u\n",
                pm_why[0], pm_why[1], pm_why[2], pm_why[3], pm_why[4], pm_why[5], pm_why[6], pm_why[7]);
-    if (m->valid && (int)m->nsig == n && !memcmp(m->sig, pm_sig_tmp, n * 4) && pm_state(gm_, comp, &s) &&
+    if (m->valid && (int)m->nsig == n && pm_eq(m->sig, pm_sig_tmp, n * 4) && pm_state(gm_, comp, &s) &&
         pm_same(gm_, m, &s, comp)) {
         const uint64_t P = lp(comp + 0x88);
         rt_st32(GP(P + 0x38), rt_ld32(GP(P + 0x38)) + m->dver);
