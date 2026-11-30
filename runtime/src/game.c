@@ -1872,6 +1872,12 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
             while (i < sizeof mine && mine[i] == ((uint8_t *)G(RP))[i])
                 i++;
             rt_log("[verify] RenderPass::Update differs (%s, first byte %#x)\n", diff == 2 ? "lists" : "pass", (unsigned)i);
+            if (i >= 0xb0 && i < 0x180) {
+                const size_t o = 0xb0 + (i - 0xb0) / 0x18 * 0x18;
+                const uint32_t *a = (const uint32_t *)(mine + o), *b = (const uint32_t *)((uint8_t *)G(RP) + o);
+                rt_log("[verify]   mine %08x %08x %08x %08x %08x %08x\n[verify]   game %08x %08x %08x %08x %08x %08x\n",
+                       a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2], b[3], b[4], b[5]);
+            }
         }
         if ((checked & 0x3ff) == 0)
             rt_log("[verify] RenderPass::Update: %u calls checked, %u differ\n", checked, bad);
@@ -4688,6 +4694,73 @@ static inline int32_t fkey(float f, int *nan)
 #define DCACHE_MAX 2048
 static DefBox dcache[DCACHE_MAX];
 static int dcache_n = -1, dcache_dirty = 1;
+/* the boxes ordered by xlo, the widest's width (in keys): an attacker [k8, k9] can only touch
+ * boxes with k8 - width <= xlo <= k9 (one with a smaller xlo ends before k8), found by bisection
+ * (200 attackers a step against 115 boxes on hub_overworld_south: 11k tests, now a few each).
+ * A box with a NaN (all of the keys' range) touches every attacker. */
+static DefBox dsort[DCACHE_MAX];
+static int32_t dsort_xlo[DCACHE_MAX];
+static int64_t dcache_w;
+static int dcache_all;
+/* sorted from the last order (the boxes come in the pools' order and move little between
+ * builds: insertion sort of a nearly sorted list, linear) */
+static uint16_t dperm[DCACHE_MAX];
+static int dperm_n = -1;
+static void dcache_sort(void)
+{
+    dcache_w = 0;
+    dcache_all = 0;
+    if (dperm_n != dcache_n) {
+        for (int i = 0; i < dcache_n; i++)
+            dperm[i] = (uint16_t)i;
+        dperm_n = dcache_n;
+    }
+    for (int i = 0; i < dcache_n; i++) {
+        const uint16_t pi = dperm[i];
+        const DefBox b = dcache[pi];
+        if (b.xlo == INT32_MIN && b.xhi == INT32_MAX && b.ylo == INT32_MIN && b.yhi == INT32_MAX)
+            dcache_all = 1;
+        const int64_t w = (int64_t)b.xhi - b.xlo;
+        if (w > dcache_w)
+            dcache_w = w;
+        int j = i;
+        while (j > 0 && dsort[j - 1].xlo > b.xlo) {
+            dsort[j] = dsort[j - 1];
+            dperm[j] = dperm[j - 1];
+            j--;
+        }
+        dsort[j] = b;
+        dperm[j] = pi;
+    }
+    for (int i = 0; i < dcache_n; i++)
+        dsort_xlo[i] = dsort[i].xlo;
+}
+/* 1: some box overlaps [k8, k9] x [k11, k10] */
+static inline int dcache_any(int32_t k8, int32_t k9, int32_t k10, int32_t k11)
+{
+    if (dcache_all)
+        return 1;
+    const int64_t lo = (int64_t)k8 - dcache_w;
+    int a = 0, b = dcache_n;
+    while (a < b) {
+        const int m = (a + b) >> 1;
+        if ((int64_t)dsort_xlo[m] < lo)
+            a = m + 1;
+        else
+            b = m;
+    }
+    int any = 0;
+    const int a0 = a;
+    for (; a < dcache_n && dsort_xlo[a] <= k9; a++) {
+        const DefBox *d = &dsort[a];
+        if (k8 > d->xhi || k11 > d->yhi || d->ylo > k10)
+            continue;
+        any = 1;
+        break;
+    }
+    g_calls[22] += (uint32_t)(a - a0);
+    return any;
+}
 static void dcache_build(uint8_t *gm_, uint64_t T, uint64_t B)
 {
     dcache_dirty = 0;
@@ -4797,27 +4870,16 @@ static void process_attack_list(Ctx *c, int dry)
                         if (dcache_dirty) {
                             dcache_build(gm_, T, B);
                             g_calls[20] += dcache_n > 0 ? dcache_n : 0;
+                            if (dcache_n >= 0)
+                                dcache_sort();
                         }
                         if (dcache_n >= 0) {
                             int nan = 0;
                             const int32_t k8 = fkey(s8, &nan), k9 = fkey(s9, &nan), k10 = fkey(s10, &nan),
                                           k11 = fkey(s11, &nan);
                             int any = nan;
-                            if (!any) {
-                                const DefBox *d = dcache, *const de = dcache + dcache_n;
-                                const DefBox *d0 = d;
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC novector
-#endif
-                                for (; d != de; d++) {
-                                    /* (most boxes fail the first test: one load, compare, branch) */
-                                    if (k8 > d->xhi || d->xlo > k9 || k11 > d->yhi || d->ylo > k10)
-                                        continue;
-                                    any = 1;
-                                    break;
-                                }
-                                g_calls[22] += (uint32_t)(d - d0);
-                            }
+                            if (!any)
+                                any = dcache_any(k8, k9, k10, k11);
                             if (!any)
                                 continue;
                             CALLS(21);
