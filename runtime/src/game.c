@@ -61,6 +61,27 @@ static inline void copy_dc(void *dst, const void *src)
         vst1q_u8(d + i + 16, b);
     }
 }
+/* equal, 16 bytes a step with no early out (equal is the usual case where it is used:
+ * newlib's memcmp goes a byte at a time) */
+static inline int mem_eq(const void *a_, const void *b_, size_t n)
+{
+    const uint8_t *a = a_, *b = b_;
+    uint8x16_t acc = vdupq_n_u8(0);
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16)));
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i + 32), vld1q_u8(b + i + 32)));
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i + 48), vld1q_u8(b + i + 48)));
+    }
+    for (; i + 16 <= n; i += 16)
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    const uint64x2_t w = vreinterpretq_u64_u8(acc);
+    uint32_t r = (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1)) != 0;
+    for (; i < n; i++)
+        r |= a[i] ^ b[i];
+    return !r;
+}
 static inline void put_box(void *dst, const float *b)
 {
     float *d = dst;
@@ -1450,11 +1471,44 @@ static void rpu_save(uint8_t *gm_, uint64_t RP, uint32_t in_len)
     m->out_len = len;
     m->rp = (uint32_t)RP;
 }
-static int rpu_restore(uint8_t *gm_, uint64_t RP, uint32_t in_len)
+/* the inputs (in rpu_gather's order) compared where they are with the last run's, without
+ * copying them first: 1 when all are the same */
+static int rpu_match(uint8_t *gm_, uint64_t RP, const RpuMemo *m)
 {
-    RpuMemo *m = rpu_slot(RP);
-    if (m->rp != (uint32_t)RP || m->in_len != in_len || memcmp(m->in, rpu_gbuf, in_len))
-        return 0;
+    const uint8_t *in = m->in, *const end = m->in + m->in_len;
+#define RPM(src, n) do { const uint32_t n_ = (n); if (in + n_ > end || !mem_eq(in, (src), n_)) return 0; in += n_; } while (0)
+    RPM(GP(RP + 0x8), 2);
+    RPM(GP(RP + 0x10), 5 * 8);
+    RPM(GP(RP + 0x128), 0x28);
+    RPM(GP(RP + 0x1f0), 0x50);
+    for (uint32_t v = 0; v < 5; v++) {
+        const uint64_t cam = lp(RP + 0x10 + 8 * v);
+        if (!cam)
+            continue;
+        RPM(GP(cam), 0x80);
+        RPM(GP(cam + 0x10c), 12);
+    }
+    const uint32_t pages = (uint32_t)lp(RP + 0x130), np = (uint32_t)lp(RP + 0x138);
+    for (uint32_t pg = 0; pg < np; pg++) {
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        RPM(&left, 4);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        RPM(&page, 4);
+        uint32_t j = 0;
+        for (; left; j++)
+            if (lp(page + 8 * j))
+                left--;
+        RPM(GP(page), 8 * j);
+        RPM(GP(page + 0x4800), 0x18 * j);
+        RPM(GP(page + 0x6000), 8 * j);
+    }
+#undef RPM
+    return in == end;
+}
+static void rpu_restore_out(uint8_t *gm_, uint64_t RP, const RpuMemo *m)
+{
     const uint8_t *o = m->out;
     for (uint32_t v = 0; v < 5; v++) {
         if (!lp(RP + 0x10 + 8 * v))
@@ -1468,7 +1522,6 @@ static int rpu_restore(uint8_t *gm_, uint64_t RP, uint32_t in_len)
         const uint64_t n64 = n;
         memcpy(GP(RP + 0x1c8 + 8 * v), &n64, 8);
     }
-    return 1;
 }
 static void render_pass_update(Ctx *c)
 {
@@ -1538,10 +1591,15 @@ static void render_pass_update(Ctx *c)
     static int memo_off = -1;
     if (memo_off < 0)
         memo_off = getenv("MINA_NO_RPU_MEMO") != NULL;
-    const uint32_t in_len = memo_off ? 0 : rpu_gather(gm_, RP);
-    if (in_len && rpu_restore(gm_, RP, in_len)) {
-        rpu_hits++;
-        return;
+    uint32_t in_len = 0;
+    if (!memo_off && rpu_known_sort((uint32_t)lp(RP + 0x128))) {
+        const RpuMemo *m = rpu_slot(RP);
+        if (m->rp == (uint32_t)RP && rpu_match(gm_, RP, m)) {
+            rpu_restore_out(gm_, RP, m);
+            rpu_hits++;
+            return;
+        }
+        in_len = rpu_gather(gm_, RP);
     }
     rpu_misses++;
     const uint64_t lists_before = lp(RP + 0x1f0) ^ lp(RP + 0x218) * 3u ^ lp(RP + 0x148) * 7u;
