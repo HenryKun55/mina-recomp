@@ -234,6 +234,13 @@ void metal_vita_init(void)
     rt_log("[shader] cache: %d compiled shaders copied from the VPK (%d errors, in the vpk %d): %s\n", copied,
            seed_errors, in_vpk, cache);
     vglSetShaderCachePath(cache);
+    {
+        int rt_background_cores(void);
+        const int bg = rt_background_cores();
+        if (bg)      /* its default: any of the three cores, the game's too */
+            vglSetupGarbageCollector(0x10000100, bg);
+        rt_log("[thread] fourth core (CapUnlocker): %s\n", bg ? "yes" : "no");
+    }
     vglInitExtended(0x800000, 960, 544, 0x1000000, SCE_GXM_MULTISAMPLE_NONE);
     shark_install_log_cb(shark_log);
     shark_set_warnings_level(SHARK_WARN_HIGH);

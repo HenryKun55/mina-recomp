@@ -264,6 +264,30 @@ static int log_writer_entry(SceSize args, void *argp)
     }
     return 0;
 }
+/* The Vita's fourth core is the system's; the kernel plugin CapUnlocker lets games use it
+ * too. The mask for background threads (music decoders, vitaGL's garbage collector, the log's
+ * writer): that core and the sound one, where the plugin is installed, else 0 (the caller's
+ * usual cores). Asked of the kernel once, with this thread's own mask, put back after.
+ * MINA_NO_CORE3: never. (No rt_log here: the log's own thread starts with it.) */
+int rt_background_cores(void)
+{
+    static int mask = -1;
+    if (mask < 0) {
+        int m = 0;
+        if (!getenv("MINA_NO_CORE3")) {
+            const SceUID me = sceKernelGetThreadId();
+            const int want = SCE_KERNEL_CPU_MASK_USER_2 | SCE_KERNEL_CPU_MASK_SYSTEM;
+            const int old = sceKernelGetThreadCpuAffinityMask(me);
+            if (old >= 0 && sceKernelChangeThreadCpuAffinityMask(me, want) >= 0) {
+                if (sceKernelGetThreadCpuAffinityMask(me) == want)
+                    m = want;
+                sceKernelChangeThreadCpuAffinityMask(me, old);
+            }
+        }
+        mask = m;
+    }
+    return mask;
+}
 static void log_write(const char *fmt, va_list ap)
 {
     char buf[2048];
@@ -275,7 +299,8 @@ static void log_write(const char *fmt, va_list ap)
     pthread_mutex_lock(&log_lock);
     if (!log_writer) {
         log_writer = 1;
-        SceUID t = sceKernelCreateThread("mina_log", log_writer_entry, 191, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);   /* the audio core: never the game's or the renderer's */
+        SceUID t = sceKernelCreateThread("mina_log", log_writer_entry, 191, 0x4000, 0,
+                                         rt_background_cores() ? rt_background_cores() : SCE_KERNEL_CPU_MASK_USER_2, NULL);   /* the audio core: never the game's or the renderer's */
         if (t >= 0)
             sceKernelStartThread(t, 0, NULL);
         else

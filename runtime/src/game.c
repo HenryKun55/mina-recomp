@@ -2870,9 +2870,11 @@ void nat__ZN7ycAudio7Decoder10ThreadMainEPv(Ctx *c)
     if (!getenv("MINA_DEC_CORE2")) {
         const int p = sceKernelGetThreadCurrentPriority();
         const int r1 = sceKernelChangeThreadPriority(0, p + 8);
-        const int r2 = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(),
-                                                            SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_2);
-        rt_log("[thread] audio decoder: priority %d -> %d (%#x), cores 0 and 2 (%#x)\n", p, p + 8, r1, r2);
+        int rt_background_cores(void);
+        const int bg = rt_background_cores();      /* the fourth core, when a plugin opens it: off the game's */
+        const int cores = bg ? bg : SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_2;
+        const int r2 = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), cores);
+        rt_log("[thread] audio decoder: priority %d -> %d (%#x), cores %#x (%#x)\n", p, p + 8, r1, cores, r2);
     }
 #endif
     f_cb1ac_orig(c);
