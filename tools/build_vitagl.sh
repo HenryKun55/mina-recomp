@@ -39,6 +39,7 @@ cd "$DEST"
 # one is in, all are (a later patch can change an earlier one's context)
 last=$(ls "$ROOT"/tools/vitagl/*.patch | tail -1)
 if ! git apply --reverse --check "$last" > /dev/null 2>&1; then
+    git checkout -q -- source Makefile      # a new patch: all again on the clean revision
     for p in "$ROOT"/tools/vitagl/*.patch; do
         git apply "$p" || { echo "cannot apply $p" >&2; exit 1; }
     done

@@ -1,0 +1,958 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index aa77913..f62d093 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -1511,16 +1511,19 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
++#ifndef STRICT_DRAW_COMPLIANCE
++			// Disabled attributes use their constant value, so they don't require the highest index
++			if (!(cur_vao->vertex_attrib_state & (1 << attr_idx)))
++				continue;
++#endif
+ 			vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
+ 			if (attr_vbo) {
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 					vgl_memset(is_packed, 0, p->attr_num * sizeof(GLboolean));
+ 					break;
+ #else
+-				if (attr_vbo != target_vbo) {
++				if (attr_vbo != target_vbo)
+ 					is_packed = GL_FALSE;
+-					break;
+-				}
+ #endif
+ 			} else {
+ #ifdef STRICT_DRAW_COMPLIANCE
+@@ -2801,15 +2804,39 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
+ 	return -1;
+ }
+ 
+-#define vgl_fill_uniform_data(p, type, size, count) \
+-	if (u->vptr) { \
+-		vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
+-		dirty_shader_vert_unifs = GL_TRUE; \
++#define vgl_fill_uniform_data(p, type, size, count) { \
++	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
++		const SceGxmParameterType dst_type = sceGxmProgramParameterGetType(u->ptr); \
++		if (dst_type == type) { \
++			if (u->vptr) { \
++				__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
++				dirty_shader_vert_unifs = GL_TRUE; \
++			} \
++			if (u->fptr) { \
++				__builtin_memcpy(u->fptr, p, size * sizeof(uint32_t)); \
++				dirty_shader_frag_unifs = GL_TRUE; \
++			} \
++		} else { \
++			if (u->vptr) { \
++				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
++				dirty_shader_vert_unifs = GL_TRUE; \
++			} \
++			if (u->fptr) { \
++				vglSetUniformData(u->fptr, dst_type, offs, count, size, p, type); \
++				dirty_shader_frag_unifs = GL_TRUE; \
++			} \
++		} \
++	} else { \
++		if (u->vptr) { \
++			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
++			dirty_shader_vert_unifs = GL_TRUE; \
++		} \
++		if (u->fptr) { \
++			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
++			dirty_shader_frag_unifs = GL_TRUE; \
++		} \
+ 	} \
+-	if (u->fptr) { \
+-		vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
+-		dirty_shader_frag_unifs = GL_TRUE; \
+-	}
++}
+ 
+ inline void glUniform1i(GLint location, GLint v0) {
+ 	THREAD_SAFE()
+@@ -3141,8 +3168,9 @@ inline void glUniformMatrix2fv(GLint location, GLsizei count, GLboolean transpos
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	float stack_tmp[4 * 4];
+ 	if (transpose) {
+-		float *tmp = gpu_alloc_mapped_temp(count * 4 * sizeof(float));
++		float *tmp = count <= 4 ? stack_tmp : gpu_alloc_mapped_temp(count * 4 * sizeof(float));
+ 		for (int i = 0; i < count; i++) {
+ 			matrix2x2_transpose(&tmp[i * 4], &value[i * 4]);
+ 		}
+@@ -3167,8 +3195,9 @@ inline void glUniformMatrix3fv(GLint location, GLsizei count, GLboolean transpos
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	float stack_tmp[4 * 9];
+ 	if (transpose) {
+-		float *tmp = gpu_alloc_mapped_temp(count * 9 * sizeof(float));
++		float *tmp = count <= 4 ? stack_tmp : gpu_alloc_mapped_temp(count * 9 * sizeof(float));
+ 		for (int i = 0; i < count; i++) {
+ 			matrix3x3_transpose(&tmp[i * 9], &value[i * 9]);
+ 		}
+@@ -3194,8 +3223,9 @@ inline void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpos
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	float stack_tmp[4 * 16];
+ 	if (transpose) {
+-		float *tmp = gpu_alloc_mapped_temp(count * 16 * sizeof(float));
++		float *tmp = count <= 4 ? stack_tmp : gpu_alloc_mapped_temp(count * 16 * sizeof(float));
+ 		for (int i = 0; i < count; i++) {
+ 			matrix4x4_transpose(&tmp[i * 16], &value[i * 16]);
+ 		}
+diff --git a/source/draw.c b/source/draw.c
+index e9e6c8c..20104ef 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -152,6 +152,12 @@ GLboolean prim_is_non_native = GL_FALSE; // Flag for when a primitive not suppor
+ 		break; \
+ 	}
+ 
++static inline __attribute__((always_inline)) void convert_16_to_8bit_indices(uint16_t *restrict dst, const uint8_t *restrict src, int32_t count) {
++	for (int32_t i = 0; i < count; i++) {
++		dst[i] = src[i];
++	}
++}
++
+ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+ 	THREAD_SAFE()
+ 
+@@ -357,10 +363,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
+ 	// sceGxm doesn't support 8bit indices natively, so we internally convert to 16bit
+ 	if (type == GL_UNSIGNED_BYTE) {
+ 		uint16_t *idx16 = gpu_alloc_mapped_temp(count * sizeof(uint16_t));
+-		uint8_t *idx8 = (uint8_t *)src;
+-		for (GLsizei i = 0; i < count; i++) {
+-			idx16[i] = idx8[i];
+-		}
++		convert_16_to_8bit_indices(idx16, (const uint8_t *)src, count);
+ 		src = idx16;
+ 	}
+ 	
+diff --git a/source/gxm.c b/source/gxm.c
+index 72d3080..5081502 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -66,6 +66,7 @@ GLboolean dirty_framebuffer = GL_FALSE; // Flag whether current in use framebuff
+ GLboolean dirty_query = GL_FALSE; // Flag whether occlusion queries needs results
+ static GLboolean needs_end_scene = GL_FALSE; // Flag for gxm end scene requirement at scene reset
+ static GLboolean needs_scene_reset = GL_TRUE; // Flag for when a scene reset is required
++GLboolean is_gxm_state_safe = GL_TRUE; // Whether an allocation can end the scene (glFinish)
+ static GLboolean scene_not_flushed = GL_FALSE; // Flag for when a scene had been forcibly flushed as last operation
+ 
+ SceGxmContext *gxm_context; // sceGxm context instance
+@@ -104,12 +105,12 @@ float *legacy_pool_end = NULL; // Address of the end of the GL1 immediate draw p
+ #endif
+ uint32_t vgl_framecount = 0; // Current frame number since application started
+ 
+-void *frame_purge_list[FRAME_PURGE_FREQ][FRAME_PURGE_LIST_SIZE]; // Purge list for internal elements
+-void *frame_rt_purge_list[FRAME_PURGE_FREQ][FRAME_PURGE_RENDERTARGETS_LIST_SIZE]; // Purge list for rendertargets
++void *frame_purge_list[FRAME_PURGE_SLOTS][FRAME_PURGE_LIST_SIZE]; // Purge list for internal elements
++void *frame_rt_purge_list[FRAME_PURGE_SLOTS][FRAME_PURGE_RENDERTARGETS_LIST_SIZE]; // Purge list for rendertargets
+ int frame_purge_idx = 0; // Index for currently populatable purge list
+ int frame_elem_purge_idx = 0; // Index for currently populatable purge list element
+ int frame_rt_purge_idx = 0; // Index for currently populatable purge list rendertarget
+-static int frame_purge_clean_idx = 1;
++static int frame_purge_clean_idx = FRAME_PURGE_SLOTS - FRAME_PURGE_FREQ + 1;
+ SceUID gc_mutex[2];
+ volatile int vgl_swap_stage; // where vglSwapBuffers is (for a watchdog): 1 display queue, 2 GC handshake, 3 unsafe GPU alloc
+ static int gc_thread_priority = 0x10000100;
+@@ -267,6 +268,33 @@ static void display_queue_callback(const void *callbackData) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
++// Purging all elements marked for deletion in a slot
++static void garbage_collect(int slot) {
++	for (int i = 0; i < FRAME_PURGE_LIST_SIZE && frame_purge_list[slot][i]; i++) {
++		vgl_free(frame_purge_list[slot][i]);
++		frame_purge_list[slot][i] = NULL;
++	}
++	for (int i = 0; i < FRAME_PURGE_RENDERTARGETS_LIST_SIZE && frame_rt_purge_list[slot][i]; i++) {
++		sceGxmDestroyRenderTarget(frame_rt_purge_list[slot][i]);
++		frame_rt_purge_list[slot][i] = NULL;
++	}
++}
++
++// Frees everything marked for deletion: the GPU must be done (sceGxmFinish)
++static void drain_garbage_collector(void) {
++#ifndef HAVE_SINGLE_THREADED_GC
++	sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_MAX_PENDING, NULL);
++#endif
++	for (int i = 0; i < FRAME_PURGE_SLOTS; i++) {
++		garbage_collect(i);
++	}
++	frame_elem_purge_idx = 0;
++	frame_rt_purge_idx = 0;
++#ifndef HAVE_SINGLE_THREADED_GC
++	sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_MAX_PENDING);
++#endif
++}
++
+ // Garbage collector
+ #if defined(HAVE_PTHREAD) && !defined(HAVE_SINGLE_THREADED_GC)
+ void garbage_collector(void *arg) {
+@@ -278,25 +306,8 @@ int garbage_collector(unsigned int args, void *arg) {
+ 		// Waiting for garbage collection request
+ 		sceKernelWaitSema(gc_mutex[0], 1, NULL);
+ #endif
+-		// Purging all elements marked for deletion
+-		for (int i = 0; i < FRAME_PURGE_LIST_SIZE; i++) {
+-			if (frame_purge_list[frame_purge_clean_idx][i]) {
+-				vgl_free(frame_purge_list[frame_purge_clean_idx][i]);
+-				frame_purge_list[frame_purge_clean_idx][i] = NULL;
+-			} else
+-				break;
+-		}
+-		for (int i = 0; i < FRAME_PURGE_RENDERTARGETS_LIST_SIZE; i++) {
+-			if (frame_rt_purge_list[frame_purge_clean_idx][i]) {
+-				sceGxmDestroyRenderTarget(frame_rt_purge_list[frame_purge_clean_idx][i]);
+-				frame_rt_purge_list[frame_purge_clean_idx][i] = NULL;
+-			} else
+-				break;
+-		}
+-		frame_purge_clean_idx = (frame_purge_clean_idx + 1) % FRAME_PURGE_FREQ;
+-		frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_FREQ;
+-		frame_elem_purge_idx = 0;
+-		frame_rt_purge_idx = 0;
++		garbage_collect(frame_purge_clean_idx);
++		frame_purge_clean_idx = (frame_purge_clean_idx + 1) % FRAME_PURGE_SLOTS;
+ #ifndef HAVE_SINGLE_THREADED_GC
+ 		sceKernelSignalSema(gc_mutex[1], 1);
+ 	}
+@@ -353,8 +364,8 @@ void init_gxm(void) {
+ 
+ #ifndef HAVE_SINGLE_THREADED_GC
+ 	// Initializing garbage collector
+-	gc_mutex[0] = sceKernelCreateSema("vitaGL GC Sema Push", 0, 0, FRAME_PURGE_FREQ, NULL);
+-	gc_mutex[1] = sceKernelCreateSema("vitaGL GC Sema Pull", 0, FRAME_PURGE_FREQ, FRAME_PURGE_FREQ, NULL);
++	gc_mutex[0] = sceKernelCreateSema("vitaGL GC Sema Push", 0, 0, FRAME_PURGE_MAX_PENDING, NULL);
++	gc_mutex[1] = sceKernelCreateSema("vitaGL GC Sema Pull", 0, FRAME_PURGE_MAX_PENDING, FRAME_PURGE_MAX_PENDING, NULL);
+ #ifdef HAVE_PTRHEAD
+ 	pthread_create(&gc_thread, NULL, garbage_collector, NULL);
+ 	pthread_setaffinity_np(gc_thread, 4, &gc_thread_affinity);
+@@ -576,7 +587,7 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
+-void scene_reset(void) {
++static void scene_reset_inner(void) {
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+ 		scene_not_flushed = GL_TRUE;
+ 		dirty_framebuffer = GL_FALSE;
+@@ -630,6 +641,12 @@ void scene_reset(void) {
+ 			}
+ #endif
+ 		} else {
++#ifdef HAVE_TEX_CACHE
++			restore_tex_cache(active_write_fb->tex);
++#endif
++#ifndef TEXTURES_SPEEDHACK
++			active_write_fb->tex->last_frame = vgl_framecount;
++#endif	
+ 			// Double check that colorsurface and target texture are synced
+ 			if (sceGxmColorSurfaceGetData(&active_write_fb->colorbuffer) != active_write_fb->tex->data) {
+ 				_glFramebufferTexture2D(active_write_fb, GL_COLOR_ATTACHMENT0, active_write_fb->tex, 1);
+@@ -705,6 +722,36 @@ void scene_reset(void) {
+ 	}
+ }
+ 
++void scene_reset(void) {
++	// An allocation in here must not end the scene being set up
++	const GLboolean safe = is_gxm_state_safe;
++	is_gxm_state_safe = GL_FALSE;
++	scene_reset_inner();
++	is_gxm_state_safe = safe;
++}
++
++void drain_for_alloc(void) {
++	if (!gxm_context || gc_mutex[1] <= 0) {
++		return;
++	}
++	const int stage = vgl_swap_stage;
++	vgl_swap_stage = 3;
++	if (is_gxm_state_safe && needs_end_scene) {
++		if (in_use_framebuffer == active_write_fb && !needs_scene_reset && !dirty_framebuffer) {
++			// maybe in the middle of a draw: it goes on in a new scene
++			dirty_framebuffer = GL_TRUE;
++			scene_reset();
++		} else {
++			scene_end();
++			needs_end_scene = GL_FALSE;
++			needs_scene_reset = GL_TRUE;
++		}
++	}
++	sceGxmFinish(gxm_context);
++	drain_garbage_collector();
++	vgl_swap_stage = stage;
++}
++
+ /*
+  * ------------------------------
+  * - IMPLEMENTATION STARTS HERE -
+@@ -813,8 +860,9 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	dirty_shader_vert_unifs = GL_TRUE;
+ 	needs_end_scene = GL_FALSE;
+ 
+-	if (!needs_scene_reset)
++	if (!needs_scene_reset) {
+ 		scene_end();
++	}
+ 
+ 	if (vgl_has_cdlg_support && has_commondialog) {
+ 		// Performing commondialog update
+@@ -972,6 +1020,11 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #else
+ 	vgl_swap_stage = 2;
+ 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++#endif
++	frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_SLOTS;
++	frame_elem_purge_idx = 0;
++	frame_rt_purge_idx = 0;
++#ifndef HAVE_SINGLE_THREADED_GC
+ 	sceKernelSignalSema(gc_mutex[0], 1);
+ 	vgl_swap_stage = 0;
+ #endif
+@@ -981,12 +1034,13 @@ void glFinish(void) {
+ 	THREAD_SAFE()
+ 
+ 	// Waiting for GPU to finish drawing jobs
+-	if (scene_not_flushed) {
+-		dirty_framebuffer = GL_TRUE;
+-		scene_reset();
+-		sceGxmFinish(gxm_context);
+-		scene_not_flushed = GL_FALSE;
++	if (needs_end_scene) {
++		scene_end();
++		needs_end_scene = GL_FALSE;
++		needs_scene_reset = GL_TRUE;
+ 	}
++	scene_not_flushed = GL_FALSE;
++	sceGxmFinish(gxm_context);
+ }
+ 
+ void glReleaseShaderCompiler(void) {
+diff --git a/source/shared.h b/source/shared.h
+index 484d74f..59786fa 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -47,6 +47,12 @@
+ #define FRAME_PURGE_LIST_SIZE 16384 // Number of elements a single frame can hold
+ #define FRAME_PURGE_RENDERTARGETS_LIST_SIZE 128 // Number of rendertargets a single frame can hold
+ #define FRAME_PURGE_FREQ 4 // Frequency in frames for garbage collection
++#ifdef HAVE_SINGLE_THREADED_GC
++#define FRAME_PURGE_SLOTS FRAME_PURGE_FREQ
++#else
++#define FRAME_PURGE_MAX_PENDING 3 // Maximum number of pending garbage collection cycles
++#define FRAME_PURGE_SLOTS (FRAME_PURGE_FREQ + FRAME_PURGE_MAX_PENDING)
++#endif
+ #define BUFFERS_NUM 256 // Maximum amount of framebuffers objects usable
+ #ifdef HAVE_HIGH_FFP_TEXUNITS
+ #define FFP_VERTEX_ATTRIBS_NUM 9 // Number of attributes used in ffp shaders
+@@ -475,14 +481,7 @@ static inline __attribute__((always_inline)) void patch_fragment_program(SceGxmS
+ #endif
+ }
+ 
+-#define recalculate_normal_matrix() \
+-	matrix3x3 inverted; \
+-	matrix3x3 top_modelview_matrix; \
+-	vgl_fast_memcpy(top_modelview_matrix[0], modelview_matrix[0], sizeof(float) * 3); \
+-	vgl_fast_memcpy(top_modelview_matrix[1], modelview_matrix[1], sizeof(float) * 3); \
+-	vgl_fast_memcpy(top_modelview_matrix[2], modelview_matrix[2], sizeof(float) * 3); \
+-	matrix3x3_invert(inverted, top_modelview_matrix); \
+-	matrix3x3_transpose(normal_matrix, inverted);
++#define recalculate_normal_matrix() matrix4x4_normal_matrix(normal_matrix, modelview_matrix)
+ 
+ #define rebuild_frag_shader(x, y, z, w) patch_fragment_program(x, w, msaa_mode, &blend_info.info, z, y) // Creates a new patched fragment program with proper blend settings
+ 
+@@ -878,6 +877,7 @@ extern uint16_t *default_line_strips_idx_ptr; // sceGxm mapped progressive indic
+ #if !defined(HAVE_PTHREAD) && defined(HAVE_SINGLE_THREADED_GC)
+ extern int garbage_collector(unsigned int args, void *arg); // Garbage collector function
+ #endif
++extern void drain_for_alloc(void); // Waits for the GPU and frees everything marked for deletion
+ extern SceUID gc_mutex[2]; // Garbage collector mutex
+ extern GLboolean has_cached_mem; // Flag for wether to use cached memory for mempools or not
+ extern uint8_t gxm_display_buffer_count; // Display buffers count
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 051eac8..d730178 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -152,61 +152,6 @@ static inline __attribute__((always_inline)) uint32_t vgl_cache_old_textures(siz
+ }
+ #endif
+ 
+-int unsafe_allocator_counter = 0;
+-extern volatile int vgl_swap_stage;
+-void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+-	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+-	unsafe_allocator_counter++;
+-	if (unsafe_allocator_counter == 1) {
+-		glFinish();
+-	}
+-#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+-	garbage_collector(0, NULL);
+-#else
+-	vgl_swap_stage = 3;
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
+-	sceKernelDelayThread(1000000);
+-#endif
+-
+-	// Allocating requested memblock
+-	void *res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
+-
+-	// Iterating for as many as possible max pending garbage collector cycles
+-	if (!res && unsafe_allocator_counter < FRAME_PURGE_FREQ) {
+-		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(alignment, size);
+-	}
+-
+-	return res;
+-}
+-
+-void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
+-	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+-	unsafe_allocator_counter++;
+-	if (unsafe_allocator_counter == 1) {
+-		// Ideally we'd want glFinish here, but this would cause a circular dependency if the allocation failing is related to a depthstencil surface allocation
+-		sceGxmFinish(gxm_context);
+-	}
+-#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+-	garbage_collector(0, NULL);
+-#else
+-	vgl_swap_stage = 3;
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
+-	sceKernelDelayThread(1000000);
+-#endif
+-
+-	// Allocating requested memblock
+-	void *res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
+-
+-	// Iterating for as many as possible max pending garbage collector cycles
+-	if (!res && unsafe_allocator_counter < FRAME_PURGE_FREQ) {
+-		res = gpu_alloc_mapped_aligned_unsafe_for_gpu(alignment, size);
+-	}
+-
+-	return res;
+-}
+-
+ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+ 	void *res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
+ 	if (res)
+@@ -218,18 +163,18 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+ 	}
+ #endif
+ 
+-	// Attempt to force garbage collector in order to try to free some mem in an unsafe way
++	// Attempt to force garbage collector in order to try to free some mem 
+ #ifdef LOG_ERRORS
+ 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_cpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
+ #endif
+-	unsafe_allocator_counter = 0;
+-	res = gpu_alloc_mapped_aligned_unsafe_for_cpu(alignment, size);
++	drain_for_alloc();
++	res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
+ 
+ #ifdef LOG_ERRORS
+ 	if (!res) {
+-		vgl_log("%s:%d gpu_alloc_mapped_aligned_unsafe_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
++		vgl_log("%s:%d gpu_alloc_mapped_aligned_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+ 	} else {
+-		vgl_log("%s:%d gpu_alloc_mapped_aligned_unsafe_for_cpu successfully allocated the requested memory after forcing %d garbage collection cycles.\n", __FILE__, __LINE__, unsafe_allocator_counter);
++		vgl_log("%s:%d gpu_alloc_mapped_aligned_for_cpu successfully allocated the requested memory after draining the garbage collector.\n", __FILE__, __LINE__);
+ 	}
+ #endif
+ 
+@@ -247,18 +192,18 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
+ 	}
+ #endif
+ 
+-	// Attempt to force garbage collector in order to try to free some mem in an unsafe way
++	// Attempt to force garbage collector in order to try to free some mem 
+ #ifdef LOG_ERRORS
+ 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_gpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
+ #endif
+-	unsafe_allocator_counter = 0;
+-	res = gpu_alloc_mapped_aligned_unsafe_for_gpu(alignment, size);
++	drain_for_alloc();
++	res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
+ 
+ #ifdef LOG_ERRORS
+ 	if (!res) {
+-		vgl_log("%s:%d gpu_alloc_mapped_aligned_unsafe_for_gpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
++		vgl_log("%s:%d gpu_alloc_mapped_aligned_for_gpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+ 	} else {
+-		vgl_log("%s:%d gpu_alloc_mapped_aligned_unsafe_for_gpu successfully allocated the requested memory after forcing %d garbage collection cycles.\n", __FILE__, __LINE__, unsafe_allocator_counter);
++		vgl_log("%s:%d gpu_alloc_mapped_aligned_for_gpu successfully allocated the requested memory after draining the garbage collector.\n", __FILE__, __LINE__);
+ 	}
+ #endif
+ 
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index 61803f3..b667a6f 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -22,6 +22,7 @@
+  */
+ #include "../shared.h"
+ #include <stdio.h>
++#include <stddef.h>
+ 
+ #define XXH_INLINE_ALL
+ #define XXH_memcpy vgl_fast_memcpy
+@@ -81,12 +82,37 @@ static inline __attribute__((always_inline)) void vertex_program_cache_profile_e
+ }
+ #endif
+ 
++static inline __attribute__((always_inline)) GLboolean vgl_fast_memcmp(const void *a, const void *b, uint32_t size) {
++	switch (size) {
++	case 4: {
++		uint32_t x, y;
++		__builtin_memcpy(&x, a, 4);
++		__builtin_memcpy(&y, b, 4);
++		return x == y;
++	}
++	case 8: {
++		uint32_t x[2], y[2];
++		__builtin_memcpy(x, a, 8);
++		__builtin_memcpy(y, b, 8);
++		return x[0] == y[0] && x[1] == y[1];
++	}
++	case 16: {
++		uint32_t x[4], y[4];
++		__builtin_memcpy(x, a, 16);
++		__builtin_memcpy(y, b, 16);
++		return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
++	}
++	default:
++		return sceClibMemcmp(a, b, size) == 0;
++	}
++}
++
+ static inline __attribute__((always_inline)) GLboolean vertex_program_is_mru(const vertex_program_cache_mru_entry *entry, SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num) {
+ 	if (entry->id != id || entry->attr_num != attr_num || entry->stream_num != stream_num) {
+ 		return GL_FALSE;
+-	} else if (attr_num && sceClibMemcmp(entry->attr, attr, attr_num * sizeof(SceGxmVertexAttribute))) {
++	} else if (attr_num && !vgl_fast_memcmp(entry->attr, attr, attr_num * sizeof(SceGxmVertexAttribute))) {
+ 		return GL_FALSE;
+-	} else if (stream_num && sceClibMemcmp(entry->stream, stream, stream_num * sizeof(SceGxmVertexStream))) {
++	} else if (stream_num && !vgl_fast_memcmp(entry->stream, stream, stream_num * sizeof(SceGxmVertexStream))) {
+ 		return GL_FALSE;
+ 	}
+ 	return GL_TRUE;
+@@ -255,6 +281,45 @@ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+ 		dst += align_size; \
+ 	}
+ 
++// Keep common vec2/vec4 copies as direct fast paths, then inline other small sizes.
++static inline __attribute__((always_inline)) void vgl_uniform_copy(void *dst, const void *src, size_t size) {
++	if (size == 8) {
++		__builtin_memcpy(dst, src, 8);
++	} else if (size == 16) {
++		__builtin_memcpy(dst, src, 16);
++	} else if (size <= 16) {
++		switch (size) {
++		case 1:
++			__builtin_memcpy(dst, src, 1);
++			break;
++		case 2:
++			__builtin_memcpy(dst, src, 2);
++			break;
++		case 3:
++			__builtin_memcpy(dst, src, 3);
++			break;
++		case 4:
++			__builtin_memcpy(dst, src, 4);
++			break;
++		case 6:
++			__builtin_memcpy(dst, src, 6);
++			break;
++		case 12:
++			__builtin_memcpy(dst, src, 12);
++			break;
++		default:
++			vgl_fast_memcpy(dst, src, size);
++			break;
++		}
++	} else if (size == 24) {
++		__builtin_memcpy(dst, src, 24);
++	} else if (size == 48) {
++		__builtin_memcpy(dst, src, 48);
++	} else {
++		vgl_fast_memcpy(dst, src, size);
++	}
++}
++
+ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, const int offset, const uint32_t count, const uint32_t componentCount, const void *sourceData, const SceGxmParameterType input_type) {
+ 	if (offset != 0) {
+ 		switch (t) {
+@@ -286,29 +351,29 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
+ 			case SCE_GXM_PARAMETER_TYPE_F32:
+ 			case SCE_GXM_PARAMETER_TYPE_U32:
+ 			case SCE_GXM_PARAMETER_TYPE_S32:
+-				vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * 4);
++				vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 4);
+ 				break;
+ 			case SCE_GXM_PARAMETER_TYPE_F16:
+ 			case SCE_GXM_PARAMETER_TYPE_U16:
+ 			case SCE_GXM_PARAMETER_TYPE_S16:
+-				vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * 2);
++				vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 2);
+ 				break;
+ 			case SCE_GXM_PARAMETER_TYPE_U8:
+ 			case SCE_GXM_PARAMETER_TYPE_S8:
+ 			default:
+-				vgl_fast_memcpy(uniformBuffer, sourceData, componentCount);
++				vgl_uniform_copy(uniformBuffer, sourceData, componentCount);
+ 				break;
+ 			}
+ 		} else {
+ 			switch (t) {
+ 			case SCE_GXM_PARAMETER_TYPE_F32:
+ 				if (componentCount == 2 || componentCount == 4) {
+-					vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * 4 * count);
++					vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 4 * count);
+ 				} else {
+ 					uint32_t align_size = componentCount == 1 ? 8 : 16;
+ 					float *src = (float *)sourceData;
+ 					for (int i = 0; i < count; i++) {
+-						vgl_fast_memcpy(uniformBuffer, src, componentCount * 4);
++						vgl_uniform_copy(uniformBuffer, src, componentCount * 4);
+ 						src += componentCount;
+ 						uniformBuffer += align_size;
+ 					}
+@@ -316,11 +381,11 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
+ 				break;
+ 			case SCE_GXM_PARAMETER_TYPE_F16:
+ 				if (componentCount == 4) {
+-					vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * 2 * count);
++					vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 2 * count);
+ 				} else {
+ 					uint16_t *src = (uint16_t *)sourceData;
+ 					for (int i = 0; i < count; i++) {
+-						vgl_fast_memcpy(uniformBuffer, src, componentCount * 2);
++						vgl_uniform_copy(uniformBuffer, src, componentCount * 2);
+ 						src += componentCount;
+ 						uniformBuffer += 8;
+ 					}
+@@ -328,17 +393,17 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
+ 				break;
+ 			case SCE_GXM_PARAMETER_TYPE_U32:
+ 			case SCE_GXM_PARAMETER_TYPE_S32:
+-				vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * 4 * count);
++				vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 4 * count);
+ 				break;
+ 			case SCE_GXM_PARAMETER_TYPE_U16:
+ 			case SCE_GXM_PARAMETER_TYPE_S16:
+ 				if (componentCount == 2 || componentCount == 4) {
+-					vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * 2 * count);
++					vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 2 * count);
+ 				} else {
+ 					uint32_t align_size = componentCount == 1 ? 4 : 8;
+ 					uint16_t *src = (uint16_t *)sourceData;
+ 					for (int i = 0; i < count; i++) {
+-						vgl_fast_memcpy(uniformBuffer, src, componentCount * 2);
++						vgl_uniform_copy(uniformBuffer, src, componentCount * 2);
+ 						src += componentCount;
+ 						uniformBuffer += align_size;
+ 					}
+@@ -347,12 +412,12 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
+ 			case SCE_GXM_PARAMETER_TYPE_U8:
+ 			case SCE_GXM_PARAMETER_TYPE_S8:
+ 				if (componentCount == 4) {
+-					vgl_fast_memcpy(uniformBuffer, sourceData, componentCount * count);
++					vgl_uniform_copy(uniformBuffer, sourceData, componentCount * count);
+ 				} else {
+ 					
+ 					uint8_t *src = (uint8_t *)sourceData;
+ 					for (int i = 0; i < count; i++) {
+-						vgl_fast_memcpy(uniformBuffer, src, componentCount);
++						vgl_uniform_copy(uniformBuffer, src, componentCount);
+ 						src += componentCount;
+ 						uniformBuffer += 4;
+ 					}
+diff --git a/source/utils/math_utils.h b/source/utils/math_utils.h
+index d29c6bb..c7a93f0 100644
+--- a/source/utils/math_utils.h
++++ b/source/utils/math_utils.h
+@@ -24,6 +24,7 @@
+ #ifndef _MATH_UTILS_H_
+ #define _MATH_UTILS_H_
+ 
++#include <stdint.h>
+ #include <math.h>
+ #include <math_neon.h>
+ 
+@@ -58,6 +59,13 @@ typedef float matrix2x2[2][2];
+ typedef float matrix3x3[3][3];
+ typedef float matrix4x4[4][4];
+ 
++enum {
++	AXIS_NONE,
++	AXIS_X,
++	AXIS_Y,
++	AXIS_Z
++};
++
+ // Creates an identity matrix
+ static inline __attribute__((always_inline)) void matrix4x4_identity(matrix4x4 m) {
+ 	vgl_memset(m, 0, sizeof(matrix4x4));
+@@ -66,7 +74,7 @@ static inline __attribute__((always_inline)) void matrix4x4_identity(matrix4x4 m
+ 
+ // Copy a matrix to another one
+ static inline __attribute__((always_inline)) void matrix4x4_copy(matrix4x4 dst, const matrix4x4 src) {
+-	vgl_fast_memcpy(dst, src, sizeof(matrix4x4));
++	__builtin_memcpy(dst, src, sizeof(matrix4x4));
+ }
+ 
+ // Perform a matrix per matrix moltiplication
+@@ -76,8 +84,46 @@ static inline __attribute__((always_inline)) void matrix4x4_multiply(matrix4x4 d
+ 
+ // Rotate a matrix on x,y,z axis
+ static inline __attribute__((always_inline)) void matrix4x4_rotate(matrix4x4 m, float rad, float x, float y, float z) {
++	uint32_t bx, by, bz;
++	__builtin_memcpy(&bx, &x, sizeof(bx));
++	__builtin_memcpy(&by, &y, sizeof(by));
++	__builtin_memcpy(&bz, &z, sizeof(bz));
++	bx &= 0x7FFFFFFFu;
++	by &= 0x7FFFFFFFu;
++	bz &= 0x7FFFFFFFu;
++	int cardinal_axis = AXIS_NONE;
++	float sign = 1.0f;
++	if (bx == 0x3F800000u && by == 0 && bz == 0) {
++		cardinal_axis = AXIS_X;
++		sign = x;
++	} else if (by == 0x3F800000u && bx == 0 && bz == 0) {
++		cardinal_axis = AXIS_Y;
++		sign = y;
++	} else if (bz == 0x3F800000u && bx == 0 && by == 0) {
++		cardinal_axis = AXIS_Z;
++		sign = z;
++	}
+ 	float cs[2];
+ 	sincosf_c(rad, cs);
++	if (cardinal_axis != AXIS_NONE) {
++		const float c = cs[1], s = cs[0] * sign;
++		for (int i = 0; i < 4; i++) {
++			if (cardinal_axis == AXIS_X) {
++				const float a = m[i][1], b = m[i][2];
++				m[i][1] = a * c + b * s;
++				m[i][2] = b * c - a * s;
++			} else if (cardinal_axis == AXIS_Y) {
++				const float a = m[i][0], b = m[i][2];
++				m[i][0] = a * c - b * s;
++				m[i][2] = a * s + b * c;
++			} else {
++				const float a = m[i][0], b = m[i][1];
++				m[i][0] = a * c + b * s;
++				m[i][1] = b * c - a * s;
++			}
++		}
++		return;
++	}
+ 
+ 	matrix4x4 m1, m2;
+ 	vgl_memset(m1, 0, sizeof(matrix4x4));
+@@ -105,46 +151,40 @@ static inline __attribute__((always_inline)) void matrix4x4_rotate(matrix4x4 m,
+ 
+ // Translate a matrix
+ static inline __attribute__((always_inline)) void matrix4x4_translate(matrix4x4 m, float x, float y, float z) {
+-	matrix4x4 m1, m2;
+-	matrix4x4_identity(m1);
+-	m1[0][3] = x;
+-	m1[1][3] = y;
+-	m1[2][3] = z;
+-
+-	matrix4x4_multiply(m2, m, m1);
+-	matrix4x4_copy(m, m2);
++	for (int i = 0; i < 4; i++) {
++		m[i][3] = m[i][0] * x + m[i][1] * y + m[i][2] * z + m[i][3];
++	}
+ }
+ 
+ // Scale a matrix
+ static inline __attribute__((always_inline)) void matrix4x4_scale(matrix4x4 m, float x, float y, float z) {
+-	matrix4x4 m1, m2;
+-	vgl_memset(m1, 0, sizeof(matrix4x4));
+-	m1[0][0] = x;
+-	m1[1][1] = y;
+-	m1[2][2] = z;
+-	m1[3][3] = 1.0f;
+-
+-	matrix4x4_multiply(m2, m, m1);
+-	matrix4x4_copy(m, m2);
++	for (int i = 0; i < 4; i++) {
++		m[i][0] *= x;
++		m[i][1] *= y;
++		m[i][2] *= z;
++	}
+ }
+ 
+ // Transpose a matrix
+ static inline __attribute__((always_inline)) void matrix2x2_transpose(matrix2x2 out, const matrix2x2 m) {
+ 	for (int i = 0; i < 2; i++) {
+-		for (int j = 0; j < 2; j++)
++		for (int j = 0; j < 2; j++) {
+ 			out[i][j] = m[j][i];
++		}
+ 	}
+ }
+ static inline __attribute__((always_inline)) void matrix3x3_transpose(matrix3x3 out, const matrix3x3 m) {
+ 	for (int i = 0; i < 3; i++) {
+-		for (int j = 0; j < 3; j++)
++		for (int j = 0; j < 3; j++) {
+ 			out[i][j] = m[j][i];
++		}
+ 	}
+ }
+ static inline __attribute__((always_inline)) void matrix4x4_transpose(matrix4x4 out, const matrix4x4 m) {
+ 	for (int i = 0; i < 4; i++) {
+-		for (int j = 0; j < 4; j++)
++		for (int j = 0; j < 4; j++) {
+ 			out[i][j] = m[j][i];
++		}
+ 	}
+ }
+ 
+@@ -206,6 +246,39 @@ static inline __attribute__((always_inline)) int matrix3x3_invert(matrix3x3 out,
+ 	
+ 	return 1;
+ }
++
++// Calculate the 3x3 normal matrix off a 4x4 matrix
++static inline __attribute__((always_inline)) int matrix4x4_normal_matrix(matrix3x3 out, const matrix4x4 m) {
++	const float a = m[0][0], b = m[0][1], c = m[0][2];
++	const float d = m[1][0], e = m[1][1], f = m[1][2];
++	const float g = m[2][0], h = m[2][1], i = m[2][2];
++	const float c00 = e * i - f * h;
++	const float c01 = f * g - d * i;
++	const float c02 = d * h - e * g;
++	const float c10 = c * h - b * i;
++	const float c11 = a * i - c * g;
++	const float c12 = b * g - a * h;
++	const float c20 = b * f - c * e;
++	const float c21 = c * d - a * f;
++	const float c22 = a * e - b * d;
++	const float det = a * c00 + d * c10 + g * c20;
++	if (det == 0.0f) {
++		return 0;
++	}
++	const float invdet = 1.0f / det;
++	out[0][0] = c00 * invdet;
++	out[0][1] = c01 * invdet;
++	out[0][2] = c02 * invdet;
++	out[1][0] = c10 * invdet;
++	out[1][1] = c11 * invdet;
++	out[1][2] = c12 * invdet;
++	out[2][0] = c20 * invdet;
++	out[2][1] = c21 * invdet;
++	out[2][2] = c22 * invdet;
++	return 1;
++}
++
++// Invert a 4x4 matrix
+ static inline __attribute__((always_inline)) int matrix4x4_invert(matrix4x4 out, const matrix4x4 in) {
+ 	float inv[16], det;
+ 	float *invOut = (float *)&out[0][0];
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index 4b791b7..c10834a 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -108,7 +108,7 @@ static tm_block_t *heap_blk_new(void) {
+ 	tm_free_headers = h->next;
+ 	tm_unlock_mutex(&header_mutex)
+ 	
+-	vgl_memset(h, 0, sizeof(tm_block_t));
++	__builtin_memset(h, 0, sizeof(tm_block_t));
+ 	return h;
+ }
+ 
+diff --git a/source/utils/mem_utils.h b/source/utils/mem_utils.h
+index 80f3f86..5a1d2af 100644
+--- a/source/utils/mem_utils.h
++++ b/source/utils/mem_utils.h
+@@ -44,8 +44,8 @@ extern vglMemType VGL_MEM_MAIN; // Flag for VRAM usage for allocations
+ #endif
+ 
+ // Garbage collector related stuffs
+-extern void *frame_purge_list[FRAME_PURGE_FREQ][FRAME_PURGE_LIST_SIZE]; // Purge list for internal elements
+-extern void *frame_rt_purge_list[FRAME_PURGE_FREQ][FRAME_PURGE_RENDERTARGETS_LIST_SIZE]; // Purge list for rendertargets
++extern void *frame_purge_list[FRAME_PURGE_SLOTS][FRAME_PURGE_LIST_SIZE]; // Purge list for internal elements
++extern void *frame_rt_purge_list[FRAME_PURGE_SLOTS][FRAME_PURGE_RENDERTARGETS_LIST_SIZE]; // Purge list for rendertargets
+ extern int frame_purge_idx; // Index for currently populatable purge list
+ extern int frame_elem_purge_idx; // Index for currently populatable purge list element
+ extern int frame_rt_purge_idx; // Index for currently populatable purge list rendertarget
+diff --git a/source/vgl.c b/source/vgl.c
+index b427b31..41336bf 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -26,8 +26,6 @@
+ 
+ static GLboolean vgl_inited = GL_FALSE;
+ 
+-extern int unsafe_allocator_counter;
+-void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size);
+ 
+ #ifdef HAVE_SHADER_CACHE
+ static char shader_cache_root[128] = {};
+@@ -457,7 +455,7 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	}
+ 
+ 	// Init purge lists
+-	for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
++	for (int i = 0; i < FRAME_PURGE_SLOTS; i++) {
+ 		frame_purge_list[i][0] = NULL;
+ 		frame_rt_purge_list[i][0] = NULL;
+ 	}
+@@ -604,13 +602,12 @@ void *vglMalloc(uint32_t size) {
+ 
+ 	if (!res) {
+ 		vgl_log("%s:%d: vglMalloc failed allocating %u bytes (Call generated from 0x%08X). Attempting to recover enough memory to go past it.\n", __FILE__, __LINE__, size, __builtin_return_address(0));
+-		unsafe_allocator_counter = 0;
+-		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(MEM_ALIGNMENT, size);
++		res = gpu_alloc_mapped_aligned_for_cpu(MEM_ALIGNMENT, size);
+ #ifdef LOG_ERRORS
+ 		if (!res) {
+ 			vgl_log("%s:%d vglMalloc failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+ 		} else {
+-			vgl_log("%s:%d vglMalloc successfully allocated the requested memory after forcing %d garbage collection cycles.\n", __FILE__, __LINE__, unsafe_allocator_counter);
++			vgl_log("%s:%d vglMalloc successfully allocated the requested memory after draining the garbage collector.\n", __FILE__, __LINE__);
+ 		}
+ #endif
+ 	}
+@@ -648,13 +645,12 @@ void *vglMemalign(uint32_t alignment, uint32_t size) {
+ 
+ 	if (!res) {
+ 		vgl_log("%s:%d: vglMemalign failed allocating 0x%X bytes with 0x%X alignment.\n", __FILE__, __LINE__, size, alignment);
+-		unsafe_allocator_counter = 0;
+-		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(alignment, size);
++		res = gpu_alloc_mapped_aligned_for_cpu(alignment, size);
+ #ifdef LOG_ERRORS
+ 		if (!res) {
+ 			vgl_log("%s:%d vglMemalign failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+ 		} else {
+-			vgl_log("%s:%d vglMemalign successfully allocated the requested memory after forcing %d garbage collection cycles.\n", __FILE__, __LINE__, unsafe_allocator_counter);
++			vgl_log("%s:%d vglMemalign successfully allocated the requested memory after draining the garbage collector.\n", __FILE__, __LINE__);
+ 		}
+ #endif
+ 	}
+@@ -688,13 +684,12 @@ void *vglCalloc(uint32_t nmember, uint32_t size) {
+ 
+ 	if (!res) {
+ 		vgl_log("%s:%d: vglCalloc failed allocating 0x%X blocks of 0x%X bytes.\n", __FILE__, __LINE__, nmember, size);
+-		unsafe_allocator_counter = 0;
+-		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(MEM_ALIGNMENT, size * nmember);
++		res = gpu_alloc_mapped_aligned_for_cpu(MEM_ALIGNMENT, size * nmember);
+ 		if (!res) {
+ 			vgl_log("%s:%d vglCalloc failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+ 		} else {
+ 			sceClibMemset(res, 0, size * nmember);
+-			vgl_log("%s:%d vglCalloc successfully allocated the requested memory after forcing %d garbage collection cycles.\n", __FILE__, __LINE__, unsafe_allocator_counter);
++			vgl_log("%s:%d vglCalloc successfully allocated the requested memory after draining the garbage collector.\n", __FILE__, __LINE__);
+ 		}
+ 	}
+ 
