@@ -180,6 +180,54 @@ static void warp_requests(Ctx *c)
     f_ae1690(c);
     *c = save;
 }
+/* (tests) MINA_TOWER_TEST=1: the player burrows (Player::SetBurrow) as if on the tower device of
+ * the level, once, some seconds after it is there: the climb starts without any key */
+void f_a28a54_orig(Ctx *c);
+void f_a1def0(Ctx *c);      /* Player::SetBurrow */
+void f_96b63c(Ctx *c);      /* the box of a GameAnim */
+void nat__ZN6Player6UpdateEf(Ctx *c)
+{
+    static int on = -1, wait;
+    if (on < 0)
+        on = getenv("MINA_TOWER_TEST") != NULL;
+    if (on) {
+        const uint32_t pl = (uint32_t)c->x[0];
+        const uint32_t ent = (uint32_t)rt_ld64(G(pl + 16));
+        const uint32_t world = ent ? (uint32_t)rt_ld64(G(ent + 80)) : 0;
+        const uint32_t node = world ? (uint32_t)rt_ld64(G(world + 1960)) : 0;
+        const uint32_t dev = node ? (uint32_t)rt_ld64(G(node + 8)) : 0;
+        static int last = -1;
+        if (dev && (int)rt_ld32(G(dev + 604)) != last) {
+            last = (int)rt_ld32(G(dev + 604));
+            rt_log("[tower] device state %d\n", last);
+        }
+        if (!dev)
+            wait = 0;
+        else if (++wait % 600 == 0 && last == 0) {
+            const Ctx save = *c;
+            uint8_t box[24];
+            const uint32_t layer = rt_ld32(G(dev + 348));
+            memcpy(box, G(dev + 384), 24);
+            c->sp -= 64;
+            c->x[0] = c->sp;
+            c->x[1] = rt_ld64(G(pl + 176));
+            c->x[2] = c->x[3] = 0;
+            f_96b63c(c);
+            memcpy(G(dev + 384), G(c->sp), 24);
+            rt_st32(G(dev + 348), rt_ld32(G(pl + 348)));
+            const int blocked = *(uint8_t *)G(dev + 0x2c26);
+            *(uint8_t *)G(dev + 0x2c26) = 0;
+            c->x[0] = pl;
+            f_a1def0(c);
+            memcpy(G(dev + 384), box, 24);
+            rt_st32(G(dev + 348), layer);
+            *c = save;
+            rt_log("[tower] burrowed on the device (was blocked %d): its player %#llx, state %d\n", blocked,
+                   (unsigned long long)rt_ld64(G(dev + 640)), (int)rt_ld32(G(dev + 604)));
+        }
+    }
+    f_a28a54_orig(c);
+}
 static void phys_stats_tick(void);
 static int g_in_fixed;     /* in Game::FixedUpdate (MINA_RPU_STATS: where the passes update) */
 volatile int g_game_stage; /* the watchdog's view: 2 in Game::FixedUpdate, 1 in Game::Update */

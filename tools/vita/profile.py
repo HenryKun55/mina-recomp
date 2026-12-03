@@ -19,7 +19,8 @@ from collections import defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 VITASDK = os.environ.get("VITASDK", os.path.expanduser("~/vitasdk"))
-ELF = os.path.join(ROOT, "build-vita", "mina")
+BUILD = os.environ.get("BUILD", os.path.join(ROOT, "build-vita"))
+ELF = os.path.join(BUILD, "mina")
 MACHO = os.path.join(ROOT, "gamedata", "app", "Contents", "MacOS", "MinaTheHollower")
 
 args = sys.argv[1:]
