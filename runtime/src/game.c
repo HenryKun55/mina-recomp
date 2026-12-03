@@ -1501,7 +1501,22 @@ static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n)
 typedef struct RpuMemo {
     uint32_t rp, in_len, in_cap, out_len, out_cap;
     uint8_t *in, *out;
+    uint32_t seen, cam, missed;     /* the last call's pass and cameras, misses in a row */
 } RpuMemo;
+/* the cameras of a pass, summed up (only to guess whether keeping its result can pay) */
+static uint32_t rpu_cam_sum(uint8_t *gm_, uint64_t RP)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t v = 0; v < 5; v++) {
+        const uint64_t cam = lp(RP + 0x10 + 8 * v);
+        if (!cam)
+            continue;
+        const uint32_t *w = GP(cam);
+        for (int i = 0; i < 32; i++)
+            h = (h ^ w[i]) * 16777619u;
+    }
+    return h;
+}
 static RpuMemo rpu_memo[64];
 static uint8_t *rpu_gbuf;
 static uint32_t rpu_gcap;
@@ -1712,13 +1727,22 @@ static void render_pass_update(Ctx *c)
         memo_off = getenv("MINA_NO_RPU_MEMO") != NULL;
     uint32_t in_len = 0;
     if (!memo_off && rpu_known_sort((uint32_t)lp(RP + 0x128))) {
-        const RpuMemo *m = rpu_slot(RP);
+        RpuMemo *m = rpu_slot(RP);
         if (m->rp == (uint32_t)RP && rpu_match(gm_, RP, m)) {
             rpu_restore_out(gm_, RP, m);
             rpu_hits++;
+            m->missed = 0;
             return;
         }
-        in_len = rpu_gather(gm_, RP);
+        /* kept for the next call only when it may serve: not with the camera moving (its
+         * matrices are among the inputs), and one call in four of a pass that keeps missing */
+        const uint32_t cam = rpu_cam_sum(gm_, RP);
+        const int still = m->seen == (uint32_t)RP && m->cam == cam;
+        m->seen = (uint32_t)RP;
+        m->cam = cam;
+        m->missed++;
+        if (still && (m->missed <= 4 || (m->missed & 3) == 0))
+            in_len = rpu_gather(gm_, RP);
     }
     rpu_misses++;
     const uint64_t lists_before = lp(RP + 0x1f0) ^ lp(RP + 0x218) * 3u ^ lp(RP + 0x148) * 7u;
