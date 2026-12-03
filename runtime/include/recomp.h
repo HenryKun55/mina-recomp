@@ -9,6 +9,9 @@
 #ifndef MINA_RECOMP_H
 #define MINA_RECOMP_H
 
+/* gen.py --hot: the functions that run in the profiles together, the others for size and apart */
+#define RT_HOT __attribute__((hot))
+#define RT_COLD __attribute__((cold))
 #include <math.h>
 
 #include <stdint.h>

@@ -35,6 +35,7 @@ set(GEN_INPUTS
   ${CMAKE_SOURCE_DIR}/tools/analysis/macho.py
   ${CMAKE_SOURCE_DIR}/runtime/natives.txt
   ${CMAKE_SOURCE_DIR}/runtime/timed.txt
+  ${CMAKE_SOURCE_DIR}/runtime/hot.txt
   ${MINA_EXE})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GEN_INPUTS})
 # MINA_PROFILE: every recompiled function records its index while it runs, for
@@ -45,10 +46,16 @@ if(MINA_PROFILE)
   set(MINA_GEN_PROFILE --profile)
   add_compile_definitions(MINA_PROFILE=1)
 endif()
+# MINA_HOT: functions that never ran in the profiles (not in runtime/hot.txt) compiled for size, apart
+option(MINA_HOT "separate the code that runs from the rest (runtime/hot.txt)" ${VITA})
+set(MINA_GEN_HOT "")
+if(MINA_HOT)
+  set(MINA_GEN_HOT --hot ${CMAKE_SOURCE_DIR}/runtime/hot.txt)
+endif()
 execute_process(
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/recomp/gen.py ${MINA_EXE} ${GEN_DIR}
           --natives ${CMAKE_SOURCE_DIR}/runtime/natives.txt --timed ${CMAKE_SOURCE_DIR}/runtime/timed.txt
-          ${MINA_GEN_PROFILE}
+          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT}
   RESULT_VARIABLE GEN_RESULT)
 if(NOT GEN_RESULT EQUAL 0)
   message(FATAL_ERROR "recompilation failed")

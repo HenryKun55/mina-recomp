@@ -92,6 +92,37 @@ static inline void put_box(void *dst, const float *b)
 /* MINA_FPS: fixed updates (Game::FixedUpdate) and updates per presented frame,
  * and the time spent in them */
 uint32_t g_fixed_updates, g_updates;
+/* Memory asked for ahead of its use (PLD): the Vita's Cortex-A9 runs with its data prefetcher
+ * off, every line of the objects walked each step is a wait of its own. Only hints: the same
+ * results. Off until the console shows a gain (Vita3K, without caches: 5% more work):
+ * MINA_AHEAD=1. MINA_AB=1: on and off by turns of 30 steps, the mean step of
+ * each logged every 1200 (a comparison in the same place, on the console). */
+static int g_ahead;
+#define AHEAD(p) __builtin_prefetch(p)
+static void ahead_ab(uint64_t step_us)
+{
+    static int ab = -1;
+    static uint32_t n, cnt[2];
+    static uint64_t us[2];
+    if (ab < 0) {
+        ab = getenv("MINA_AB") != NULL;
+        g_ahead = getenv("MINA_AHEAD") != NULL;
+    }
+    if (!ab)
+        return;
+    if (step_us < 40000 && n % 30 > 1) {      /* not a load, not the first two steps of a turn */
+        us[g_ahead] += step_us;
+        cnt[g_ahead]++;
+    }
+    if (++n % 30 == 0)
+        g_ahead = !g_ahead;
+    if (n % 1200 == 0 && cnt[0] && cnt[1]) {
+        rt_log("[ab] prefetch off %.3f ms a step (%u), on %.3f ms (%u): %+.1f%%\n", us[0] / 1000.0 / cnt[0], cnt[0],
+               us[1] / 1000.0 / cnt[1], cnt[1],
+               100.0 * ((double)us[1] / cnt[1] - (double)us[0] / cnt[0]) / ((double)us[0] / cnt[0]));
+        us[0] = us[1] = cnt[0] = cnt[1] = 0;
+    }
+}
 uint64_t g_fixed_us, g_update_us;
 uint32_t g_composites, g_bounds;        /* calls (MINA_FPS) */
 uint32_t g_recalcs, g_recalc_same;      /* RecalcWorldTransform runs, and those whose matrix came out unchanged (MINA_RECALC_STATS) */
@@ -303,6 +334,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     rate_step_us = now_us() - t0;
     rate_fixed_since++;
     g_fixed_us += rate_step_us;
+    ahead_ab(rate_step_us);
     if (spk_)
         spk_check(c, &spk, "fixed update");
     static int heavy;          /* consecutive fixed updates moving thousands of transforms */
@@ -670,6 +702,11 @@ static void recalc_world_transform(Ctx *c)
     CALLS(0);
     GM_BEGIN;
     const uint64_t O = c->x[0];
+    if (g_ahead) {
+        static const uint16_t at[] = { 0x60, 0x80, 0xa0, 0x180, 0x1a0, 0x1c0, 0x1e0, 0x200, 0x248, 0x268, 0x2b8 };
+        for (unsigned k = 0; k < sizeof at / sizeof *at; k++)
+            AHEAD(GP(O + at[k]));
+    }
     const XForm *W = GP(c->x[1]);
     const uint64_t saved_sp = c->sp;
     const uint64_t sp = saved_sp - 0xf0;
@@ -677,6 +714,17 @@ static void recalc_world_transform(Ctx *c)
     XForm *L = GP(sp + 0x8), *Wc = GP(sp + 0x30), *R = GP(sp + 0x60);
 
     const uint64_t par = lp(O + 0x200);
+    if (g_ahead) {         /* where the results go (written after the maths), and what is read of the parent */
+        const uint64_t m = lp(O + 0x60), b = lp(O + 0x80);
+        AHEAD(GP(m));
+        AHEAD(GP(m + 32));
+        AHEAD(GP(b));
+        if (par) {
+            AHEAD(GP(par + 0x78));
+            AHEAD(GP(par + 0x98));
+            AHEAD(GP(par + 0xbc));
+        }
+    }
     if (par && !(*(uint8_t *)GP(O + 0x1f8) & 2)) {
         rt_st32(GP(O + 0x1dc), rt_ld32(GP(par + 0xbc)));
         rt_st32(GP(O + 0x1e4), rt_ld32(GP(O + 0x1e4)) | 0x20);
@@ -6334,6 +6382,29 @@ static void uq_report(void)
 void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c);
 void nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(Ctx *c);
 void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c);
+static int uq_remove_marked(Ctx *c, uint64_t Q, uint64_t F);
+/* the lines the next item's callback reads first, by the function its kind called last */
+static uint32_t uq_kind_mp[64], uq_kind_fn[64];
+static inline void uq_ahead(uint8_t *gm_, uint64_t it)
+{
+    const uint32_t o = (uint32_t)L64(it) + (uint32_t)((int32_t)(uint32_t)L64(it + 0x10) >> 1);
+    const uint32_t mp = (uint32_t)L64(it + 8), k = mp >> 2 & 63;
+    const uint32_t fn = uq_kind_mp[k] == mp ? uq_kind_fn[k] : 0;
+    if (fn == 0x19a7b04) {           /* GameAnim::PostUpdate: its flags */
+        AHEAD(GP(o + 0x1e4));
+    } else if (fn == 0x19a7af0) {    /* GameAnim::Update */
+        static const uint16_t at[] = { 0x10, 0x40, 0x110, 0x158, 0x17c, 0x1c9, 0x1e4, 0x248, 0x2d0, 0x3d8 };
+        for (unsigned i = 0; i < sizeof at / sizeof *at; i++)
+            AHEAD(GP(o + at[i]));
+    } else if (fn == 0x1981fc4) {    /* CombatCore::Update */
+        static const uint16_t at[] = { 0x10, 0xc0, 0xd8, 0x1c8, 0x1e0, 0x268, 0x288 };
+        for (unsigned i = 0; i < sizeof at / sizeof *at; i++)
+            AHEAD(GP(o + at[i]));
+    } else {
+        AHEAD(GP(o));
+        AHEAD(GP(o + 0x20));
+    }
+}
 void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
 {
     static int on = -1;
@@ -6396,11 +6467,18 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
     for (uint64_t page = L64(Q + 0x28); page; page = L64(page + 8)) {
         for (uint64_t i = 0; i < L64(page + 0x10); i++) {
             const uint64_t it = page + 0x18 + 0x28 * i;
+            if (g_ahead) {
+                AHEAD(GP(it + 0x28 * 6));
+                if (i + 2 < L64(page + 0x10))
+                    uq_ahead(gm_, it + 0x28 * 2);
+            }
             if (L64(it + 0x18))
                 continue;
             const uint64_t obj = L64(it), mp = L64(it + 8), adj = L64(it + 0x10);
             const uint64_t x0 = obj + (uint64_t)((int64_t)adj >> 1);
             const uint64_t fn = (adj & 1) ? L64(L64(x0) + (uint32_t)mp) : mp;
+            uq_kind_mp[(uint32_t)mp >> 2 & 63] = (uint32_t)mp;
+            uq_kind_fn[(uint32_t)mp >> 2 & 63] = (uint32_t)fn;
             c->x[0] = x0;
             c->x[1] = L64(Q + 0x38);
             c->x[8] = fn;
@@ -6433,7 +6511,8 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
         }
     }
     c->sp = F;
-    for (uint64_t pi = 0, ii = 0;;) {
+    const int batched = uq_remove_marked(c, Q, F);
+    for (uint64_t pi = 0, ii = 0; !batched;) {
         if (pi >= L64(F + 0x60))
             break;
         const uint64_t pages = L64(F + 0x40);
@@ -8591,6 +8670,164 @@ void nat__ZN11ycGpuBuffer6UploadEPv(Ctx *c)
  * (nothing moves then). The console's profile: this function in 195 of 459 game-update spikes
  * (a room's entities going at once: every removal moves the whole rest of the page). */
 void f_1e5f8c_orig(Ctx *c);
+void f_1e6520_orig(Ctx *c);
+/* The moved items' positions in the hash are only read by Remove(callback): they are left as
+ * they were (never below the real one: items only move down) and put right there, for the one
+ * item asked for (uq_fix): its key is in its page once (MINA_VERIFY_UQ=1 checks). The items
+ * marked during an update (a handle at +0x18) still get theirs at once. */
+static int uq_lazy(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = !rt_native_off("__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo") &&
+             !rt_native_off("__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueCallback") && !getenv("MINA_UQ_EAGER");
+    return on;
+}
+static uint32_t uq_hint_page, uq_hint_idx;     /* the last removal: the next is often beside it */
+static void uq_fix(uint64_t Q, uint64_t key)
+{
+    GM_BEGIN;
+    const uint64_t tbl = L64(Q + 0x40), cap = L64(Q + 0x48), C = 0xd6e8feb86659fd93ull;
+    if (!key || !tbl || !cap)
+        return;
+    uint64_t h = key ^ (key >> 32);
+    h *= C;
+    h ^= h >> 32;
+    h *= C;
+    h ^= h >> 32;
+    h &= cap - 1;
+    for (uint64_t n = L64(Q + 0x50) + 1;; h = (h + 1) & (cap - 1)) {
+        const uint64_t v = L64(tbl + h * 8);
+        if (v == key)
+            break;
+        if (!v || !--n)
+            return;
+    }
+    const uint64_t val = L64(Q + 0x70) + h * 16, P = L64(val), was = L64(val + 8);
+    const uint32_t cnt = (uint32_t)L64(P + 0x10);
+    const uint8_t *items = GP(P + 0x18);
+#define UQ_IS(i) (rt_ld64(items + (size_t)(i) * 40) == key && !rt_ld64(items + (size_t)(i) * 40 + 0x18))
+    int64_t at = -1;
+    if (was < cnt && UQ_IS(was))
+        at = (int64_t)was;
+    if (at < 0 && uq_hint_page == (uint32_t)P) {
+        const uint32_t lo = uq_hint_idx > 4 ? uq_hint_idx - 4 : 0;
+        for (uint32_t i = lo; i < lo + 12 && i < cnt && i <= was; i++)
+            if (UQ_IS(i)) {
+                at = i;
+                break;
+            }
+    }
+    if (at < 0)
+        for (int64_t i = (was < cnt ? (int64_t)was : (int64_t)cnt) - 1; i >= 0; i--)
+            if (UQ_IS(i)) {
+                at = i;
+                break;
+            }
+    static int verify = -1;
+    if (verify < 0)
+        verify = getenv("MINA_VERIFY_UQ") != NULL;
+    if (verify || at < 0) {
+        static uint32_t n, bad;
+        int same = 0;
+        for (uint32_t i = 0; i < cnt; i++)
+            same += UQ_IS(i);
+        if (same != 1 || at < 0 || (uint64_t)at > was) {
+            if (bad++ < 20)
+                rt_log("[verify] update queue: %d items with key %#llx in a page of %u (kept %llu, found %lld)\n", same,
+                       (unsigned long long)key, cnt, (unsigned long long)was, (long long)at);
+        }
+        if ((++n & 1023) == 0)
+            rt_log("[verify] update queue: %u removals checked, %u wrong (page of %u)\n", n, bad, cnt);
+    }
+    if (at >= 0) {
+        if ((uint64_t)at != was)
+            rt_st64(GP(val + 8), (uint64_t)at);
+        uq_hint_page = (uint32_t)P;
+        uq_hint_idx = (uint32_t)at;
+    }
+#undef UQ_IS
+}
+void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueCallback(Ctx *c)
+{
+    if (uq_lazy())
+        uq_fix(c->x[0], rt_ld64(G((uint32_t)c->x[1])));
+    f_1e6520_orig(c);
+}
+/* The items marked for removal during an update (its list at F+0x10: page, index), each page
+ * compacted once instead of moved down for every one; a page left empty goes as in the game's
+ * code, at its last item's turn. 0: not done (the caller's loop, one at a time). */
+static int uq_remove_marked(Ctx *c, uint64_t Q, uint64_t F)
+{
+    GM_BEGIN;
+    if (!uq_lazy() || !L64(F + 0x60))
+        return !L64(F + 0x60);
+    struct { uint32_t page, marked, left, alive; } pg[64];
+    int npg = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const uint64_t tab = L64(F + 0x40), n = L64(F + 0x60), base = L64(F + 0x10), stride = L64(F + 0x18);
+        for (uint64_t pi = 0; pi < n; pi++) {
+            const uint64_t vp = L64(tab + 8 * pi), cnt = L64(vp);
+            for (uint64_t ii = 0; ii < cnt; ii++) {
+                const uint32_t P = (uint32_t)L64(vp + base + stride * ii);
+                int k = npg - 1;
+                while (k >= 0 && pg[k].page != P)
+                    k--;
+                if (!pass) {
+                    if (k < 0) {
+                        if (npg == 64)
+                            return 0;
+                        k = npg++;
+                        pg[k].page = P;
+                        pg[k].marked = 0;
+                    }
+                    pg[k].marked++;
+                    continue;
+                }
+                if (pg[k].alive) {
+                    if (!pg[k].left)
+                        continue;            /* compacted at its first item */
+                    pg[k].left = 0;
+                    uint8_t *items = GP(P + 0x18);
+                    const uint32_t have = (uint32_t)L64(P + 0x10);
+                    uint32_t to = 0;
+                    for (uint32_t i = 0; i < have; i++)
+                        if (!rt_ld64(items + (size_t)i * 40 + 0x18)) {
+                            if (to != i)
+                                memcpy(items + (size_t)to * 40, items + (size_t)i * 40, 40);
+                            to++;
+                        }
+                    rt_st64(GP(P + 0x10), to);
+                } else if (--pg[k].left) {
+                    rt_st64(GP(P + 0x10), pg[k].left);
+                } else {
+                    rt_st64(GP(P + 0x10), 1);
+                    c->x[0] = Q;
+                    c->x[1] = P;
+                    c->x[2] = 0;
+                    f_1e5f8c_orig(c);
+                }
+            }
+        }
+        if (!pass)
+            for (int k = 0; k < npg; k++) {
+                const uint8_t *items = GP(pg[k].page + 0x18);
+                const uint32_t have = (uint32_t)L64(pg[k].page + 0x10);
+                uint32_t m = 0;
+                for (uint32_t i = 0; i < have; i++)
+                    m += rt_ld64(items + (size_t)i * 40 + 0x18) != 0;
+                if (m != pg[k].marked) {
+                    static int told;
+                    if (told++ < 8)
+                        rt_log("[uq] a page has %u marked items, the list %u: one at a time\n", m, pg[k].marked);
+                    return 0;
+                }
+                pg[k].left = m;
+                pg[k].alive = have - m;
+            }
+    }
+    return 1;
+}
 void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo(Ctx *c)
 {
     static int off = -1;
@@ -8608,6 +8845,9 @@ void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo(Ctx *c)
         uint8_t *items = GP(P + 0x18);
         memmove(items + idx * 40, items + (idx + 1) * 40, (size_t)(cnt - idx - 1) * 40);
         const uint64_t T = L64(Q + 0x38);
+        const int lazy = uq_lazy();
+        if (lazy && !T)         /* no update running: nothing marked */
+            idx = cnt;
         const uint64_t tbl = L64(Q + 0x40), cap = L64(Q + 0x48), probes = L64(Q + 0x50) + 1, vals = L64(Q + 0x70);
         const uint64_t mask = cap - 1, C = 0xd6e8feb86659fd93ull;
         /* the handle table's shape, read once (a 64-bit division per item was a library call
@@ -8622,6 +8862,8 @@ void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo(Ctx *c)
             const uint8_t *it = items + idx * 40;
             const uint64_t k = rt_ld64(it + 0x18);
             uint64_t at;
+            if (!k && lazy)
+                continue;
             if (k) {
                 uint64_t pg, o;
                 const uint64_t j = k - 1;

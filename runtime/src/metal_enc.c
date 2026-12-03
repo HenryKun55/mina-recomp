@@ -2524,7 +2524,7 @@ static void be_copy_to_gpu(MBuffer *s, MBuffer *d, uint32_t so, uint32_t dof, ui
         static int keep = -1;
         if (keep < 0)
             keep = getenv("MINA_KEEP_STAGING") != NULL;
-        if (!keep && so == 0 && n == s->length && !s->fresh)
+        if (!keep && so == 0 && n == s->length && !s->fresh && !metal_stage_uploaded(s))
             metal_buf_give_back(s);
     }
 }

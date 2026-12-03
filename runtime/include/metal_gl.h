@@ -69,6 +69,8 @@ typedef struct MBuffer {
     int given_back;          /* its memory went after an upload (saved holds its bytes) */
     int reading;             /* uploads reading its memory now (render thread): not given back meanwhile */
     const void *maker;       /* the thread (Ctx) that made it */
+    int retire;              /* staging: 1 its maker went on to a newer one, 2 uploaded: its memory can go back */
+    volatile int pinned;     /* the staging worker is on it: not freed meanwhile */
     uint32_t gl_size;        /* private: bytes of its GL buffer (big ones hold their data, not all their length) */
     uint32_t gl_used;        /* private: bytes up to the last nonzero one written whole */
     uint32_t born;           /* (MINA_BUFAGE) the frame it was made in */
@@ -79,6 +81,8 @@ typedef struct MBuffer {
 uint32_t metal_buf_mem(MBuffer *b);
 /* a staging buffer's guest memory goes, its bytes up to the last nonzero one kept */
 int metal_buf_give_back(MBuffer *b);
+/* an uploaded tile staging buffer, left to the staging worker (0: no worker, do it here) */
+int metal_stage_uploaded(MBuffer *b);
 
 typedef struct MTexture {
     uint32_t type, format, width, height, depth, mips, samples, usage, storage;

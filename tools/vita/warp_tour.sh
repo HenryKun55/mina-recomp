@@ -1,0 +1,38 @@
+#!/bin/sh
+# One session through several levels (the game's own warp from each to the next): room loads and
+# unloads, for crashes, leaks and the natives' checks. Stops at the first level that does not come up.
+# usage: [BUILD=dir] [STAY=30] tools/vita/warp_tour.sh "LEVEL ..." [ENV=VALUE ...]
+#        e.g. tools/vita/warp_tour.sh "overworld/hub core/mansion" MINA_VERIFY_UQ=1
+set -u
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+LEVELS=$1; shift
+D=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}/fs/ux0/data/mina
+BUILD=${BUILD:-$ROOT/build-vita}; export BUILD
+{ echo MINA_FPS=1; echo MINA_WARP=1; for kv in "$@"; do echo "$kv"; done; } > "$D/env.txt"
+"$ROOT/tools/vita/stop.sh"
+rm -f "$D/warp.txt" "$D/mina.log"
+(MHZ=${MHZ:-240} GPU_SCALE=0 "$ROOT/tools/run_vita3k.sh" 3000 > /dev/null 2>&1 &)
+sleep 5
+pid=$(pgrep -f "MacOS/Vita3K -c .*vita3k-mina" | head -1)
+"$ROOT/tools/vita/drive.py" 300 --until title | tail -1
+st=0; n=0
+for l in $LEVELS; do
+    n=$((n + 1))
+    echo "levels/$l" > "$D/warp.txt"
+    t=0
+    until [ "$(/usr/bin/grep -ac '^\[warp\] .* -> level' "$D/mina.log")" -ge $n ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1; t=$((t + 1)); [ $t -gt 90 ] && break
+    done
+    sleep "${STAY:-30}"
+    if ! kill -0 "$pid" 2>/dev/null; then echo "$l: the game is gone"; st=1; break; fi
+    if [ "$(/usr/bin/grep -ac '^\[warp\] .* -> level' "$D/mina.log")" -lt $n ]; then echo "$l: no warp"; st=1; break; fi
+    echo "$l: $(/usr/bin/grep -a '^\[fps\] [0-9]' "$D/mina.log" | tail -1 | cut -c1-190)"
+done
+[ -n "${SHOT:-}" ] && "$ROOT/tools/vita/vkey.sh" "$SHOT"
+"$ROOT/tools/vita/stop.sh"
+bad=$(/usr/bin/grep -ac "Invalid read\|Invalid write" "$BUILD/vita3k.log")
+echo "invalid memory accesses: $bad; fatal lines: $(/usr/bin/grep -aci 'fatal' "$D/mina.log")"
+[ "$bad" -gt 0 ] && st=1
+echo MINA_FPS=1 > "$D/env.txt"
+exit $st

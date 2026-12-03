@@ -953,10 +953,14 @@ static void d_supportsSampleCount(Ctx *c) { RET(MARG(0) == 1 || MARG(0) == 2 || 
 static void d_true(Ctx *c) { RET(1); }
 static void d_maxBufferLength(Ctx *c) { RET(256u << 20); }
 
+#define TILE_STAGING_LEN 0x13ffb0u   /* ycGpuBuffer of a tile level (WorldRegion::StartRunning) */
 /* live buffers, for the memory report */
 static MBuffer *live_bufs[8192];
 static int nlive_bufs;
 static pthread_mutex_t bufs_lock = PTHREAD_MUTEX_INITIALIZER;
+/* the tile staging buffers that still have their memory (with bufs_lock) */
+static MBuffer *stage_live[256];
+static int nstage_live;
 static uint32_t bufage_frame;
 static int bufage = -1;
 static void buf_track(MBuffer *b, int add)
@@ -986,7 +990,15 @@ static void buf_track(MBuffer *b, int add)
     if (add) {
         if (nlive_bufs < 8192)
             live_bufs[nlive_bufs++] = b;
+        if (b->length == TILE_STAGING_LEN && b->contents && nstage_live < 256)
+            stage_live[nstage_live++] = b;
     } else {
+        if (b->length == TILE_STAGING_LEN)
+            for (int i = 0; i < nstage_live; i++)
+                if (stage_live[i] == b) {
+                    stage_live[i] = stage_live[--nstage_live];
+                    break;
+                }
         for (int i = 0; i < nlive_bufs; i++)
             if (live_bufs[i] == b) {
                 live_bufs[i] = live_bufs[--nlive_bufs];
@@ -1066,7 +1078,6 @@ void metal_buffers_report(void)
 }
 #endif
 
-#define TILE_STAGING_LEN 0x13ffb0u   /* ycGpuBuffer of a tile level (WorldRegion::StartRunning) */
 /* The tile levels' staging buffers (1.25 MiB, given back after their upload
  * and made again when asked for) went to newlib's heap and back all the time:
  * with the heap ~90% used, its free space ended in thousands of pieces and a
@@ -1090,6 +1101,7 @@ static int nstage_known;
 #define STAGE_ARENA_MAX 64
 static uint32_t stage_arena[STAGE_ARENA_MAX], stage_arena_free[STAGE_ARENA_MAX];
 static int nstage_arena, nstage_arena_free, stage_arena_tried;
+static uint8_t stage_arena_clean[STAGE_ARENA_MAX];   /* all zero (since it went back), not a pak's bytes */
 #if defined(__vita__)
 #include <psp2/kernel/sysmem.h>
 static void stage_arena_init(void)
@@ -1191,9 +1203,10 @@ static int stage_in_arena(uint32_t a)
 {
     for (int i = 0; i < nstage_arena; i++)
         if (stage_arena[i] == a)
-            return 1;
+            return 1 + i;
     return 0;
 }
+static uint32_t used_len(uint32_t a, uint32_t len);
 static uint32_t stage_alloc(uint32_t len)
 {
     if (len == TILE_STAGING_LEN) {
@@ -1207,7 +1220,21 @@ static uint32_t stage_alloc(uint32_t len)
             a = nstage_pool ? stage_pool[--nstage_pool] : 0;
         pthread_mutex_unlock(&stage_lock);
         if (a) {
-            memset(G(a), 0, len);      /* whole: the game may write through an old pointer */
+            static int verify = -1;
+            if (verify < 0)
+                verify = getenv("MINA_VERIFY_STAGE") != NULL;
+            if (verify) {
+                static uint32_t n, bad;
+                const uint32_t u = used_len(a, len);
+                bad += u != 0;
+                if (u || (++n & 63) == 0)
+                    rt_log("[verify] staging blocks taken again: %u, %u written after they went back (%u bytes)\n", n, bad, u);
+            }
+            /* cleared when it went back (1.2 ms here on the console, on the game thread; nothing
+             * was found written after that: MINA_VERIFY_STAGE); a pak's bytes the first time */
+            const int k = stage_in_arena(a);
+            if (verify || (k && !stage_arena_clean[k - 1]))
+                memset(G(a), 0, len);
             return a;
         }
         const uint32_t b = gcalloc(1, len);
@@ -1234,6 +1261,7 @@ static void stage_free(uint32_t a, uint32_t len, uint32_t used)
     if (len == TILE_STAGING_LEN && stage_in_arena(a)) {
         memset(G(a), 0, used);
         pthread_mutex_lock(&stage_lock);
+        stage_arena_clean[stage_in_arena(a) - 1] = 1;
         stage_arena_free[nstage_arena_free++] = a;
         pthread_mutex_unlock(&stage_lock);
         return;
@@ -1286,10 +1314,164 @@ static uint32_t used_len(uint32_t a, uint32_t len)
         last--;
     return last;
 }
+/* ---- the staging worker (Vita) ----------------------------------------------------------
+ * Giving back a tile staging buffer reads, copies and clears up to 1.25 MiB: 7 ms on the
+ * console, on the game thread once a room's layers had used the spare blocks (42% of all its
+ * spike time; a room change 510 ms, 85% here) and on the renderer after each upload. A thread
+ * of its own does it, on the cores the game and the renderer do not use (rt_background_cores):
+ * the buffers whose maker went on to a newer one as soon as blocks run low, the uploaded ones
+ * always, and the memory of those the game let go. MINA_NO_STAGE_WORKER: as before. */
+#if defined(__vita__)
+static SceUID sw_sema = -1;
+static int sw_on = -1;
+static uint32_t sw_dirty[STAGE_ARENA_MAX];
+static int nsw_dirty;
+static volatile int sw_busy;
+static uint32_t sw_done[3], sw_waits, sw_heap;      /* buffers given back, blocks cleaned; waits and heap blocks of the makers */
+static int stage_spare(void)
+{
+    pthread_mutex_lock(&stage_lock);
+    const int n = stage_arena_tried ? nstage_arena_free + nstage_pool : 99;
+    pthread_mutex_unlock(&stage_lock);
+    return n;
+}
+static int sw_main(SceSize n_, void *a_)
+{
+    (void)n_;
+    (void)a_;
+    for (;;) {
+        sceKernelWaitSema(sw_sema, 1, NULL);
+        sw_busy = 1;
+        for (;;) {
+            pthread_mutex_lock(&stage_lock);
+            const uint32_t d = nsw_dirty ? sw_dirty[--nsw_dirty] : 0;
+            pthread_mutex_unlock(&stage_lock);
+            if (d) {
+                stage_free(d, TILE_STAGING_LEN, TILE_STAGING_LEN);
+                sw_done[1]++;
+                continue;
+            }
+            const int low = stage_spare() < 9;
+            MBuffer *b = NULL;
+            pthread_mutex_lock(&bufs_lock);
+            for (int i = 0; i < nstage_live && !b; i++) {
+                MBuffer *x = stage_live[i];
+                if (x->contents && !x->reading && (x->retire == 2 || (x->retire == 1 && low && x->contents_asked == 1))) {
+                    b = x;
+                    b->pinned = 1;
+                }
+            }
+            pthread_mutex_unlock(&bufs_lock);
+            if (!b)
+                break;
+            const int ok = metal_buf_give_back(b);
+            pthread_mutex_lock(&bufs_lock);
+            if (ok) {
+                sw_done[0]++;
+                for (int i = 0; i < nstage_live; i++)
+                    if (stage_live[i] == b) {
+                        stage_live[i] = stage_live[--nstage_live];
+                        break;
+                    }
+            } else {
+                b->retire = 0;       /* in use: its upload or its end comes back to it */
+            }
+            b->pinned = 0;
+            pthread_mutex_unlock(&bufs_lock);
+        }
+        sw_busy = 0;
+    }
+    return 0;
+}
+static int sw_start(void)
+{
+    static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
+    if (sw_on >= 0)
+        return sw_on;
+    pthread_mutex_lock(&l);
+    if (sw_on < 0) {
+        int rt_background_cores(void);
+        const int cores = rt_background_cores() ? rt_background_cores() : SCE_KERNEL_CPU_MASK_USER_2;
+        int on = 0;
+        if (!getenv("MINA_NO_STAGE_WORKER") && !getenv("MINA_KEEP_STAGING")) {
+            sw_sema = sceKernelCreateSema("mina_staging", 0, 0, 0x7fffffff, NULL);
+            const SceUID t = sceKernelCreateThread("mina_staging", sw_main, 168, 0x10000, 0, cores, NULL);
+            on = sw_sema >= 0 && t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0;
+        }
+        rt_log("[thread] staging worker: %s, cores %#x\n", on ? "on" : "off", cores);
+        sw_on = on;
+    }
+    pthread_mutex_unlock(&l);
+    return sw_on;
+}
+/* a new staging buffer is about to be made by this thread: its older ones can go back */
+static void sw_next(const void *maker)
+{
+    int mine = 0;
+    pthread_mutex_lock(&bufs_lock);
+    for (int i = 0; i < nstage_live; i++) {
+        MBuffer *x = stage_live[i];
+        if (x->maker == maker && !x->retire)
+            x->retire = 1;
+        mine += x->retire && x->contents_asked == 1;
+    }
+    pthread_mutex_unlock(&bufs_lock);
+    const int spare = stage_spare();
+    if (spare < 9 && mine)
+        sceKernelSignalSema(sw_sema, 1);
+    if (spare == 0) {
+        pthread_mutex_lock(&stage_lock);
+        const int heap_ok = nstage_known < 6;      /* 7.5 MiB more of the heap, then kept as blocks */
+        pthread_mutex_unlock(&stage_lock);
+        if (heap_ok) {
+            sw_heap++;
+        } else if (mine || sw_busy) {
+            sw_waits++;
+            for (int i = 0; i < 40 && stage_spare() == 0; i++)
+                sceKernelDelayThread(500);
+        }
+    }
+    static uint32_t n;
+    if ((++n & 255) == 0)
+        rt_log("[stage] %u made: worker gave back %u, cleaned %u; the makers waited %u times, took %u from the heap\n", n,
+               sw_done[0], sw_done[1], sw_waits, sw_heap);
+}
+int metal_stage_uploaded(MBuffer *b)
+{
+    if (b->length != TILE_STAGING_LEN || !sw_start())
+        return 0;
+    pthread_mutex_lock(&bufs_lock);
+    b->retire = 2;
+    pthread_mutex_unlock(&bufs_lock);
+    sceKernelSignalSema(sw_sema, 1);
+    return 1;
+}
+/* the memory of a staging buffer that is gone */
+static int sw_clean(uint32_t a)
+{
+    if (!sw_start())
+        return 0;
+    pthread_mutex_lock(&stage_lock);
+    const int ok = nsw_dirty < STAGE_ARENA_MAX && (stage_in_arena(a) || stage_is_known(a));
+    if (ok)
+        sw_dirty[nsw_dirty++] = a;
+    pthread_mutex_unlock(&stage_lock);
+    if (ok)
+        sceKernelSignalSema(sw_sema, 1);
+    return ok;
+}
+#else
+int metal_stage_uploaded(MBuffer *b) { (void)b; return 0; }
+static int sw_clean(uint32_t a) { (void)a; return 0; }
+#endif
 static void buf_dealloc(void *h)
 {
     MBuffer *b = h;
     buf_track(b, 0);
+#if defined(__vita__)
+    while (b->pinned)
+        sceKernelDelayThread(200);
+#endif
     if (b->gl) {
         gpu_lock();
         glDeleteBuffers(1, &b->gl);
@@ -1297,7 +1479,8 @@ static void buf_dealloc(void *h)
     }
     free(b->shadow);
     free(b->saved);
-    if (!b->fresh && !b->gpu_only && b->contents)
+    if (!b->fresh && !b->gpu_only && b->contents &&
+        !(b->length == TILE_STAGING_LEN && sw_clean(b->contents)))
         stage_free(b->contents, b->length,
                    b->length == TILE_STAGING_LEN ? used_len(b->contents, b->length) : 0);
 }
@@ -1339,6 +1522,12 @@ static void d_newBufferWithLength(Ctx *c)
     const uint64_t t0 = a_now();
     uint64_t t1 = t0;
     b->maker = thread_ctx();
+#if defined(__vita__)
+    if (b->length == TILE_STAGING_LEN && sw_start()) {
+        sw_next(b->maker);
+        t1 = a_now();
+    } else
+#endif
     if (b->length == TILE_STAGING_LEN) {
         static int keep = -1;
         if (keep < 0)
