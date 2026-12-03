@@ -195,8 +195,28 @@ void nat__ZN6Player6UpdateEf(Ctx *c)
         const uint32_t ent = (uint32_t)rt_ld64(G(pl + 16));
         const uint32_t world = ent ? (uint32_t)rt_ld64(G(ent + 80)) : 0;
         const uint32_t node = world ? (uint32_t)rt_ld64(G(world + 1960)) : 0;
-        const uint32_t dev = node ? (uint32_t)rt_ld64(G(node + 8)) : 0;
-        static int last = -1;
+        /* the bottom device (+0x2c25 clear: its end is the climb); the top one's is the finale.
+         * MINA_TOWER_TEST=top: that one */
+        static int last = -1, listed;
+        uint32_t dev = 0, n = node;
+        const int top = getenv("MINA_TOWER_TEST")[0] == 't';
+        for (; n; n = (uint32_t)rt_ld64(G(n + 24))) {
+            const uint32_t d = (uint32_t)rt_ld64(G(n + 8));
+            if (!listed)
+                rt_log("[tower] device %#x: top %d, blocked %d, type %d, state %d, at %.1f %.1f %.1f\n", d,
+                       *(uint8_t *)G(d + 0x2c25), *(uint8_t *)G(d + 0x2c26), (int)rt_ld32(G(d + 0x2c18)),
+                       (int)rt_ld32(G(d + 604)), *(float *)G(d + 0x180), *(float *)G(d + 0x184),
+                       *(float *)G(d + 0x188));
+            if (!dev && (*(uint8_t *)G(d + 0x2c25) != 0) == top)
+                dev = d;
+        }
+        listed = node != 0;
+        static int tick;
+        if (dev && ++tick % 30 == 0) {
+            const uint32_t spool = (uint32_t)rt_ld64(G(pl + 0x2290));
+            rt_log("[tower] player state %d at %.1f %.1f, spool %#x, end %.1f\n", (int)rt_ld32(G(pl + 0x254)),
+                   *(float *)G(ent + 0xdc), *(float *)G(ent + 0xe0), spool, *(float *)G(dev + 0x2bf0));
+        }
         if (dev && (int)rt_ld32(G(dev + 604)) != last) {
             last = (int)rt_ld32(G(dev + 604));
             rt_log("[tower] device state %d\n", last);
