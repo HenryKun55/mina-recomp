@@ -2292,6 +2292,134 @@ void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
     update_frame(c);
 }
 
+/* ---- TowerScrollingBg::Update: the tiles looked at again only when something moved ---------------
+ * Each call compares every tile of the tower's window (+0x180, 0xc8 each) with what the level's map
+ * (built once, by the manager's constructor) says for the tower's angle, and changes the ones that
+ * differ. Its inputs: the angle's whole part and quarter (+0x170), the palette (+0x814), the sizes
+ * (+0x7fc..+0x804), the map (the manager's entry: +0xa8..+0xb8). All as in the last call: nothing
+ * can differ; left are the barriers' frames (+0x7b0), which each call sets. ResetTiles clears the
+ * tiles' states: looked at again. Every 16th call runs the game's anyway.
+ * MINA_VERIFY_TOWER=1: the tiles must come out of the game's code as they were. */
+void f_721e44_orig(Ctx *c);
+void f_723f7c_orig(Ctx *c);
+typedef struct { uint32_t self, entry, tiles, map, cells, quarter, age; int32_t whole, w[10]; } TowerKey;
+static TowerKey g_tower[4];
+void nat__ZN16TowerScrollingBg10ResetTilesEv(Ctx *c)
+{
+    memset(g_tower, 0, sizeof g_tower);
+    f_723f7c_orig(c);
+}
+void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
+{
+    static int on = -1, verify;
+    static uint32_t hits, calls, bad;
+    if (on < 0) {
+        on = getenv("MINA_NO_TOWER") == NULL;
+        verify = getenv("MINA_VERIFY_TOWER") != NULL;
+    }
+    const uint32_t O = (uint32_t)c->x[0];
+    const uint32_t region = (uint32_t)rt_ld64(G(O + 0x168));
+    const uint32_t mgr = region ? (uint32_t)rt_ld64(G(region + 0x408)) : 0;
+    const uint32_t info = (uint32_t)rt_ld64(G(O + 0xa8));
+    const uint32_t name = info ? (uint32_t)rt_ld64(G(info + 0x40)) : 0;
+    if (!on || !mgr || !*(uint8_t *)G(mgr + 0x38) || !name ||
+        (*(uint8_t *)G(O + 0x818) && !rt_ld64(G(O + 0x7d0)))) {
+        f_721e44_orig(c);
+        return;
+    }
+    /* the manager's entry of this name: a list of pages */
+    const uint32_t str = (uint32_t)rt_ld64(G(name));
+    const uint32_t id = str ? rt_ld32(G(str + 0x30)) : 0;
+    const uint32_t base = (uint32_t)rt_ld64(G(mgr + 0x40)), step = (uint32_t)rt_ld64(G(mgr + 0x48));
+    uint32_t pg = (uint32_t)rt_ld64(G(mgr + 0x70)), E = 0;
+    for (; pg && !E; pg = (uint32_t)rt_ld64(G(pg + 8))) {
+        const uint32_t n = (uint32_t)rt_ld64(G(pg + 0x10));
+        for (uint32_t i = 0; i < n; i++)
+            if (rt_ld32(G(pg + base + step * i)) == id) {
+                E = pg + base + step * i;
+                break;
+            }
+    }
+    const float a = *(float *)G(O + 0x170);
+    if (!str || !E || !(a > -1e6f && a < 1e6f)) {
+        f_721e44_orig(c);
+        return;
+    }
+    float f = fmodf(a, 1.0f);
+    if (f < 0.0f)
+        f += 1.0f;
+    TowerKey k;
+    memset(&k, 0, sizeof k);
+    k.self = O;
+    k.entry = E;
+    k.tiles = (uint32_t)rt_ld64(G(O + 0x180));
+    k.map = rt_ld32(G(O + 0x188));
+    k.cells = (uint32_t)rt_ld64(G(E + 0xb8));
+    k.quarter = (uint32_t)(f * 4.0f);
+    if (k.quarter > 3)
+        k.quarter = 3;
+    k.whole = (int32_t)a;
+    k.w[0] = (int32_t)rt_ld32(G(E + 0xa8));
+    k.w[1] = (int32_t)rt_ld32(G(E + 0xac));
+    k.w[2] = (int32_t)rt_ld32(G(E + 0xb0));
+    k.w[3] = (int32_t)rt_ld32(G(E + 0xb4));
+    k.w[4] = (int32_t)rt_ld32(G(O + 0x7fc));
+    k.w[5] = (int32_t)rt_ld32(G(O + 0x800));
+    k.w[6] = (int32_t)rt_ld32(G(O + 0x804));
+    k.w[7] = (int32_t)rt_ld32(G(O + 0x814));
+    /* a state of the first tile: a tower made anew at an old one's place starts all clear */
+    k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
+    k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
+    TowerKey *m = &g_tower[(O >> 6) & 3];
+    const uint32_t age = m->age;
+    k.age = age;
+    calls++;
+    const int hit = !memcmp(m, &k, sizeof k) && (age & 15) != 15;
+    const uint32_t bytes = k.map * 0xc8u;
+    uint32_t h0 = 0;
+    static uint8_t *copy;
+    static uint32_t cap;
+    if (!hit || verify) {
+        if (hit) {
+            if (cap < bytes)
+                copy = realloc(copy, cap = bytes);
+            memcpy(copy, G(k.tiles), bytes);
+        }
+        f_721e44_orig(c);
+        if (hit) {
+            h0 = memcmp(copy, G(k.tiles), bytes) != 0;
+            bad += h0;
+            hits++;
+        } else {
+            k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
+            k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
+            *m = k;
+        }
+        m->age = age + 1;
+        if (verify && calls % 512 == 0)
+            rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved, %u of them differ\n", calls, hits, bad);
+        return;
+    }
+    hits++;
+    m->age = age + 1;
+    const Ctx save = *c;
+    for (uint32_t i = 0; i < (uint32_t)rt_ld64(G(O + 0x7b8)); i++) {
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            const uint32_t at = (pass ? 0x1d0u : 0x150u) + (i << 9), size = pass ? 8 : 32;
+            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(O + 0x7b0)) + at + 8)); j++) {
+                const uint32_t lst = (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(O + 0x7b0)) + at));
+                const uint32_t anim = (uint32_t)rt_ld64(G(lst + j * size));
+                rt_st32(G(anim + 0x158), k.quarter);
+                rt_st32(G(anim + 0x164), 0);
+                *(uint8_t *)G(anim + 0x174) = 1;
+                c->x[0] = anim;
+                f_d3d2c(c);
+            }
+        }
+    }
+    *c = save;
+}
+
 /* ---- ycCutterAnimComponent::UpdateRenderFrame: its indices checked ------------------------------
  * The render frame is the anim's (O+0x40) frame (+0x28, 0x58 each, +0x18 of them) that the
  * current animation's (data +0x10: list +0x30, 0x38 each, count +0x28 >> 34) track (+0x20,
