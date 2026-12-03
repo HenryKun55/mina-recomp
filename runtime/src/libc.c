@@ -744,6 +744,60 @@ static uint32_t wrap_file(FILE *f)
     rt_st64(G(a + 8), (uint64_t)(uintptr_t)f);
     return a;
 }
+/* A file of the card read again when a read of it fails. The game never looks at how much a
+ * read gave (its loader marks the file loaded, and follows the offsets in it): a failed read
+ * left zeros, and a sound bank's event list of zeros crashed the console (f_ce2ec, 2026-12-03).
+ * Handles also stop working when the console sleeps. The handle's path is kept (+16). */
+static uint32_t file_fail_every(void)
+{
+    static int n = -1;                         /* MINA_FAIL_READS=N: every Nth read gives half (a test) */
+    if (n < 0) {
+        const char *v = getenv("MINA_FAIL_READS");
+        n = v ? atoi(v) : 0;
+    }
+    return (uint32_t)n;
+}
+static const char *file_path_of(uint64_t a) { return (const char *)(uintptr_t)rt_ld64(G(a + 16)); }
+static int file_reopen(uint64_t a, FILE *f, off_t at)
+{
+    const char *path = file_path_of(a);
+    FILE *nf = path ? freopen(path, "rb", f) : NULL;
+    if (path && !nf) {                         /* freopen closed it: a new one in its place */
+        nf = fopen(path, "rb");
+        rt_st64(G(a + 8), (uint64_t)(uintptr_t)nf);
+    }
+    return nf && fseeko(nf, at, SEEK_SET) == 0;
+}
+static size_t file_read_again(uint64_t a, uint8_t *dst, size_t done, size_t want, off_t at)
+{
+    const char *path = file_path_of(a);
+    struct stat st;
+    if (!path || at < 0)
+        return done;
+    for (int t = 0; t < 12 && done < want; t++) {
+        if (stat(path, &st) == 0) {
+            if (at >= st.st_size)
+                return done;
+            if (want > (size_t)(st.st_size - at))
+                want = (size_t)(st.st_size - at);
+            if (done >= want)                  /* the file's end: nothing failed */
+                return done;
+        }
+        const int e = errno;
+        FILE *f = (FILE *)(uintptr_t)rt_ld64(G(a + 8));
+        rt_log("[file] read of %u bytes at %u of %s gave %u (errno %d), try %d\n", (unsigned)want, (unsigned)at,
+               path, (unsigned)done, e, t + 2);
+        if (t)
+            usleep(t < 4 ? 5000 : 250000);
+        if (f)
+            clearerr(f);
+        if (!file_reopen(a, f, at + (off_t)done))
+            continue;
+        f = (FILE *)(uintptr_t)rt_ld64(G(a + 8));
+        done += fread(dst + done, 1, want - done, f);
+    }
+    return done;
+}
 static FILE *host_file(uint64_t a)
 {
     if (!a || rt_ld32(G(a)) != FILE_MAGIC)
@@ -823,28 +877,45 @@ static void imp_fopen_(Ctx *c)
         return;
     }
     uint32_t g = wrap_file(f);
-    if (lazy_candidate(path) && nlazy < 8) {
-        LazyBlob *b = &lazy[nlazy];
+    if (gstr(A1)[0] == 'r' && !strchr(gstr(A1), '+'))
+        rt_st64(G(g + 16), (uint64_t)(uintptr_t)strdup(path));
+    int slot = nlazy;                          /* a bank freed and opened again: its own slot and window (the same bytes) */
+    for (int i = 0; i < nlazy; i++)
+        if (lazy[i].fd < 0 && !lazy[i].base && strcmp(lazy[i].path, path) == 0)
+            slot = i;
+    if (slot < 8 && lazy_candidate(path)) {
+        LazyBlob *b = &lazy[slot];
+        const uint32_t had = slot < nlazy ? b->win : 0;
         memset(b, 0, sizeof *b);
         snprintf(b->path, sizeof b->path, "%s", path);
         b->fd = open(path, O_RDONLY);
         fseeko(f, 0, SEEK_END);
         b->size = (uint64_t)ftello(f);
         fseeko(f, 0, SEEK_SET);
-        b->win = next_window;
-        next_window += (uint32_t)((b->size + (16u << 20)) & ~((16ull << 20) - 1));
+        b->win = had ? had : next_window;
+        if (!had)
+            next_window += (uint32_t)((b->size + (16u << 20)) & ~((16ull << 20) - 1));
         if (next_window > LAZY_WINDOW_END)
             rt_fatal("lazy window exhausted");
-        rt_st32(G(g + 4), (uint32_t)nlazy + 1);    /* marks the FILE as lazy */
-        nlazy++;
+        rt_st32(G(g + 4), (uint32_t)slot + 1);    /* marks the FILE as lazy */
+        if (slot == nlazy)
+            nlazy++;
     }
     RET(g);
 }
 static void imp_fclose(Ctx *c)
 {
+    if (!A0) {
+        RET(-1);
+        return;
+    }
     FILE *f = host_file(A0);
     int r = f ? fclose(f) : -1;
-    if (f) gfree((uint32_t)A0);
+    if (rt_ld32(G(A0)) == FILE_MAGIC) {
+        free((void *)(uintptr_t)rt_ld64(G(A0 + 16)));
+        rt_st32(G(A0), 0);
+        gfree((uint32_t)A0);
+    }
     RET((int64_t)r);
 }
 #if defined(__vita__)
@@ -922,17 +993,29 @@ static void imp_fread_(Ctx *c)
     if (lb && lb->base && A0 >= lb->base && A0 < lb->base + LAZY_PREFIX && want > LAZY_PREFIX / 2) {
         /* the allocator may put a header first: the file starts at A0 */
         size_t room = LAZY_PREFIX - (size_t)(A0 - lb->base);
+        const off_t from = ftello(f);
         size_t got = fread(G(A0), 1, room, f);
+        if (got < room) {
+            got = file_read_again(A3, G(A0), got, room, from);
+            f = host_file(A3);
+        }
         lb->loaded = (uint32_t)got;
         lb->fixed = 0;
         lb->data = (uint32_t)A0;
-        fseeko(f, (off_t)want - (off_t)got, SEEK_CUR);
+        if (f)
+            fseeko(f, (off_t)want - (off_t)got, SEEK_CUR);
         RET(A1 ? want / A1 : 0);
         return;
     }
 #if defined(__vita__)
     const off_t at = ftello(f);
-    const size_t got = fread(G(A0), (size_t)A1, (size_t)A2, f);
+    const uint32_t fe = file_fail_every();
+    static uint32_t freads;
+    size_t got = fe && __atomic_add_fetch(&freads, 1, __ATOMIC_RELAXED) % fe == 0
+                     ? fread(G(A0), (size_t)A1, (size_t)A2 / 2, f)
+                     : fread(G(A0), (size_t)A1, (size_t)A2, f);
+    if (got < A2 && A1)
+        got = file_read_again(A3, G(A0), got * (size_t)A1, (size_t)want, at) / (size_t)A1;
     if (at == 0 && got * A1 >= (16u << 20))
         pak_donate_unused((uint32_t)A0, (uint32_t)(got * A1));
     RET(got);
@@ -941,7 +1024,22 @@ static void imp_fread_(Ctx *c)
 #endif
 }
 static void imp_fwrite(Ctx *c) { FILE *f = host_file(A3); RET(f ? fwrite(G(A0), (size_t)A1, (size_t)A2, f) : 0); }
-static void imp_fseek(Ctx *c) { FILE *f = host_file(A0); RET(f ? (int64_t)fseeko(f, (off_t)(int64_t)A1, (int)A2) : -1); }
+static void imp_fseek(Ctx *c)
+{
+    FILE *f = host_file(A0);
+    int r = f ? fseeko(f, (off_t)(int64_t)A1, (int)A2) : -1;
+    for (int t = 0; f && r && file_path_of(A0) && t < 12 && errno != EINVAL; t++) {   /* a handle that stopped working */
+        rt_log("[file] seek in %s failed (errno %d), try %d\n", file_path_of(A0), errno, t + 2);
+        if (t)
+            usleep(t < 4 ? 5000 : 250000);
+        const off_t at = ftello(f);
+        if (!file_reopen(A0, f, at > 0 ? at : 0))
+            continue;
+        f = host_file(A0);
+        r = fseeko(f, (off_t)(int64_t)A1, (int)A2);
+    }
+    RET((int64_t)r);
+}
 static void imp_ftell(Ctx *c)
 {
     FILE *f = host_file(A0);

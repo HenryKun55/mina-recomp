@@ -68,6 +68,7 @@ for what in "$@"; do
         ;;
     log)
         curl --disable-epsv -sS --connect-timeout 10 "$URL/ux0:/data/mina/mina.log" -o "$BUILD/vita-mina.log"
+        curl --disable-epsv -sS --connect-timeout 10 "$URL/ux0:/data/mina/mina-prev.log" -o "$BUILD/vita-mina-run-before.log" 2>/dev/null || true
         echo "ux0:data/mina/mina.log -> $BUILD/vita-mina.log"
         tail -20 "$BUILD/vita-mina.log"
         ;;

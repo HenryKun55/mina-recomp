@@ -230,6 +230,10 @@ static void log_put(const char *p, int n)
 {
     if (n <= 0)
         return;
+    if (log_fd < 0) {                          /* the last run's log kept (a crash's, the game opened again) */
+        sceIoRemove("ux0:data/mina/mina-prev.log");
+        sceIoRename("ux0:data/mina/mina.log", "ux0:data/mina/mina-prev.log");
+    }
     int flags = SCE_O_WRONLY | SCE_O_CREAT | (log_fd < 0 ? SCE_O_TRUNC : SCE_O_APPEND);
     SceUID fd = sceIoOpen("ux0:data/mina/mina.log", flags, 0666);
     if (fd >= 0) {
