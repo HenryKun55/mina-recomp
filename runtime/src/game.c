@@ -878,9 +878,14 @@ static void recalc_world_transform(Ctx *c)
         c->x[5] = sp + 3;
         rt_call(c, lp(lp(h) + 0x60));
         if (!(*(uint8_t *)GP(O + 0x1e6) & 0x20)) {
-            const float step = *(uint8_t *)GP(sp + 3) ? 10.0f : -10.0f;
-            if (ldfp(O + 0x1e0) == 1.0f)
-                L->t[2] = L->t[2] + step;
+            /* behind the tower (byte set): the first layer forward; in front: every other one back */
+            const float layer_now = ldfp(O + 0x1e0);
+            if (*(uint8_t *)GP(sp + 3)) {
+                if (layer_now == 1.0f)
+                    L->t[2] = L->t[2] + 10.0f;
+            } else if (layer_now != 1.0f) {
+                L->t[2] = L->t[2] + -10.0f;
+            }
         }
         hook = ldfp(sp + 4);
     }
@@ -970,6 +975,9 @@ void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
         static RwtSnap before, mine, theirs;
         static uint32_t checked, bad;
         const uint64_t O = c->x[0];
+        /* (no matrix, hook or box: not the last object's) */
+        memset(&mine, 0, sizeof mine);
+        memset(&theirs, 0, sizeof theirs);
         rwt_take(O, &before);
         Ctx save = *c;
         recalc_world_transform(c);
@@ -983,7 +991,12 @@ void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
             const uint8_t *a = (const uint8_t *)&mine, *b = (const uint8_t *)&theirs;
             size_t i = 0;
             while (a[i] == b[i]) i++;
-            rt_log("[verify] RecalcWorldTransform differs at snapshot byte %#zx (object %#zx)\n", i, i < 0x300 ? i : 0);
+            uint32_t wa, wb;
+            memcpy(&wa, a + (i & ~3u), 4);
+            memcpy(&wb, b + (i & ~3u), 4);
+            rt_log("[verify] RecalcWorldTransform differs at snapshot byte %#x of %#x (mat at %#x, hooks %#x, boxes %#x): %08x, the game's %08x; its class %#x\n",
+                   (unsigned)i, (unsigned)sizeof mine, (unsigned)offsetof(RwtSnap, m), (unsigned)offsetof(RwtSnap, h),
+                   (unsigned)offsetof(RwtSnap, b), wa, wb, rt_ld32(G(O)));
         }
         if ((checked & 0x3ffff) == 0)
             rt_log("[verify] RecalcWorldTransform: %u calls checked, %u differ\n", checked, bad);
