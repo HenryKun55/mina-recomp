@@ -94,10 +94,10 @@ static inline void put_box(void *dst, const float *b)
 uint32_t g_fixed_updates, g_updates;
 /* Memory asked for ahead of its use (PLD): the Vita's Cortex-A9 runs with its data prefetcher
  * off, every line of the objects walked each step is a wait of its own. Only hints: the same
- * results. Off until the console shows a gain (Vita3K, without caches: 5% more work):
- * MINA_AHEAD=1. MINA_AB=1: on and off by turns of 30 steps, the mean step of
+ * results (the console: 3-11% less a step in 44 of 46 comparisons; Vita3K, without caches, shows
+ * 5% more work). MINA_NO_AHEAD=1: none. MINA_AB=1: on and off by turns of 30 steps, the mean step of
  * each logged every 1200 (a comparison in the same place, on the console). */
-static int g_ahead;
+static int g_ahead = 1;
 #define AHEAD(p) __builtin_prefetch(p)
 static void ahead_ab(uint64_t step_us)
 {
@@ -106,7 +106,7 @@ static void ahead_ab(uint64_t step_us)
     static uint64_t us[2];
     if (ab < 0) {
         ab = getenv("MINA_AB") != NULL;
-        g_ahead = getenv("MINA_AHEAD") != NULL;
+        g_ahead = getenv("MINA_NO_AHEAD") == NULL;
     }
     if (!ab)
         return;

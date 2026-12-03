@@ -1320,7 +1320,8 @@ static uint32_t used_len(uint32_t a, uint32_t len)
  * spike time; a room change 510 ms, 85% here) and on the renderer after each upload. A thread
  * of its own does it, on the cores the game and the renderer do not use (rt_background_cores):
  * the buffers whose maker went on to a newer one as soon as blocks run low, the uploaded ones
- * always, and the memory of those the game let go. MINA_NO_STAGE_WORKER: as before. */
+ * always, and the memory of those the game let go. Above the music decoders (167), below the
+ * mixer (159): under them its scan took up to 43 ms and the game waited for it. MINA_NO_STAGE_WORKER: as before. */
 #if defined(__vita__)
 static SceUID sw_sema = -1;
 static int sw_on = -1;
@@ -1395,7 +1396,7 @@ static int sw_start(void)
         int on = 0;
         if (!getenv("MINA_NO_STAGE_WORKER") && !getenv("MINA_KEEP_STAGING")) {
             sw_sema = sceKernelCreateSema("mina_staging", 0, 0, 0x7fffffff, NULL);
-            const SceUID t = sceKernelCreateThread("mina_staging", sw_main, 168, 0x10000, 0, cores, NULL);
+            const SceUID t = sceKernelCreateThread("mina_staging", sw_main, 162, 0x10000, 0, cores, NULL);
             on = sw_sema >= 0 && t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0;
         }
         rt_log("[thread] staging worker: %s, cores %#x\n", on ? "on" : "off", cores);
