@@ -3384,6 +3384,10 @@ void metal_present(uint64_t drawable)
                        g_composites / frames, g_bounds / frames, g_depth_fs_draws / (double)frames,
                        g_depth_restarts / (double)frames);
                 {
+                    extern uint64_t g_rpu_slots;
+                    rt_log("[fps]   render passes: %llu object slots looked at so far\n", (unsigned long long)g_rpu_slots);
+                }
+                {
                     extern uint64_t g_zone_us[8];
                     extern const char *const g_zone_name[8];
                     extern int g_zones;

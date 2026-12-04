@@ -1372,9 +1372,33 @@ static inline void grow4(float32x4_t *bc, float32x4_t *be, float32x4_t bx, float
     *bc = vaddq_f32(lo, *be);
 }
 
+/* 4 boxes (center 3, extent 3 each, one after the other) against the planes: a bit per box that some
+ * plane culls. Per lane the same products and sums as one box against the planes (x b0 + y b1 +
+ * z b2, then ax b3 + ay b4 + az b5, then the two added; culled when w is greater); its own function,
+ * so the boxes stay in registers */
+static __attribute__((noinline)) uint32_t cull4(const float *bp, const PlaneA *act, int nact)
+{
+    const float32x4x3_t A = vld3q_f32(bp), B = vld3q_f32(bp + 12);
+    const float32x4x2_t X = vuzpq_f32(A.val[0], B.val[0]), Y = vuzpq_f32(A.val[1], B.val[1]),
+                        Z = vuzpq_f32(A.val[2], B.val[2]);
+    uint32x4_t any = vdupq_n_u32(0);
+    for (int q = 0; q < nact; q++) {
+        const float32x4_t pa = vld1q_f32(&act[q].x);      /* x y z w */
+        const float32x4_t pb = vld1q_f32(&act[q].w);      /* w ax ay az */
+        float32x4_t dd = vmulq_lane_f32(X.val[0], vget_low_f32(pa), 0);
+        dd = vaddq_f32(dd, vmulq_lane_f32(Y.val[0], vget_low_f32(pa), 1));
+        dd = vaddq_f32(dd, vmulq_lane_f32(Z.val[0], vget_high_f32(pa), 0));
+        float32x4_t r = vmulq_lane_f32(X.val[1], vget_low_f32(pb), 1);
+        r = vaddq_f32(r, vmulq_lane_f32(Y.val[1], vget_high_f32(pb), 0));
+        r = vaddq_f32(r, vmulq_lane_f32(Z.val[1], vget_high_f32(pb), 1));
+        any = vorrq_u32(any, vgt4(vdupq_lane_f32(vget_high_f32(pa), 1), vaddq_f32(dd, r)));
+    }
+    return (vgetq_lane_u32(any, 0) & 1) | (vgetq_lane_u32(any, 1) & 2) | (vgetq_lane_u32(any, 2) & 4) |
+           (vgetq_lane_u32(any, 3) & 8);
+}
 /* MINA_RPU_STATS: per 60 calls of ycRenderPass::Update, objects seen, culled,
  * keyed (by a call) and sorted, and the time in the scan and the sort */
-static struct { uint64_t calls, objs, culled, keyed, sorted, scan_us, sort_us, slots, views, in_fixed; } rpu;
+static struct { uint64_t calls, objs, culled, keyed, sorted, scan_us, sort_us, slots, views, in_fixed, big, reused; } rpu;
 /* ycRenderPass::Update's sort: bottom-up merge sort by key, ties taking the
  * right run first, the game's two buffers (the result ends in the first) -
  * done in local arrays (the same merges, so the same order); keys already
@@ -1455,7 +1479,29 @@ static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n)
         memcpy(sm->keys, keys, 4 * (size_t)n);
     }
     uint64_t *srt = pa;
-    if (n <= 48) {
+    /* the camera moving: new keys, but most often the last order still sorts them. The pairs
+     * (key, ~position) are all different, so an order that makes them strictly increasing is
+     * the one sorted order: checked, and the full sort only when it fails */
+    int reused = 0;
+    if (sm && sm->rp == RP && sm->v == v && sm->n == n) {
+        uint32_t j = 0;
+        pb[0] = pa[sm->order[0]];
+        for (j = 1; j < n; j++) {
+            pb[j] = pa[sm->order[j]];
+            if (!(pb[j - 1] < pb[j]))
+                break;
+        }
+        if (j == n) {
+            srt = pb;
+            reused = 1;
+        }
+    }
+    if (sm) {
+        rpu.big++;
+        rpu.reused += reused;
+    }
+    if (reused) {
+    } else if (n <= 48) {
         for (uint32_t j = 1; j < n; j++) {
             const uint64_t v = pa[j];
             uint32_t k = j;
@@ -1670,12 +1716,16 @@ static void rpu_restore_out(uint8_t *gm_, uint64_t RP, const RpuMemo *m)
         memcpy(GP(RP + 0x1c8 + 8 * v), &n64, 8);
     }
 }
+uint64_t g_rpu_slots;     /* object slots looked at, all calls (MINA_FPS logs it) */
+static int g_rpu_old = -1;
 static void render_pass_update(Ctx *c)
 {
     GM_BEGIN;
     static int stats = -1;
     if (stats < 0)
         stats = getenv("MINA_RPU_STATS") != NULL;
+    if (g_rpu_old < 0)
+        g_rpu_old = getenv("MINA_RPU_OLD") != NULL;
     uint64_t t_scan = stats ? now_us() : 0;
     if (stats) {
         rpu.calls++;
@@ -1875,8 +1925,13 @@ static void render_pass_update(Ctx *c)
             if (!left)
                 continue;
             const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+            uint32_t cullm = 0;      /* culled bits of the 4 slots from j & ~3 */
             for (uint32_t j = 0; left; j++) {
+                if (!(j & 3) && nact && !g_rpu_old) {
+                    cullm = cull4(GP(page + 0x4800 + 0x18 * j), act, nact);
+                }
                 const uint64_t obj = lp(page + 8 * j);
+                g_rpu_slots++;
                 if (stats)
                     rpu.slots++;
                 if (!obj)
@@ -1896,27 +1951,25 @@ static void render_pass_update(Ctx *c)
                 if (f & skip_flag)
                     continue;
                 if (f & 1) {
-                    /* outside any plane: x b0 + b1 y + b2 z + (ax b3 + ay b4 + az b5) < w,
-                     * each product rounded, then the additions in that order
-                     * (vmul + vadd: no fusing); 4 planes at a time, no
-                     * VFP compare-and-transfer per plane */
-                    int culled = 0;
-                    for (int q4 = 0; q4 < nact; q4 += 4) {
-                        const float32x4_t *pq = pl[q4 >> 2];
-                        float32x4_t dd = vmulq_n_f32(pq[0], box[0]);
-                        dd = vaddq_f32(dd, vmulq_n_f32(pq[1], box[1]));
-                        dd = vaddq_f32(dd, vmulq_n_f32(pq[2], box[2]));
-                        float32x4_t r = vmulq_n_f32(pq[3], box[3]);
-                        r = vaddq_f32(r, vmulq_n_f32(pq[4], box[4]));
-                        r = vaddq_f32(r, vmulq_n_f32(pq[5], box[5]));
-                        /* vcgt.f32 itself: GCC turns vcltq_f32 into a VFP compare per lane */
-                        uint32x4_t lt;
-                        const float32x4_t sum = vaddq_f32(dd, r), wv = pq[6];
-                        __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(lt) : "w"(wv), "w"(sum));
-                        const uint32x2_t m = vorr_u32(vget_low_u32(lt), vget_high_u32(lt));
-                        if (vget_lane_u32(vpmax_u32(m, m), 0)) {
-                            culled = 1;
-                            break;
+                    int culled = cullm >> (j & 3) & 1;
+                    if (g_rpu_old) {   /* (MINA_RPU_OLD: one box against 4 planes at a time, as before) */
+                        culled = 0;
+                        for (int q4 = 0; q4 < nact; q4 += 4) {
+                            const float32x4_t *pq = pl[q4 >> 2];
+                            float32x4_t dd = vmulq_n_f32(pq[0], box[0]);
+                            dd = vaddq_f32(dd, vmulq_n_f32(pq[1], box[1]));
+                            dd = vaddq_f32(dd, vmulq_n_f32(pq[2], box[2]));
+                            float32x4_t r = vmulq_n_f32(pq[3], box[3]);
+                            r = vaddq_f32(r, vmulq_n_f32(pq[4], box[4]));
+                            r = vaddq_f32(r, vmulq_n_f32(pq[5], box[5]));
+                            uint32x4_t lt;
+                            const float32x4_t sum = vaddq_f32(dd, r), wv = pq[6];
+                            __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(lt) : "w"(wv), "w"(sum));
+                            const uint32x2_t m = vorr_u32(vget_low_u32(lt), vget_high_u32(lt));
+                            if (vget_lane_u32(vpmax_u32(m, m), 0)) {
+                                culled = 1;
+                                break;
+                            }
                         }
                     }
                     if (culled) {
@@ -2032,9 +2085,10 @@ static void render_pass_update(Ctx *c)
         rpu_hits = rpu_misses = 0;
     }
     if (stats && rpu.calls % 600 == 0) {
-        rt_log("[rpu] per call: %.0f objects, %.0f culled, %.0f keyed, %.0f sorted; %.1f us scan, %.1f us sort; %.0f slots, %.2f views, %.0f%% in fixed updates\n",
+        rt_log("[rpu] per call: %.0f objects, %.0f culled, %.0f keyed, %.0f sorted; %.1f us scan, %.1f us sort; %.0f slots, %.2f views, %.0f%% in fixed updates; big sorts %llu, last order kept %llu\n",
                rpu.objs / 600.0, rpu.culled / 600.0, rpu.keyed / 600.0, rpu.sorted / 600.0, rpu.scan_us / 600.0,
-               rpu.sort_us / 600.0, rpu.slots / 600.0, rpu.views / 600.0, rpu.in_fixed / 6.0);
+               rpu.sort_us / 600.0, rpu.slots / 600.0, rpu.views / 600.0, rpu.in_fixed / 6.0,
+               (unsigned long long)rpu.big, (unsigned long long)rpu.reused);
         memset(&rpu, 0, sizeof rpu);
     }
 }
