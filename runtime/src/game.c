@@ -1376,7 +1376,7 @@ static inline void grow4(float32x4_t *bc, float32x4_t *be, float32x4_t bx, float
  * plane culls. Per lane the same products and sums as one box against the planes (x b0 + y b1 +
  * z b2, then ax b3 + ay b4 + az b5, then the two added; culled when w is greater); its own function,
  * so the boxes stay in registers */
-static __attribute__((noinline)) uint32_t cull4(const float *bp, const PlaneA *act, int nact)
+static inline __attribute__((always_inline)) uint32_t cull4(const float *bp, const PlaneA *act, int nact)
 {
     const float32x4x3_t A = vld3q_f32(bp), B = vld3q_f32(bp + 12);
     const float32x4x2_t X = vuzpq_f32(A.val[0], B.val[0]), Y = vuzpq_f32(A.val[1], B.val[1]),
@@ -1395,6 +1395,14 @@ static __attribute__((noinline)) uint32_t cull4(const float *bp, const PlaneA *a
     }
     return (vgetq_lane_u32(any, 0) & 1) | (vgetq_lane_u32(any, 1) & 2) | (vgetq_lane_u32(any, 2) & 4) |
            (vgetq_lane_u32(any, 3) & 8);
+}
+/* 16 boxes: a bit each (fewer calls from the big loop, which keeps its own registers around them) */
+static __attribute__((noinline)) uint32_t cull16(const float *bp, const PlaneA *act, int nact)
+{
+    uint32_t m = 0;
+    for (int i = 0; i < 4; i++)
+        m |= cull4(bp + 24 * i, act, nact) << (4 * i);
+    return m;
 }
 /* MINA_RPU_STATS: per 60 calls of ycRenderPass::Update, objects seen, culled,
  * keyed (by a call) and sorted, and the time in the scan and the sort */
@@ -1925,13 +1933,14 @@ static void render_pass_update(Ctx *c)
             if (!left)
                 continue;
             const uint32_t page = (uint32_t)lp(pages + 8 * pg);
-            uint32_t cullm = 0;      /* culled bits of the 4 slots from j & ~3 */
-            for (uint32_t j = 0; left; j++) {
-                if (!(j & 3) && nact && !g_rpu_old) {
-                    cullm = cull4(GP(page + 0x4800 + 0x18 * j), act, nact);
+            uint32_t cullm = 0;      /* culled bits of the 16 slots from j & ~15 */
+            uint32_t j = 0;
+            for (; left; j++) {
+                if (!(j & 15) && nact && !g_rpu_old) {
+                    /* (16 boxes from j: the page's 256 slots hold them) */
+                    cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
                 }
                 const uint64_t obj = lp(page + 8 * j);
-                g_rpu_slots++;
                 if (stats)
                     rpu.slots++;
                 if (!obj)
@@ -1951,7 +1960,7 @@ static void render_pass_update(Ctx *c)
                 if (f & skip_flag)
                     continue;
                 if (f & 1) {
-                    int culled = cullm >> (j & 3) & 1;
+                    int culled = cullm >> (j & 15) & 1;
                     if (g_rpu_old) {   /* (MINA_RPU_OLD: one box against 4 planes at a time, as before) */
                         culled = 0;
                         for (int q4 = 0; q4 < nact; q4 += 4) {
@@ -2041,6 +2050,7 @@ static void render_pass_update(Ctx *c)
                 n++;
                 grow4(&vcc, &vce, vld1q_f32(box), vld1q_f32(box + 3));   /* (read again, as the game does) */
             }
+            g_rpu_slots += j;
         }
         float ab[8];
         vst1q_f32(ab, abc);
