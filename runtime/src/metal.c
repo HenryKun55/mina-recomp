@@ -3401,6 +3401,13 @@ void metal_present(uint64_t drawable)
                         }
                         rt_log("[fps]   zones (ms per frame):%s\n", zb);
                     }
+                    extern int g_pu_timed;
+                    extern uint64_t g_pu_us, g_pu_n;
+                    if (g_pu_timed > 0) {
+                        rt_log("[fps]   GameAnim::PostUpdate doing something: %.2f ms, %.0f calls per frame (on two cores: the time of the runs)\n",
+                               g_pu_us / 1000.0 / frames, (double)g_pu_n / frames);
+                        g_pu_us = g_pu_n = 0;
+                    }
                 }
                 {
                     extern uint32_t g_calls[24];

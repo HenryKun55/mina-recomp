@@ -1273,26 +1273,38 @@ typedef struct { float x, y, z, w; } Plane;
 typedef struct { float x, y, z, w, ax, ay, az; } PlaneA;
 /* ycRenderPass::Update's per-camera work, by the camera's matrices' bytes */
 typedef struct { uint32_t key[32]; float inv[16]; PlaneA act[6]; int nact; float soa[7][8]; } CamCache;
-static CamCache cam_cache[4];
-static int cam_cache_n, cam_cache_next;
-static CamCache *cam_cache_find(const void *ab)
+/* the sort's last orders by pass and view (rpu_sort) */
+typedef struct { uint64_t rp; uint32_t v, n, cap; uint32_t *keys; uint16_t *order; } SortMemo;
+enum { RPU_MAXN = 4096 };
+/* what ycRenderPass::Update keeps between calls, one set per thread that runs it (the game thread,
+ * the worker that shares the passes of Game::Update: rpu_batch): the camera cache, the sort's
+ * arrays and memos, slots looked at */
+typedef struct RpuThr {
+    CamCache cam[4];
+    int cam_n, cam_next;
+    uint64_t slots;
+    SortMemo memo[32];
+    uint64_t oa[RPU_MAXN], pa[RPU_MAXN], pb[RPU_MAXN];
+} RpuThr;
+static RpuThr rpu_thr[2];
+static CamCache *cam_cache_find(RpuThr *T, const void *ab)
 {
-    for (int i = 0; i < cam_cache_n; i++) {
-        const uint32_t *k = cam_cache[i].key, *m = ab;
+    for (int i = 0; i < T->cam_n; i++) {
+        const uint32_t *k = T->cam[i].key, *m = ab;
         uint32_t d = 0;
         for (int j = 0; j < 32; j++)
             d |= k[j] ^ m[j];
         if (!d)
-            return &cam_cache[i];
+            return &T->cam[i];
     }
     return NULL;
 }
-static CamCache *cam_cache_slot(const void *ab)
+static CamCache *cam_cache_slot(RpuThr *T, const void *ab)
 {
-    CamCache *cc = &cam_cache[cam_cache_next];
-    cam_cache_next = (cam_cache_next + 1) & 3;
-    if (cam_cache_n < 4)
-        cam_cache_n++;
+    CamCache *cc = &T->cam[T->cam_next];
+    T->cam_next = (T->cam_next + 1) & 3;
+    if (T->cam_n < 4)
+        T->cam_n++;
     memcpy(cc->key, ab, 128);
     return cc;
 }
@@ -1423,7 +1435,7 @@ static struct { uint64_t calls, objs, culled, keyed, sorted, scan_us, sort_us, s
  * right run first, the game's two buffers (the result ends in the first) -
  * done in local arrays (the same merges, so the same order); keys already
  * strictly increasing are left as they are (every merge would take the left) */
-static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n)
+static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n, RpuThr *T)
 {
     const uint64_t o0 = lp(RP + 0x218 + 8 * v), k0 = lp(RP + 0x1f0 + 8 * v);
     const uint32_t *keys = GP(k0);
@@ -1432,8 +1444,8 @@ static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n)
         ;
     if (i == n)
         return;
-    enum { MAXN = 4096 };
-    static uint64_t oa[MAXN];
+    enum { MAXN = RPU_MAXN };
+    uint64_t *const oa = T->oa;
     if (n > MAXN) {           /* (not seen) the game's buffers, as before */
         const uint64_t o1 = lp(RP + 0x248), k1 = lp(RP + 0x240);
         uint64_t so = o0, sk = k0, dob = o1, dk = k1;
@@ -1465,10 +1477,9 @@ static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n)
      * order by key, then by position from last to first: any sort by that pair
      * gives the same. (key, ~position) in one 64-bit value: insertion for the
      * usual few objects, merges for more; the objects follow at the end. */
-    static uint64_t pa[MAXN], pb[MAXN];
+    uint64_t *const pa = T->pa, *const pb = T->pb;
     /* the big passes: the same keys as last time (a still camera), the same order */
-    typedef struct { uint64_t rp; uint32_t v, n, cap; uint32_t *keys; uint16_t *order; } SortMemo;
-    static SortMemo memo[32];
+    SortMemo *const memo = T->memo;
     SortMemo *sm = NULL;
     if (n > 48) {
         sm = &memo[((uint32_t)RP >> 4 ^ v * 7) & 31];
@@ -1516,7 +1527,7 @@ static void rpu_sort(uint8_t *gm_, uint64_t RP, uint32_t v, uint32_t n)
             reused = 1;
         }
     }
-    if (sm) {
+    if (sm && T == &rpu_thr[0]) {
         rpu.big++;
         rpu.reused += reused;
     }
@@ -1650,14 +1661,14 @@ static uint32_t rpu_gather(uint8_t *gm_, uint64_t RP)
 }
 static RpuMemo *rpu_slot(uint64_t RP) { return &rpu_memo[((uint32_t)RP >> 4 ^ (uint32_t)RP >> 10) & 63]; }
 /* outputs: per active view n, keys, objects, both bounds */
-static void rpu_save(uint8_t *gm_, uint64_t RP, uint32_t in_len)
+static void rpu_save(uint8_t *gm_, uint64_t RP, const uint8_t *in, uint32_t in_len)
 {
     RpuMemo *m = rpu_slot(RP);
     if (m->in_cap < in_len) {
         m->in_cap = in_len + 1024;
         m->in = realloc(m->in, m->in_cap);
     }
-    memcpy(m->in, rpu_gbuf, in_len);
+    memcpy(m->in, in, in_len);
     m->in_len = in_len;
     uint32_t len = 0;
     for (uint32_t v = 0; v < 5; v++) {
@@ -1736,8 +1747,314 @@ static void rpu_restore_out(uint8_t *gm_, uint64_t RP, const RpuMemo *m)
         memcpy(GP(RP + 0x1c8 + 8 * v), &n64, 8);
     }
 }
+/* the memo before a pass's scan: 1 when its last outputs were put back (the inputs the same);
+ * else *in_len: the inputs gathered into rpu_gbuf to keep after the scan (0: not kept) */
+static int rpu_memo_pre(uint8_t *gm_, uint64_t RP, uint32_t *in_len)
+{
+    static int memo_off = -1;
+    if (memo_off < 0)
+        memo_off = getenv("MINA_NO_RPU_MEMO") != NULL;
+    *in_len = 0;
+    if (!memo_off && rpu_known_sort((uint32_t)lp(RP + 0x128))) {
+        RpuMemo *m = rpu_slot(RP);
+        if (m->rp == (uint32_t)RP && rpu_match(gm_, RP, m)) {
+            rpu_restore_out(gm_, RP, m);
+            rpu_hits++;
+            m->missed = 0;
+            return 1;
+        }
+        /* kept for the next call only when it may serve: not with the camera moving (its
+         * matrices are among the inputs), and one call in four of a pass that keeps missing */
+        const uint32_t cam = rpu_cam_sum(gm_, RP);
+        const int still = m->seen == (uint32_t)RP && m->cam == cam;
+        m->seen = (uint32_t)RP;
+        m->cam = cam;
+        m->missed++;
+        if (still && (m->missed <= 4 || (m->missed & 3) == 0))
+            *in_len = rpu_gather(gm_, RP);
+    }
+    rpu_misses++;
+    return 0;
+}
 uint64_t g_rpu_slots;     /* object slots looked at, all calls (MINA_FPS logs it) */
 static int g_rpu_old = -1;
+/* one view of a pass (camera at RP + 0x10 + 8v): its planes, the scan of the pass's objects, the
+ * sort. fr: 0x80 bytes of the thread's guest stack (c->sp is fr), T: the thread's state. On the
+ * worker (rpu_batch: passes whose key function is known), 1 when the view's lists are full: it
+ * stops there, to be done again on the game thread (the lists grow). */
+static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, const uint64_t fr, RpuThr *T,
+                     const int stats, uint64_t *t_scan)
+{
+    const uint64_t cam = lp(RP + 0x10 + 8 * v);
+    if (!cam)
+        return 0;
+    if (stats)
+        rpu.views++;
+    const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
+    const float *A = GP(cam), *B = GP(cam + 0x40);
+    /* the camera's matrices (A, B: 128 bytes) seen in an earlier call: its
+     * inverse and planes again (the passes of a frame share a few cameras) */
+    CamCache *cc = cam_cache_find(T, A);
+    PlaneA *act;
+    int nact;
+    if (cc) {
+        memcpy(GP(fr + 0x20), cc->inv, 64);
+        act = cc->act;
+        nact = cc->nact;
+    } else {
+    cc = cam_cache_slot(T, A);
+    act = cc->act;
+    /* camera position: the translation of B's inverse (the game's code) */
+    c->x[0] = cam + 0x40;
+    c->x[8] = fr + 0x20;
+    f_a33c0(c);
+    memcpy(cc->inv, GP(fr + 0x20), 64);
+    /* M = B x A, by rows */
+    float M[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int k = 0; k < 4; k++) {
+            float s = A[0 * 4 + k] * B[r * 4 + 0];
+            s = s + A[1 * 4 + k] * B[r * 4 + 1];
+            s = s + A[2 * 4 + k] * B[r * 4 + 2];
+            s = s + A[3 * 4 + k] * B[r * 4 + 3];
+            M[r][k] = s;
+        }
+    /* planes in the order they are tested */
+    Plane P[6];
+    make_plane(&P[0], M[0][3] - M[0][2], M[1][3] - M[1][2], M[2][3] - M[2][2], M[3][3] - M[3][2]);
+    make_plane(&P[1], M[0][2], M[1][2], M[2][2], M[3][2]);
+    make_plane(&P[2], M[0][3] + M[0][0], M[1][3] + M[1][0], M[2][3] + M[2][0], M[3][3] + M[3][0]);
+    make_plane(&P[3], M[0][3] - M[0][0], M[1][3] - M[1][0], M[2][3] - M[2][0], M[3][3] - M[3][0]);
+    make_plane(&P[4], M[0][3] - M[0][1], M[1][3] - M[1][1], M[2][3] - M[2][1], M[3][3] - M[3][1]);
+    make_plane(&P[5], M[0][3] + M[0][1], M[1][3] + M[1][1], M[2][3] + M[2][1], M[3][3] + M[3][1]);
+    /* the planes that can cull (not at infinity), with their absolute normals:
+     * plane_culls's operations, what does not depend on the box done once */
+    nact = 0;
+    /* the side planes first (in a 2D game they cull; the order of the
+       tests does not change the result: any plane culls) */
+    static const int porder[6] = { 2, 3, 4, 5, 0, 1 };
+    for (int kk = 0; kk < 6; kk++) {
+        const int k = porder[kk];
+        if (__builtin_fabsf(P[k].w) == __builtin_inff())
+            continue;
+        act[nact] = (PlaneA){ P[k].x, P[k].y, P[k].z, P[k].w, fabs_sel(P[k].x), fabs_sel(P[k].y), fabs_sel(P[k].z) };
+        nact++;
+    }
+    cc->nact = nact;
+    /* the planes by component, 4 to a NEON register; the padding never
+       culls (0 < -inf is false, and so is NaN < -inf) */
+    for (int k = 0; k < 8; k++) {
+        const int on = k < nact;
+        cc->soa[0][k] = on ? act[k].x : 0.0f;
+        cc->soa[1][k] = on ? act[k].y : 0.0f;
+        cc->soa[2][k] = on ? act[k].z : 0.0f;
+        cc->soa[3][k] = on ? act[k].ax : 0.0f;
+        cc->soa[4][k] = on ? act[k].ay : 0.0f;
+        cc->soa[5][k] = on ? act[k].az : 0.0f;
+        cc->soa[6][k] = on ? act[k].w : -__builtin_inff();
+    }
+    }
+    const float *Binv = GP(fr + 0x20);
+    float *campos = GP(fr), *camdir = GP(fr + 0x10);
+    campos[0] = Binv[12]; campos[1] = Binv[13]; campos[2] = Binv[14];
+    memcpy(camdir, GP(cam + 0x10c), 12);
+    /* bounds of all objects: empty */
+    float *abm = GP(RP + 0xb0 + 0x18 * v);        /* center 3, extent 3 */
+    const float neg_max = hexf(0xfe7fffff);
+    /* (in registers; stored at the end) */
+    float32x4_t abc = vdupq_n_f32(0.0f), abe = vdupq_n_f32(neg_max);
+    float32x4_t vcc = vdupq_n_f32(0.0f), vce = vdupq_n_f32(neg_max);
+    const uint32_t skip_flag = ((1u << v) & mask) ? 8 : 0;
+    /* the planes in registers for the whole loop */
+    float32x4_t pl[2][7];
+    for (int q = 0; q < 2; q++)
+        for (int m = 0; m < 7; m++)
+            pl[q][m] = vld1q_f32(&cc->soa[m][4 * q]);
+    uint32_t n = 0;
+    const uint32_t sortfn = (uint32_t)lp(RP + 0x128);
+    const uint32_t npages = (uint32_t)lp(RP + 0x138);
+    /* what the loop reads of the pass and the camera, in locals (with -fno-strict-aliasing
+     * every store to guest memory made GCC load them again): read again after the calls
+     * into the game (the list growing, a key function) */
+    uint32_t layers = *(uint8_t *)GP(RP + 0x8), cap = (uint32_t)lp(RP + 0x148);
+    uint32_t *keyl = GP(lp(RP + 0x1f0 + 8 * v));
+    uint8_t *objl = GP(lp(RP + 0x218 + 8 * v));
+    float cp0 = ((const float *)GP(fr))[0], cp1 = ((const float *)GP(fr))[1], cp2 = ((const float *)GP(fr))[2];
+    float cd0 = ((const float *)GP(fr + 0x10))[0], cd1 = ((const float *)GP(fr + 0x10))[1],
+          cd2 = ((const float *)GP(fr + 0x10))[2];
+#define RPU_RELOAD()                                                                                  \
+    do {                                                                                          \
+        layers = *(uint8_t *)GP(RP + 0x8);                                                        \
+        cap = (uint32_t)lp(RP + 0x148);                                                           \
+        keyl = GP(lp(RP + 0x1f0 + 8 * v));                                                        \
+        objl = GP(lp(RP + 0x218 + 8 * v));                                                        \
+        cp0 = ((const float *)GP(fr))[0], cp1 = ((const float *)GP(fr))[1], cp2 = ((const float *)GP(fr))[2]; \
+        cd0 = ((const float *)GP(fr + 0x10))[0], cd1 = ((const float *)GP(fr + 0x10))[1];                    \
+        cd2 = ((const float *)GP(fr + 0x10))[2];                                                  \
+    } while (0)
+    for (uint32_t pg = 0; pg < npages; pg++) {
+        const uint32_t pages = (uint32_t)lp(RP + 0x130);
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        uint32_t cullm = 0;      /* culled bits of the 16 slots from j & ~15 */
+        uint32_t j = 0;
+        for (; left; j++) {
+            if (!(j & 15) && nact && !g_rpu_old) {
+                /* (16 boxes from j: the page's 256 slots hold them) */
+                cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
+            }
+            const uint64_t obj = lp(page + 8 * j);
+            if (stats)
+                rpu.slots++;
+            if (!obj)
+                continue;
+            left--;
+            if (stats)
+                rpu.objs++;
+            const uint32_t boxa = page + 0x4800 + 0x18 * j;
+            const float *box = GP(boxa);
+            const float32x4_t bx = vld1q_f32(box), bex = vld1q_f32(box + 3);   /* (lane 3: the next float, unused) */
+            grow4(&abc, &abe, bx, bex);
+            const uint8_t layer = *(uint8_t *)GP(page + 8 * j + 0x6001);
+            if (!(layers & layer))
+                continue;
+            const uint64_t fa = page + 8 * j + 0x6000;
+            uint8_t f = *(uint8_t *)GP(fa);
+            if (f & skip_flag)
+                continue;
+            if (f & 1) {
+                int culled = cullm >> (j & 15) & 1;
+                if (g_rpu_old) {   /* (MINA_RPU_OLD: one box against 4 planes at a time, as before) */
+                    culled = 0;
+                    for (int q4 = 0; q4 < nact; q4 += 4) {
+                        const float32x4_t *pq = pl[q4 >> 2];
+                        float32x4_t dd = vmulq_n_f32(pq[0], box[0]);
+                        dd = vaddq_f32(dd, vmulq_n_f32(pq[1], box[1]));
+                        dd = vaddq_f32(dd, vmulq_n_f32(pq[2], box[2]));
+                        float32x4_t r = vmulq_n_f32(pq[3], box[3]);
+                        r = vaddq_f32(r, vmulq_n_f32(pq[4], box[4]));
+                        r = vaddq_f32(r, vmulq_n_f32(pq[5], box[5]));
+                        uint32x4_t lt;
+                        const float32x4_t sum = vaddq_f32(dd, r), wv = pq[6];
+                        __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(lt) : "w"(wv), "w"(sum));
+                        const uint32x2_t m = vorr_u32(vget_low_u32(lt), vget_high_u32(lt));
+                        if (vget_lane_u32(vpmax_u32(m, m), 0)) {
+                            culled = 1;
+                            break;
+                        }
+                    }
+                }
+                if (culled) {
+                    if (stats)
+                        rpu.culled++;
+                    continue;
+                }
+            }
+            if (n == cap) {
+                if (T != &rpu_thr[0])
+                    return 1;          /* (growing allocates: the view is done again on the game thread) */
+                c->x[0] = RP;
+                c->x[1] = (uint64_t)n * 2;
+                f_1e0ca0(c);
+                f = *(uint8_t *)GP(fa);
+                RPU_RELOAD();
+            }
+            uint32_t key;
+            if (f & 6) {
+                key = (f >> 1 & 1) - 1u;
+            } else if (sortfn == 0x11e2844u || sortfn == 0x11e2894u || sortfn == 0x11e28e0u ||
+                       sortfn == 0x11e0ae4u) {
+                /* the game's sort keys (ycRenderPass::BackToFrontLook,
+                 * FrontToBackLook, HUDSort, NullSort), the same operations */
+                float k;
+                if (sortfn == 0x11e0ae4u) {
+                    key = 0;
+                    goto keyed;
+                }
+                if (sortfn == 0x11e28e0u) {
+                    k = box[2] + 100.0f;
+                } else {
+                    k = (box[0] - cp0) * cd0;
+                    const float k1 = (box[1] - cp1) * cd1, k2 = (box[2] - cp2) * cd2;
+                    k = k + k1;
+                    k = k + k2;
+                    k = ldfp(fa + 4) + k;
+                }
+                if (sortfn == 0x11e28e0u)
+                    k = k + ldfp(fa + 4);
+                k = k > 0.0f ? k : 0.0f;          /* fmaxnm(k, 0) */
+                memcpy(&key, &k, 4);
+                if (sortfn != 0x11e2894u)
+                    key = ~key;
+            } else {
+                c->x[0] = boxa;
+                c->x[1] = fr;
+                c->x[2] = fr + 0x10;
+                c->x[3] = fa;                    /* the object's flags (ycRenderObjectFlags) */
+                static const GuestFunc *ic;
+                RT_CALL_IC(c, lp(RP + 0x128), ic);
+                key = (uint32_t)c->x[0];
+                RPU_RELOAD();
+                if (stats) {
+                    rpu.keyed++;
+                    static uint32_t seen[16];
+                    const uint32_t t = (uint32_t)lp(RP + 0x128);
+                    int i = 0;
+                    while (i < 16 && seen[i] && seen[i] != t)
+                        i++;
+                    if (i < 16 && !seen[i]) {
+                        seen[i] = t;
+                        rt_log("[rpu] key function %#x\n", t);
+                    }
+                }
+            }
+        keyed:
+            memcpy((uint8_t *)keyl + 4 * (size_t)n, &key, 4);
+            const uint64_t o64 = obj;
+            memcpy(objl + 8 * (size_t)n, &o64, 8);
+            n++;
+            grow4(&vcc, &vce, vld1q_f32(box), vld1q_f32(box + 3));   /* (read again, as the game does) */
+        }
+        T->slots += j;
+    }
+    float ab[8];
+    vst1q_f32(ab, abc);
+    vst1q_f32(ab + 4, abe);
+    abm[0] = ab[0]; abm[1] = ab[1]; abm[2] = ab[2];
+    abm[3] = ab[4]; abm[4] = ab[5]; abm[5] = ab[6];
+    {   /* MINA_POISON_ALLBOUNDS: is the bounds of all objects read at all? */
+        static int poison = -1;
+        if (poison < 0)
+            poison = getenv("MINA_POISON_ALLBOUNDS") != NULL;
+        if (poison)
+            for (int k = 0; k < 6; k++)
+                abm[k] = __builtin_nanf("");
+    }
+    float *vb = GP(RP + 0x150 + 0x18 * v);
+    {
+        float v8[8];
+        vst1q_f32(v8, vcc);
+        vst1q_f32(v8 + 4, vce);
+        vb[0] = v8[0]; vb[1] = v8[1]; vb[2] = v8[2];
+        vb[3] = v8[4]; vb[4] = v8[5]; vb[5] = v8[6];
+    }
+    uint64_t t_sort = stats ? now_us() : 0;
+    if (stats) {
+        rpu.scan_us += t_sort - *t_scan;
+        rpu.sorted += n;
+    }
+    if (lp(RP + 0x128) != 0x11e0ae4 && n >= 2)
+        rpu_sort(gm_, RP, v, n, T);
+    memcpy(GP(RP + 0x1c8 + 8 * v), &(uint64_t){ n }, 8);
+    if (stats) {
+        *t_scan = now_us();
+        rpu.sort_us += *t_scan - t_sort;
+    }
+    return 0;
+}
+
 static void render_pass_update(Ctx *c)
 {
     GM_BEGIN;
@@ -1805,303 +2122,20 @@ static void render_pass_update(Ctx *c)
             nk = 0;
         }
     }
-    static int memo_off = -1;
-    if (memo_off < 0)
-        memo_off = getenv("MINA_NO_RPU_MEMO") != NULL;
     uint32_t in_len = 0;
-    if (!memo_off && rpu_known_sort((uint32_t)lp(RP + 0x128))) {
-        RpuMemo *m = rpu_slot(RP);
-        if (m->rp == (uint32_t)RP && rpu_match(gm_, RP, m)) {
-            rpu_restore_out(gm_, RP, m);
-            rpu_hits++;
-            m->missed = 0;
-            return;
-        }
-        /* kept for the next call only when it may serve: not with the camera moving (its
-         * matrices are among the inputs), and one call in four of a pass that keeps missing */
-        const uint32_t cam = rpu_cam_sum(gm_, RP);
-        const int still = m->seen == (uint32_t)RP && m->cam == cam;
-        m->seen = (uint32_t)RP;
-        m->cam = cam;
-        m->missed++;
-        if (still && (m->missed <= 4 || (m->missed & 3) == 0))
-            in_len = rpu_gather(gm_, RP);
-    }
-    rpu_misses++;
+    if (rpu_memo_pre(gm_, RP, &in_len))
+        return;
     const uint64_t lists_before = lp(RP + 0x1f0) ^ lp(RP + 0x218) * 3u ^ lp(RP + 0x148) * 7u;
     const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;    /* campos +0, camdir +0x10, inverse +0x20 */
     c->sp = fr;
-    for (uint32_t v = 0; v < 5; v++) {
-        const uint64_t cam = lp(RP + 0x10 + 8 * v);
-        if (!cam)
-            continue;
-        if (stats)
-            rpu.views++;
-        const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
-        const float *A = GP(cam), *B = GP(cam + 0x40);
-        /* the camera's matrices (A, B: 128 bytes) seen in an earlier call: its
-         * inverse and planes again (the passes of a frame share a few cameras) */
-        CamCache *cc = cam_cache_find(A);
-        PlaneA *act;
-        int nact;
-        if (cc) {
-            memcpy(GP(fr + 0x20), cc->inv, 64);
-            act = cc->act;
-            nact = cc->nact;
-        } else {
-        cc = cam_cache_slot(A);
-        act = cc->act;
-        /* camera position: the translation of B's inverse (the game's code) */
-        c->x[0] = cam + 0x40;
-        c->x[8] = fr + 0x20;
-        f_a33c0(c);
-        memcpy(cc->inv, GP(fr + 0x20), 64);
-        /* M = B x A, by rows */
-        float M[4][4];
-        for (int r = 0; r < 4; r++)
-            for (int k = 0; k < 4; k++) {
-                float s = A[0 * 4 + k] * B[r * 4 + 0];
-                s = s + A[1 * 4 + k] * B[r * 4 + 1];
-                s = s + A[2 * 4 + k] * B[r * 4 + 2];
-                s = s + A[3 * 4 + k] * B[r * 4 + 3];
-                M[r][k] = s;
-            }
-        /* planes in the order they are tested */
-        Plane P[6];
-        make_plane(&P[0], M[0][3] - M[0][2], M[1][3] - M[1][2], M[2][3] - M[2][2], M[3][3] - M[3][2]);
-        make_plane(&P[1], M[0][2], M[1][2], M[2][2], M[3][2]);
-        make_plane(&P[2], M[0][3] + M[0][0], M[1][3] + M[1][0], M[2][3] + M[2][0], M[3][3] + M[3][0]);
-        make_plane(&P[3], M[0][3] - M[0][0], M[1][3] - M[1][0], M[2][3] - M[2][0], M[3][3] - M[3][0]);
-        make_plane(&P[4], M[0][3] - M[0][1], M[1][3] - M[1][1], M[2][3] - M[2][1], M[3][3] - M[3][1]);
-        make_plane(&P[5], M[0][3] + M[0][1], M[1][3] + M[1][1], M[2][3] + M[2][1], M[3][3] + M[3][1]);
-        /* the planes that can cull (not at infinity), with their absolute normals:
-         * plane_culls's operations, what does not depend on the box done once */
-        nact = 0;
-        /* the side planes first (in a 2D game they cull; the order of the
-           tests does not change the result: any plane culls) */
-        static const int porder[6] = { 2, 3, 4, 5, 0, 1 };
-        for (int kk = 0; kk < 6; kk++) {
-            const int k = porder[kk];
-            if (__builtin_fabsf(P[k].w) == __builtin_inff())
-                continue;
-            act[nact] = (PlaneA){ P[k].x, P[k].y, P[k].z, P[k].w, fabs_sel(P[k].x), fabs_sel(P[k].y), fabs_sel(P[k].z) };
-            nact++;
-        }
-        cc->nact = nact;
-        /* the planes by component, 4 to a NEON register; the padding never
-           culls (0 < -inf is false, and so is NaN < -inf) */
-        for (int k = 0; k < 8; k++) {
-            const int on = k < nact;
-            cc->soa[0][k] = on ? act[k].x : 0.0f;
-            cc->soa[1][k] = on ? act[k].y : 0.0f;
-            cc->soa[2][k] = on ? act[k].z : 0.0f;
-            cc->soa[3][k] = on ? act[k].ax : 0.0f;
-            cc->soa[4][k] = on ? act[k].ay : 0.0f;
-            cc->soa[5][k] = on ? act[k].az : 0.0f;
-            cc->soa[6][k] = on ? act[k].w : -__builtin_inff();
-        }
-        }
-        const float *Binv = GP(fr + 0x20);
-        float *campos = GP(fr), *camdir = GP(fr + 0x10);
-        campos[0] = Binv[12]; campos[1] = Binv[13]; campos[2] = Binv[14];
-        memcpy(camdir, GP(cam + 0x10c), 12);
-        /* bounds of all objects: empty */
-        float *abm = GP(RP + 0xb0 + 0x18 * v);        /* center 3, extent 3 */
-        const float neg_max = hexf(0xfe7fffff);
-        /* (in registers; stored at the end) */
-        float32x4_t abc = vdupq_n_f32(0.0f), abe = vdupq_n_f32(neg_max);
-        float32x4_t vcc = vdupq_n_f32(0.0f), vce = vdupq_n_f32(neg_max);
-        const uint32_t skip_flag = ((1u << v) & mask) ? 8 : 0;
-        /* the planes in registers for the whole loop */
-        float32x4_t pl[2][7];
-        for (int q = 0; q < 2; q++)
-            for (int m = 0; m < 7; m++)
-                pl[q][m] = vld1q_f32(&cc->soa[m][4 * q]);
-        uint32_t n = 0;
-        const uint32_t sortfn = (uint32_t)lp(RP + 0x128);
-        const uint32_t npages = (uint32_t)lp(RP + 0x138);
-        /* what the loop reads of the pass and the camera, in locals (with -fno-strict-aliasing
-         * every store to guest memory made GCC load them again): read again after the calls
-         * into the game (the list growing, a key function) */
-        uint32_t layers = *(uint8_t *)GP(RP + 0x8), cap = (uint32_t)lp(RP + 0x148);
-        uint32_t *keyl = GP(lp(RP + 0x1f0 + 8 * v));
-        uint8_t *objl = GP(lp(RP + 0x218 + 8 * v));
-        float cp0 = ((const float *)GP(fr))[0], cp1 = ((const float *)GP(fr))[1], cp2 = ((const float *)GP(fr))[2];
-        float cd0 = ((const float *)GP(fr + 0x10))[0], cd1 = ((const float *)GP(fr + 0x10))[1],
-              cd2 = ((const float *)GP(fr + 0x10))[2];
-#define RPU_RELOAD()                                                                                  \
-        do {                                                                                          \
-            layers = *(uint8_t *)GP(RP + 0x8);                                                        \
-            cap = (uint32_t)lp(RP + 0x148);                                                           \
-            keyl = GP(lp(RP + 0x1f0 + 8 * v));                                                        \
-            objl = GP(lp(RP + 0x218 + 8 * v));                                                        \
-            cp0 = ((const float *)GP(fr))[0], cp1 = ((const float *)GP(fr))[1], cp2 = ((const float *)GP(fr))[2]; \
-            cd0 = ((const float *)GP(fr + 0x10))[0], cd1 = ((const float *)GP(fr + 0x10))[1];                    \
-            cd2 = ((const float *)GP(fr + 0x10))[2];                                                  \
-        } while (0)
-        for (uint32_t pg = 0; pg < npages; pg++) {
-            const uint32_t pages = (uint32_t)lp(RP + 0x130);
-            uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
-            if (!left)
-                continue;
-            const uint32_t page = (uint32_t)lp(pages + 8 * pg);
-            uint32_t cullm = 0;      /* culled bits of the 16 slots from j & ~15 */
-            uint32_t j = 0;
-            for (; left; j++) {
-                if (!(j & 15) && nact && !g_rpu_old) {
-                    /* (16 boxes from j: the page's 256 slots hold them) */
-                    cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
-                }
-                const uint64_t obj = lp(page + 8 * j);
-                if (stats)
-                    rpu.slots++;
-                if (!obj)
-                    continue;
-                left--;
-                if (stats)
-                    rpu.objs++;
-                const uint32_t boxa = page + 0x4800 + 0x18 * j;
-                const float *box = GP(boxa);
-                const float32x4_t bx = vld1q_f32(box), bex = vld1q_f32(box + 3);   /* (lane 3: the next float, unused) */
-                grow4(&abc, &abe, bx, bex);
-                const uint8_t layer = *(uint8_t *)GP(page + 8 * j + 0x6001);
-                if (!(layers & layer))
-                    continue;
-                const uint64_t fa = page + 8 * j + 0x6000;
-                uint8_t f = *(uint8_t *)GP(fa);
-                if (f & skip_flag)
-                    continue;
-                if (f & 1) {
-                    int culled = cullm >> (j & 15) & 1;
-                    if (g_rpu_old) {   /* (MINA_RPU_OLD: one box against 4 planes at a time, as before) */
-                        culled = 0;
-                        for (int q4 = 0; q4 < nact; q4 += 4) {
-                            const float32x4_t *pq = pl[q4 >> 2];
-                            float32x4_t dd = vmulq_n_f32(pq[0], box[0]);
-                            dd = vaddq_f32(dd, vmulq_n_f32(pq[1], box[1]));
-                            dd = vaddq_f32(dd, vmulq_n_f32(pq[2], box[2]));
-                            float32x4_t r = vmulq_n_f32(pq[3], box[3]);
-                            r = vaddq_f32(r, vmulq_n_f32(pq[4], box[4]));
-                            r = vaddq_f32(r, vmulq_n_f32(pq[5], box[5]));
-                            uint32x4_t lt;
-                            const float32x4_t sum = vaddq_f32(dd, r), wv = pq[6];
-                            __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(lt) : "w"(wv), "w"(sum));
-                            const uint32x2_t m = vorr_u32(vget_low_u32(lt), vget_high_u32(lt));
-                            if (vget_lane_u32(vpmax_u32(m, m), 0)) {
-                                culled = 1;
-                                break;
-                            }
-                        }
-                    }
-                    if (culled) {
-                        if (stats)
-                            rpu.culled++;
-                        continue;
-                    }
-                }
-                if (n == cap) {
-                    c->x[0] = RP;
-                    c->x[1] = (uint64_t)n * 2;
-                    f_1e0ca0(c);
-                    f = *(uint8_t *)GP(fa);
-                    RPU_RELOAD();
-                }
-                uint32_t key;
-                if (f & 6) {
-                    key = (f >> 1 & 1) - 1u;
-                } else if (sortfn == 0x11e2844u || sortfn == 0x11e2894u || sortfn == 0x11e28e0u ||
-                           sortfn == 0x11e0ae4u) {
-                    /* the game's sort keys (ycRenderPass::BackToFrontLook,
-                     * FrontToBackLook, HUDSort, NullSort), the same operations */
-                    float k;
-                    if (sortfn == 0x11e0ae4u) {
-                        key = 0;
-                        goto keyed;
-                    }
-                    if (sortfn == 0x11e28e0u) {
-                        k = box[2] + 100.0f;
-                    } else {
-                        k = (box[0] - cp0) * cd0;
-                        const float k1 = (box[1] - cp1) * cd1, k2 = (box[2] - cp2) * cd2;
-                        k = k + k1;
-                        k = k + k2;
-                        k = ldfp(fa + 4) + k;
-                    }
-                    if (sortfn == 0x11e28e0u)
-                        k = k + ldfp(fa + 4);
-                    k = k > 0.0f ? k : 0.0f;          /* fmaxnm(k, 0) */
-                    memcpy(&key, &k, 4);
-                    if (sortfn != 0x11e2894u)
-                        key = ~key;
-                } else {
-                    c->x[0] = boxa;
-                    c->x[1] = fr;
-                    c->x[2] = fr + 0x10;
-                    c->x[3] = fa;                    /* the object's flags (ycRenderObjectFlags) */
-                    static const GuestFunc *ic;
-                    RT_CALL_IC(c, lp(RP + 0x128), ic);
-                    key = (uint32_t)c->x[0];
-                    RPU_RELOAD();
-                    if (stats) {
-                        rpu.keyed++;
-                        static uint32_t seen[16];
-                        const uint32_t t = (uint32_t)lp(RP + 0x128);
-                        int i = 0;
-                        while (i < 16 && seen[i] && seen[i] != t)
-                            i++;
-                        if (i < 16 && !seen[i]) {
-                            seen[i] = t;
-                            rt_log("[rpu] key function %#x\n", t);
-                        }
-                    }
-                }
-            keyed:
-                memcpy((uint8_t *)keyl + 4 * (size_t)n, &key, 4);
-                const uint64_t o64 = obj;
-                memcpy(objl + 8 * (size_t)n, &o64, 8);
-                n++;
-                grow4(&vcc, &vce, vld1q_f32(box), vld1q_f32(box + 3));   /* (read again, as the game does) */
-            }
-            g_rpu_slots += j;
-        }
-        float ab[8];
-        vst1q_f32(ab, abc);
-        vst1q_f32(ab + 4, abe);
-        abm[0] = ab[0]; abm[1] = ab[1]; abm[2] = ab[2];
-        abm[3] = ab[4]; abm[4] = ab[5]; abm[5] = ab[6];
-        {   /* MINA_POISON_ALLBOUNDS: is the bounds of all objects read at all? */
-            static int poison = -1;
-            if (poison < 0)
-                poison = getenv("MINA_POISON_ALLBOUNDS") != NULL;
-            if (poison)
-                for (int k = 0; k < 6; k++)
-                    abm[k] = __builtin_nanf("");
-        }
-        float *vb = GP(RP + 0x150 + 0x18 * v);
-        {
-            float v8[8];
-            vst1q_f32(v8, vcc);
-            vst1q_f32(v8 + 4, vce);
-            vb[0] = v8[0]; vb[1] = v8[1]; vb[2] = v8[2];
-            vb[3] = v8[4]; vb[4] = v8[5]; vb[5] = v8[6];
-        }
-        uint64_t t_sort = stats ? now_us() : 0;
-        if (stats) {
-            rpu.scan_us += t_sort - t_scan;
-            rpu.sorted += n;
-        }
-        if (lp(RP + 0x128) != 0x11e0ae4 && n >= 2)
-            rpu_sort(gm_, RP, v, n);
-        memcpy(GP(RP + 0x1c8 + 8 * v), &(uint64_t){ n }, 8);
-        if (stats) {
-            t_scan = now_us();
-            rpu.sort_us += t_scan - t_sort;
-        }
-    }
+    for (uint32_t v = 0; v < 5; v++)
+        rpu_view(c, gm_, RP, v, fr, &rpu_thr[0], stats, &t_scan);
     c->sp = saved_sp;
     /* kept unless a list grew during the scan (the inputs gathered before no longer hold) */
     if (in_len && (lp(RP + 0x1f0) ^ lp(RP + 0x218) * 3u ^ lp(RP + 0x148) * 7u) == lists_before)
-        rpu_save(gm_, RP, in_len);
+        rpu_save(gm_, RP, rpu_gbuf, in_len);
+    g_rpu_slots += rpu_thr[0].slots;
+    rpu_thr[0].slots = 0;
     if (stats && (rpu_hits + rpu_misses) >= 6000) {
         rt_log("[rpu] memo: %u of %u passes from last time\n", rpu_hits, rpu_hits + rpu_misses);
         rpu_hits = rpu_misses = 0;
@@ -2114,6 +2148,305 @@ static void render_pass_update(Ctx *c)
         memset(&rpu, 0, sizeof rpu);
     }
 }
+/* ---- Game::Update's 26 passes on two cores. Game::Update ends with 26 calls of
+ * ycRenderPass::Update, one after another (0x9a0868..0x9a0a3c; its only other caller is 0x1d2378,
+ * pass 0x5e9d838). The memory trace of the tower climb (tools/vita/memtrace.py TRACE block
+ * ycRenderPass::Update): no pass writes a word another reads or writes, and the game's code between
+ * them (after the 15th) writes one word that no pass reads. So at the first one's call all 26 are
+ * done: each pass's memo first (here, in their order), then their views (a view: a camera, its own
+ * lists, bounds and count) taken in turn by this thread and a worker on another core, the biggest
+ * first (the pass at 0x60516a8 holds most of the objects), each thread with its own state
+ * (RpuThr); then the 25 calls after it return at once. Only passes whose key function is one of
+ * the game's known ones are shared (else the game's code is called): the others are done here,
+ * first. A view whose lists fill up on the worker stops there and is done again here after (growing
+ * them allocates). The pass at 0x60516a8 has one view (most of the time: ~2.4 ms in the tower's
+ * ivy in Vita3K), so this gains little yet. MINA_NO_RPU_PAR=1: one pass at a time, as before.
+ * MINA_VERIFY_RPU_PAR=1: every pass of a batch done again here after it, its outputs compared.
+ * MINA_FPS: the time of the 26 passes a frame. */
+static const uint32_t rpu_seq[26] = {
+    0x604e880, 0x604dc80, 0x604eae0, 0x604dee0, 0x604ed40, 0x604e140, 0x604efa0, 0x604e3a0, 0x6050348,
+    0x604f200, 0x604e610, 0x60516a8, 0x604f460, 0x604f6c0, 0x604fb80, 0x604fde0, 0x604d6e8, 0x604f920,
+    0x604d9c0, 0x604d460, 0x6050040, 0x6039ff0, 0x60453a0, 0x6045600, 0x6045140, 0x6045860,
+};
+typedef struct { uint8_t k, v, redo; uint32_t cost; } RpuUnit;
+static RpuUnit rpu_units[26 * 5];
+static uint8_t *rpu_pend[26];            /* each pass's inputs for its memo (rpu_gbuf serves one pass) */
+static uint32_t rpu_pend_cap[26], rpu_in_len[26];
+static uint64_t rpu_lists_before[26];
+static uint8_t rpu_did[26];              /* done by the batch: 1 here at once, 2 by views */
+static int rpu_next_call;                /* the next of rpu_seq's calls already done (0: no batch) */
+static volatile uint32_t rpu_by_worker, rpu_units_all;   /* views done by the worker, all (MINA_FPS) */
+static uint64_t rpu_t_pre, rpu_t_mine, rpu_t_wait, rpu_t_post;   /* (MINA_FPS) */
+/* ---- A worker on another core for the game thread's work proven independent (the memory trace,
+ * tools/vita/memtrace.py): par_run(c, fn, n) runs fn(c, i, thread) for i < n, the units taken in
+ * turn by the game thread (0) and the worker (1), and returns when all are done. The worker has its
+ * own guest stack and Ctx; fn must keep any state of its own per thread. A claim is made against
+ * the job's number, so a worker late for one job takes nothing of the next. Vita only (else all
+ * here); MINA_NO_PAR=1: no worker. */
+typedef void (*ParFn)(Ctx *c, int i, int thr);
+static volatile ParFn par_fn;
+/* job number << 22 | units << 11 | next unit */
+static volatile uint32_t par_claim;
+static volatile uint32_t par_ndone, par_by_worker;
+static int par_worker_on = -1;
+static int par_take(uint32_t job)
+{
+    uint32_t v = __atomic_load_n(&par_claim, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((v >> 22) != job || (v & 0x7ff) >= (v >> 11 & 0x7ff))
+            return -1;
+        if (__atomic_compare_exchange_n(&par_claim, &v, v + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (int)(v & 0x7ff);
+    }
+}
+#if defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+#include <malloc.h>
+static SceUID par_sem = -1;
+static uint32_t par_wtls, par_wtid;
+static int par_worker_main(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    Ctx *wc = memalign(64, sizeof *wc);
+    memset(wc, 0, sizeof *wc);
+    const uint32_t stk = rt_alloc(0x10000, 16);
+    wc->stack_lo = stk;
+    wc->stack_hi = stk + 0x10000;
+    wc->sp = stk + 0x10000 - 0x100;
+    wc->tls_base = par_wtls;
+    wc->thread_id = par_wtid;
+    for (;;) {
+        if (sceKernelWaitSema(par_sem, 1, NULL) < 0)
+            break;
+        const uint32_t job = __atomic_load_n(&par_claim, __ATOMIC_ACQUIRE) >> 22;
+        int i;
+        while ((i = par_take(job)) >= 0) {
+            wc->sp = stk + 0x10000 - 0x100;
+            par_fn(wc, i, 1);           /* (the job is still this one: it cannot end before this unit) */
+            par_by_worker++;
+            __atomic_fetch_add(&par_ndone, 1, __ATOMIC_RELEASE);
+        }
+    }
+    return 0;
+}
+#endif
+static void par_start(Ctx *c)
+{
+    if (par_worker_on >= 0)
+        return;
+    par_worker_on = 0;
+#if defined(__vita__)
+    if (getenv("MINA_NO_PAR"))
+        return;
+    par_wtls = c->tls_base;
+    par_wtid = c->thread_id;
+    par_sem = sceKernelCreateSema("mina_par", 0, 0, 255, NULL);
+    int rt_background_cores(void);
+    const int cores = rt_background_cores() ? rt_background_cores() : SCE_KERNEL_CPU_MASK_USER_2;
+    const int prio = sceKernelGetThreadCurrentPriority();
+    const SceUID t = par_sem >= 0 ? sceKernelCreateThread("mina_par", par_worker_main, prio, 0x10000, 0, cores, NULL) : -1;
+    par_worker_on = t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0;
+    rt_log("[thread] worker for the game thread: %s (cores %#x, priority %d)\n", par_worker_on ? "on" : "FAILED", cores, prio);
+#else
+    (void)c;
+#endif
+}
+static void par_run(Ctx *c, ParFn fn, int n)
+{
+    static uint32_t job;
+    par_start(c);
+    if (n > 0x7ff)
+        rt_fatal("par_run: %d units", n);
+    if (!par_worker_on || n < 2) {
+        const uint64_t sp = c->sp;
+        for (int i = 0; i < n; i++) {
+            c->sp = sp;
+            fn(c, i, 0);
+        }
+        c->sp = sp;
+        return;
+    }
+    job = (job + 1) & 0x3ff;
+    par_fn = fn;
+    __atomic_store_n(&par_ndone, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&par_claim, job << 22 | (uint32_t)n << 11, __ATOMIC_RELEASE);
+#if defined(__vita__)
+    sceKernelSignalSema(par_sem, 1);
+#endif
+    int i, mine = 0;
+    const uint64_t sp = c->sp;
+    while ((i = par_take(job)) >= 0) {
+        c->sp = sp;
+        fn(c, i, 0);
+        mine++;
+    }
+    c->sp = sp;
+    __atomic_fetch_add(&par_ndone, (uint32_t)mine, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&par_ndone, __ATOMIC_ACQUIRE) < (uint32_t)n)
+        __asm__ volatile("yield");
+}
+
+static void rpu_par_unit(Ctx *c, int i, int thr)
+{
+    GM_BEGIN;
+    RpuUnit *u = &rpu_units[i];
+    const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
+    c->sp = fr;
+    uint64_t t = 0;
+    u->redo = rpu_view(c, gm_, rpu_seq[u->k], u->v, fr, &rpu_thr[thr], 0, &t);
+    if (thr)
+        rpu_by_worker++;
+    c->sp = saved_sp;
+}
+static void rpu_run_pass(Ctx *c, uint64_t P)
+{
+    GM_BEGIN;
+    const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
+    c->sp = fr;
+    uint64_t t = 0;
+    for (uint32_t v = 0; v < 5; v++)
+        rpu_view(c, gm_, P, v, fr, &rpu_thr[0], 0, &t);
+    c->sp = saved_sp;
+}
+/* the outputs of a pass (its fields, the views' lists), done again here and compared */
+static void rpu_verify_pass(Ctx *c, uint64_t P)
+{
+    GM_BEGIN;
+    static uint32_t checked, bad;
+    static uint8_t mine[0x260], mo[5][4096 * 8], mk[5][4096 * 4];
+    uint32_t cnt[5];
+    memcpy(mine, GP(P), sizeof mine);
+    for (int v = 0; v < 5; v++) {
+        cnt[v] = lp(P + 0x10 + 8 * v) ? (uint32_t)lp(P + 0x1c8 + 8 * v) : 0;
+        if (cnt[v] > 4096)
+            cnt[v] = 4096;
+        if (cnt[v]) {
+            memcpy(mo[v], GP(lp(P + 0x218 + 8 * v)), 8 * cnt[v]);
+            memcpy(mk[v], GP(lp(P + 0x1f0 + 8 * v)), 4 * cnt[v]);
+        }
+    }
+    rpu_run_pass(c, P);
+    checked++;
+    int diff = memcmp(mine, GP(P), sizeof mine) != 0;
+    for (int v = 0; v < 5 && !diff; v++)
+        if (cnt[v] && (memcmp(mo[v], GP(lp(P + 0x218 + 8 * v)), 8 * cnt[v]) ||
+                       memcmp(mk[v], GP(lp(P + 0x1f0 + 8 * v)), 4 * cnt[v])))
+            diff = 2;
+    if (diff && bad++ < 10) {
+        unsigned i = 0;
+        while (i < sizeof mine && mine[i] == ((uint8_t *)GP(P))[i])
+            i++;
+        rt_log("[verify] render pass %#llx on two cores differs (%s, first byte %#x)\n", (unsigned long long)P,
+               diff == 2 ? "lists" : "pass", i);
+    }
+    if ((checked & 0x3ff) == 0)
+        rt_log("[verify] render passes on two cores: %u checked, %u differ\n", checked, bad);
+}
+/* ycRenderPass::Update's call: 1 when the batch did (or does now) this pass */
+static int rpu_batch(Ctx *c)
+{
+    static int off = -1, verify;
+    static uint32_t calls;
+    const uint64_t RP = c->x[0];
+    if (rpu_next_call) {
+        if (RP == rpu_seq[rpu_next_call]) {
+            if (++rpu_next_call == 26)
+                rpu_next_call = 0;
+            return 1;
+        }
+        /* (not seen: the calls are in Game::Update's code, one after another) */
+        rt_log("[rpu] pass %#llx called where %#x was expected: one pass at a time from now on\n",
+               (unsigned long long)RP, rpu_seq[rpu_next_call]);
+        rpu_next_call = 0;
+        off = 1;
+        return 0;
+    }
+    if (RP != rpu_seq[0])
+        return 0;
+    if (off < 0) {
+        off = getenv("MINA_NO_RPU_PAR") != NULL || getenv("MINA_RPU_STATS") != NULL;
+        verify = getenv("MINA_VERIFY_RPU_PAR") != NULL;
+        rt_log("[rpu] Game::Update's passes: %s%s\n", off ? "one at a time" : "by view on two cores",
+               verify ? " (verified)" : "");
+    }
+    if (off || calls++ < 3)            /* (the first ones one at a time: the natives' statics set up) */
+        return 0;
+    GM_BEGIN;
+    const uint64_t t0 = now_us();
+    int nu = 0;
+    for (int k = 0; k < 26; k++) {
+        const uint64_t P = rpu_seq[k];
+        rpu_did[k] = 0;
+        if (!*(uint8_t *)GP(P + 0x258))
+            continue;
+        uint32_t in_len;
+        rpu_did[k] = 1;
+        if (rpu_memo_pre(gm_, P, &in_len)) {
+            rpu_in_len[k] = 0;
+            continue;
+        }
+        if (in_len) {           /* (the next pass's gather reuses rpu_gbuf) */
+            if (rpu_pend_cap[k] < in_len) {
+                rpu_pend_cap[k] = in_len + 4096;
+                rpu_pend[k] = realloc(rpu_pend[k], rpu_pend_cap[k]);
+            }
+            memcpy(rpu_pend[k], rpu_gbuf, in_len);
+        }
+        rpu_in_len[k] = in_len;
+        rpu_lists_before[k] = lp(P + 0x1f0) ^ lp(P + 0x218) * 3u ^ lp(P + 0x148) * 7u;
+        uint32_t objs = 0;
+        const uint32_t pages = (uint32_t)lp(P + 0x130), np = (uint32_t)lp(P + 0x138);
+        for (uint32_t pg = 0; pg < np; pg++)
+            objs += *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!rpu_known_sort((uint32_t)lp(P + 0x128))) {
+            rpu_run_pass(c, P);
+            continue;
+        }
+        rpu_did[k] = 2;
+        for (uint32_t v = 0; v < 5; v++) {
+            if (!lp(P + 0x10 + 8 * v))
+                continue;
+            int at = nu++;
+            while (at && rpu_units[at - 1].cost < objs + 1) {    /* the biggest first, else in order */
+                rpu_units[at] = rpu_units[at - 1];
+                at--;
+            }
+            rpu_units[at] = (RpuUnit){ (uint8_t)k, (uint8_t)v, 0, objs + 1 };
+        }
+    }
+    rpu_units_all += nu;
+    const uint64_t t1 = now_us();
+    par_run(c, rpu_par_unit, nu);
+    const uint64_t t2 = now_us();
+    for (int u = 0; u < nu; u++)          /* the views whose lists were full on the worker */
+        if (rpu_units[u].redo) {
+            rpu_units[u].redo = 0;
+            rpu_by_worker--;
+            rpu_par_unit(c, u, 0);
+        }
+    const uint64_t t3 = now_us();
+    rpu_t_pre += t1 - t0;
+    rpu_t_mine += t2 - t1;
+    rpu_t_wait += t3 - t2;
+    for (int k = 0; k < 26; k++) {
+        const uint64_t P = rpu_seq[k];
+        if (rpu_did[k] && rpu_in_len[k] &&
+            (lp(P + 0x1f0) ^ lp(P + 0x218) * 3u ^ lp(P + 0x148) * 7u) == rpu_lists_before[k])
+            rpu_save(gm_, P, rpu_pend[k], rpu_in_len[k]);
+    }
+    g_rpu_slots += rpu_thr[0].slots + rpu_thr[1].slots;
+    rpu_thr[0].slots = rpu_thr[1].slots = 0;
+    if (verify)
+        for (int k = 0; k < 26; k++)
+            if (rpu_did[k] == 2)
+                rpu_verify_pass(c, rpu_seq[k]);
+    g_rpu_slots += rpu_thr[0].slots;
+    rpu_thr[0].slots = 0;
+    rpu_t_post += now_us() - t3;
+    rpu_next_call = 1;
+    return 1;
+}
 void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
 {
     static int off = -1;
@@ -2121,6 +2454,37 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
         off = getenv("MINA_NO_NATIVE_RPU") != NULL;
     if (off) {
         f_1e13ac_orig(c);
+        return;
+    }
+    /* MINA_FPS: the time of Game::Update's 26 passes, from the first one's call to the last one's
+     * return, per frame (every 120 frames) */
+    static int timed = -1;
+    static uint64_t t_first, t_sum, t_max, t_n;
+    if (timed < 0)
+        timed = getenv("MINA_FPS") != NULL;
+    const uint64_t RP0 = c->x[0];
+    if (timed && RP0 == rpu_seq[0])
+        t_first = now_us();
+    if (!verify_xform() && rpu_batch(c)) {
+        if (timed && RP0 == rpu_seq[25])
+            goto timed_end;
+        return;
+    }
+    if (timed && RP0 == rpu_seq[25]) {
+        render_pass_update(c);
+    timed_end:;
+        const uint64_t d = now_us() - t_first;
+        t_sum += d;
+        t_max = d > t_max ? d : t_max;
+        if (++t_n == 120) {
+            rt_log("[rpu] Game::Update's 26 passes: %.3f ms a frame (worst %.3f); views by the worker %u of %u\n",
+                   t_sum / 120000.0, t_max / 1000.0, rpu_by_worker, rpu_units_all);
+            rt_log("[rpu]   memos and passes done here first %.3f ms, views here %.3f, waiting %.3f, memos kept %.3f\n",
+                   rpu_t_pre / 120000.0, rpu_t_mine / 120000.0, rpu_t_wait / 120000.0, rpu_t_post / 120000.0);
+            rpu_by_worker = rpu_units_all = 0;
+            rpu_t_pre = rpu_t_mine = rpu_t_wait = rpu_t_post = 0;
+            t_sum = t_max = t_n = 0;
+        }
         return;
     }
     if (verify_xform()) {
@@ -6714,8 +7078,122 @@ static inline void uq_ahead(uint8_t *gm_, uint64_t it)
         AHEAD(GP(o + 0x20));
     }
 }
+/* MINA_PU_TIME=1: the time in GameAnim::PostUpdate's calls that do something (MINA_FPS's lines) */
+int g_pu_timed = -1;
+uint64_t g_pu_us, g_pu_n;
+/* ---- GameAnim::PostUpdate's transforms on two cores. In the update queue, the GameAnims'
+ * PostUpdate come one after another (~1080 a fixed update in the tower; ~85% with nothing to do,
+ * most do their transform while the tower moves: ~6 us each, ~10 ms a frame in the climb). The
+ * memory trace of the climb (tools/vita/memtrace.py TRACE block GameAnim::PostUpdate): no
+ * PostUpdate writes a word that another reads or writes. So the transforms of a run of them wait
+ * (pu_obj) until any other callback comes (or the queue ends), then are done by the game thread and
+ * the worker (par_run), 8 at a time. Only the plain ones: GameAnim::UpdateTransform at +0x80 of the
+ * vtable, GameAnim::RecalcWorldTransform (the native: its state is the object's) at +0x48, no render
+ * position modifier or the tower's (TowerScrollingBg::GetPerspectiveSkewedPosAndAngle: arithmetic and
+ * sinf); a PostUpdate leaving its queue (bit 27 without 26) or of another kind runs here, in its
+ * turn, after the waiting ones. MINA_NO_PU_PAR=1: one at a time. MINA_VERIFY_PU_PAR=1: each run
+ * done again here (from the state before it), the objects, matrices, hook floats and boxes
+ * compared. */
+enum { PU_MAX = 1024, PU_CHUNK = 8 };
+static uint32_t pu_obj[PU_MAX];
+static int pu_n, pu_par = -1, pu_verify, pu_runs;
+static void pu_init(void)
+{
+#ifdef MINA_MEMTRACE
+    pu_par = 0;            /* (the worker's accesses are not traced) */
+#else
+    pu_par = !getenv("MINA_NO_PU_PAR") && !getenv("MINA_UQ_STATS") && !verify_xform();
+#endif
+    pu_verify = getenv("MINA_VERIFY_PU_PAR") != NULL;
+    rt_log("[pu] GameAnim::PostUpdate's transforms: %s%s\n", pu_par ? "on two cores" : "one at a time",
+           pu_par && pu_verify ? " (verified)" : "");
+}
+static inline int pu_eligible(uint8_t *gm_, uint64_t O, uint32_t af)
+{
+    if ((af & (1u << 27)) && !(af & (1u << 26)))
+        return 0;
+    const uint64_t vt = lp(O);
+    if (lp(vt + 0x80) != 0x19a6c90 || lp(vt + 0x48) != 0x19a65c4)
+        return 0;
+    const uint64_t h = lp(O + 0x2b8);
+    return !h || lp(lp(h) + 0x60) == 0x1728850;
+}
+static int pu_count;
+static void pu_job(Ctx *c, int i, int thr)
+{
+    (void)thr;
+    GM_BEGIN;
+    const int end = (i + 1) * PU_CHUNK < pu_count ? (i + 1) * PU_CHUNK : pu_count;
+    const uint64_t sp = c->sp;
+    for (int k = i * PU_CHUNK; k < end; k++) {
+        c->sp = sp;             /* (the recompiled code returns with sp where its own calls left it) */
+        c->x[0] = pu_obj[k];
+        gameanim_xform(c, gm_, pu_obj[k]);
+    }
+    c->sp = sp;
+}
+static void pu_flush(Ctx *c, uint64_t F)
+{
+    GM_BEGIN;
+    const int n = pu_n;
+    pu_n = 0;
+    pu_count = n;
+    c->sp = F;
+    const uint64_t t = g_pu_timed ? now_us() : 0;
+    static RwtSnap *before, *mine;
+    if (pu_verify) {
+        if (!before) {
+            before = malloc(sizeof *before * PU_MAX);
+            mine = malloc(sizeof *mine * PU_MAX);
+        }
+        for (int k = 0; k < n; k++) {
+            memset(&before[k], 0, sizeof *before);
+            rwt_take(pu_obj[k], &before[k]);
+        }
+    }
+    par_run(c, pu_job, (n + PU_CHUNK - 1) / PU_CHUNK);
+    if (g_pu_timed) {
+        g_pu_us += now_us() - t;
+        g_pu_n += n;
+    }
+    if (pu_verify) {
+        static uint32_t checked, bad;
+        static RwtSnap theirs;
+        for (int k = 0; k < n; k++) {
+            memset(&mine[k], 0, sizeof *mine);
+            rwt_take(pu_obj[k], &mine[k]);
+        }
+        for (int k = 0; k < n; k++)
+            rwt_put(pu_obj[k], &before[k]);
+        for (int k = 0; k < n; k++) {
+            c->sp = F;
+            c->x[0] = pu_obj[k];
+            gameanim_xform(c, gm_, pu_obj[k]);
+        }
+        c->sp = F;
+        for (int k = 0; k < n; k++) {
+            memset(&theirs, 0, sizeof theirs);
+            rwt_take(pu_obj[k], &theirs);
+            checked++;
+            if (memcmp(&mine[k], &theirs, sizeof theirs) && bad++ < 10) {
+                const uint8_t *a = (const uint8_t *)&mine[k], *b = (const uint8_t *)&theirs;
+                size_t j = 0;
+                while (a[j] == b[j])
+                    j++;
+                rt_log("[verify] PostUpdate on two cores differs: object %#x, snapshot byte %#x\n", pu_obj[k], (unsigned)j);
+            }
+        }
+        if (checked >> 14 != (checked - (uint32_t)n) >> 14)
+            rt_log("[verify] PostUpdate on two cores: %u checked, %u differ (worker: %u units)\n", checked, bad,
+                   par_by_worker);
+    }
+}
 void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
 {
+    if (g_pu_timed < 0)
+        g_pu_timed = getenv("MINA_PU_TIME") != NULL;
+    if (pu_par <= 0 && ++pu_runs == 600)
+        pu_init();
     static int on = -1;
     if (on < 0)
         on = getenv("MINA_UQ_STATS") != NULL;
@@ -6788,6 +7266,8 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
             const uint64_t fn = (adj & 1) ? L64(L64(x0) + (uint32_t)mp) : mp;
             uq_kind_mp[(uint32_t)mp >> 2 & 63] = (uint32_t)mp;
             uq_kind_fn[(uint32_t)mp >> 2 & 63] = (uint32_t)fn;
+            if (pu_n && fn != 0x19a7b04ull)
+                pu_flush(c, F);         /* (the transforms waiting are done before any other callback) */
             c->x[0] = x0;
             c->x[1] = L64(Q + 0x38);
             c->x[8] = fn;
@@ -6803,8 +7283,27 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
                     /* PostUpdate with nothing to do (no transform asked for, not leaving its
                      * queue; bit 5 already clear): ~85% of its 700 calls a step */
                     const uint32_t af = rt_ld32(GP(x0 + 0x1e4));
-                    if (gameanim_uq_off != 0 || (af & 0x0c000030u) != 0)
+                    if (gameanim_uq_off != 0 || (af & 0x0c000030u) != 0) {
+                        if (pu_par > 0 && gameanim_uq_off == 0 && pu_eligible(gm_, x0, af)) {
+                            pu_obj[pu_n++] = (uint32_t)x0;      /* (done with the next ones: pu_flush) */
+                            if (pu_n == PU_MAX)
+                                pu_flush(c, F);
+                            continue;
+                        }
+                        if (pu_n) {
+                            pu_flush(c, F);
+                            c->x[0] = x0;
+                            c->x[1] = L64(Q + 0x38);
+                            c->x[8] = fn;
+                            c->sp = F;
+                        }
+                        const uint64_t t = g_pu_timed ? now_us() : 0;
                         nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(c);
+                        if (g_pu_timed) {
+                            g_pu_us += now_us() - t;
+                            g_pu_n++;
+                        }
+                    }
                 }
                 else if (fn == 0x1981fc4ull)
                     nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(c);
@@ -6819,6 +7318,8 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
             uq_note((uint32_t)fn, now_us() - t);
         }
     }
+    if (pu_n)
+        pu_flush(c, F);
     c->sp = F;
     const int batched = uq_remove_marked(c, Q, F);
     for (uint64_t pi = 0, ii = 0; !batched;) {
