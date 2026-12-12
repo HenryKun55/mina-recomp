@@ -1,0 +1,9 @@
+# Memory trace segments (cmake -DMINA_MEMTRACE=ON; runtime/src/memtrace.c): "kind substring" of a
+# mangled name. Kind 1: a frame's parts (their start ends the segment before); kind 0: each outermost
+# call is a segment of its own.
+1 __ZN4Game11FixedUpdateEv
+1 __ZN4Game6UpdateEf
+1 __ZN4Game6RenderEv
+# every component's update and post-update called by the update queues (PhysicsManager's too)
+0 UpdateEP20ycUpdateQueueContext
+0 __ZN12ycRenderPass6UpdateEv

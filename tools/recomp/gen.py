@@ -2162,6 +2162,18 @@ def temperature(prog, start, natives, hot):
     return " RT_HOT" if cname(start) in hot or prog.names.get(start) in natives else " RT_COLD"
 
 
+MEMTRACE = []   # (substring of a mangled name, kind)
+
+
+def memtrace_kind(name):
+    if not name:
+        return None
+    for pat, kind in MEMTRACE:
+        if pat in name:
+            return kind
+    return None
+
+
 def gen_function(prog, start, end, natives=(), timed=None, timed_calls=(), profile_index=None, hot=None):
     fn = Func(prog, start, end)
     fn.analyze()
@@ -2182,6 +2194,14 @@ def gen_function(prog, start, end, natives=(), timed=None, timed_calls=(), profi
                      % (cname(start), name, cname(start), native_ident(name)))
         else:
             code += "void %s(Ctx *c) { %s(c); }\n" % (cname(start), native_ident(name))
+    mt = memtrace_kind(name)
+    if mt is not None:
+        # --memtrace: the call is a segment of the game thread's memory trace (kind 0), or
+        # a frame's start (1) (runtime/src/memtrace.c)
+        code = code.replace("void %s(Ctx *c)" % cname(start), "static void %s_mt(Ctx *c)%s;\nstatic void %s_mt(Ctx *c)"
+                            % (cname(start), temperature(prog, start, natives, hot), cname(start)))
+        code += ("void %s(Ctx *c) { mt_enter(0x%xu, %d, c->x[0], c->sp); %s_mt(c); mt_leave(%d); }\n"
+                 % (cname(start), start - ORIG_BASE, mt, cname(start), mt))
     if name in timed_calls:
         # --timed "*name": its indirect calls timed, by target (MINA_FPS logs the biggest)
         code = code.replace("RT_CALL_IC(c, t_, ic_);",
@@ -2352,6 +2372,7 @@ def main():
     ap.add_argument("--natives", help="file listing guest functions replaced by natives")
     ap.add_argument("--timed", help="file listing guest functions timed on the device (MINA_FPS)")
     ap.add_argument("--profile", action="store_true", help="functions record their index for the sampling profiler")
+    ap.add_argument("--memtrace", help="file of 'kind substring' lines: calls traced as segments (runtime/src/memtrace.c)")
     ap.add_argument("--hot", help="file listing the functions that run (tools/vita/hot_list.py); the others are compiled for size")
     args = ap.parse_args()
     prog = Program(args.exe)
@@ -2359,6 +2380,12 @@ def main():
     if args.hot and os.path.exists(args.hot):
         with open(args.hot) as f:
             hot = {w for line in f for w in line.split("#", 1)[0].split()}
+    if args.memtrace:
+        with open(args.memtrace) as f:
+            for line in f:
+                line = line.split("#")[0].split()
+                if len(line) == 2:
+                    MEMTRACE.append((line[1], int(line[0])))
     natives = set()
     if args.natives:
         with open(args.natives) as f:

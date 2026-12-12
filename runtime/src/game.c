@@ -751,6 +751,18 @@ int rt_native_off(const char *name)
 {
     const char *v = getenv("MINA_NO_NATIVES");
     int off = 0;
+    {   /* MINA_KEEP_NATIVES=a,b: those stay native whatever MINA_NO_NATIVES says */
+        const char *k = getenv("MINA_KEEP_NATIVES");
+        if (k) {
+            char *buf = strdup(k), *save = NULL;
+            int keep = 0;
+            for (char *w = strtok_r(buf, ",", &save); w && !keep; w = strtok_r(NULL, ",", &save))
+                keep = strstr(name, w) != NULL;
+            free(buf);
+            if (keep)
+                return 0;
+        }
+    }
     if (v && strcmp(v, "1") == 0)
         off = 1;
     else if (v) {

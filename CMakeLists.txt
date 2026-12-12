@@ -36,6 +36,7 @@ set(GEN_INPUTS
   ${CMAKE_SOURCE_DIR}/runtime/natives.txt
   ${CMAKE_SOURCE_DIR}/runtime/timed.txt
   ${CMAKE_SOURCE_DIR}/runtime/hot.txt
+  ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt
   ${MINA_EXE})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GEN_INPUTS})
 # MINA_PROFILE: every recompiled function records its index while it runs, for
@@ -46,6 +47,14 @@ if(MINA_PROFILE)
   set(MINA_GEN_PROFILE --profile)
   add_compile_definitions(MINA_PROFILE=1)
 endif()
+# MINA_MEMTRACE: the game thread's loads and stores recorded by segment (runtime/src/memtrace.c,
+# runtime/memtrace.txt; MINA_MEMTRACE=first,every,last at run time)
+option(MINA_MEMTRACE "build with the memory trace" OFF)
+set(MINA_GEN_MEMTRACE "")
+if(MINA_MEMTRACE)
+  set(MINA_GEN_MEMTRACE --memtrace ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt)
+  add_compile_definitions(MINA_MEMTRACE=1)
+endif()
 # MINA_HOT: functions that never ran in the profiles (not in runtime/hot.txt) compiled for size, apart
 option(MINA_HOT "separate the code that runs from the rest (runtime/hot.txt)" ${VITA})
 set(MINA_GEN_HOT "")
@@ -55,7 +64,7 @@ endif()
 execute_process(
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/recomp/gen.py ${MINA_EXE} ${GEN_DIR}
           --natives ${CMAKE_SOURCE_DIR}/runtime/natives.txt --timed ${CMAKE_SOURCE_DIR}/runtime/timed.txt
-          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT}
+          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT} ${MINA_GEN_MEMTRACE}
   RESULT_VARIABLE GEN_RESULT)
 if(NOT GEN_RESULT EQUAL 0)
   message(FATAL_ERROR "recompilation failed")
@@ -120,6 +129,10 @@ endif()
 file(GLOB RUNTIME_SOURCES runtime/src/*.c)
 # the game's hot code ported to C (runtime/src/game.c): worth the bigger build
 set_source_files_properties(runtime/src/game.c PROPERTIES COMPILE_OPTIONS "-O3")
+if(MINA_MEMTRACE AND VITA)
+  # the traced accesses' branches: Thumb's conditional branches no longer reach in the biggest functions
+  target_compile_options(mina_gen PRIVATE -marm)
+endif()
 add_executable(mina ${RUNTIME_SOURCES} ${GEN_DIR}/shaders.c $<TARGET_OBJECTS:mina_gen>)
 target_include_directories(mina PRIVATE runtime/include ${GEN_DIR})
 target_compile_definitions(mina PRIVATE ${MINA_DEFS} ${MINA_RUNTIME_DEFS})

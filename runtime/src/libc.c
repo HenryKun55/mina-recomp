@@ -24,10 +24,10 @@
 /* macOS's memcpy is its memmove, and the game copies between overlapping
  * ranges (ObjectUtil::GetObjectHashName): newlib's memcpy on the Vita
  * corrupts such copies */
-static void imp_memcpy(Ctx *c) { memmove(G(A0), G(A1), (size_t)A2); }
-static void imp_memmove(Ctx *c) { memmove(G(A0), G(A1), (size_t)A2); }
-static void imp_memset(Ctx *c) { memset(G(A0), (int)A1, (size_t)A2); }
-static void imp_bzero(Ctx *c) { memset(G(A0), 0, (size_t)A1); }
+static void imp_memcpy(Ctx *c) { MT_R(G(A1), (unsigned)A2); MT_W(G(A0), (unsigned)A2); memmove(G(A0), G(A1), (size_t)A2); }
+static void imp_memmove(Ctx *c) { MT_R(G(A1), (unsigned)A2); MT_W(G(A0), (unsigned)A2); memmove(G(A0), G(A1), (size_t)A2); }
+static void imp_memset(Ctx *c) { MT_W(G(A0), (unsigned)A2); memset(G(A0), (int)A1, (size_t)A2); }
+static void imp_bzero(Ctx *c) { MT_W(G(A0), (unsigned)A1); memset(G(A0), 0, (size_t)A1); }
 static void imp_memcmp(Ctx *c) { RET((int64_t)memcmp(G(A0), G(A1), (size_t)A2)); }
 static void imp_memchr(Ctx *c)
 {

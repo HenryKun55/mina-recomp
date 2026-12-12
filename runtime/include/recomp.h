@@ -190,16 +190,29 @@ void rt_promo_bad(Ctx *c, uint32_t pc, int slot);
 #define GA(a) ((uint8_t *)((uintptr_t)gm + (uint32_t)(a)))
 #endif
 
-static inline uint32_t rt_ld8(const uint8_t *p) { return *p; }
-static inline uint32_t rt_ld16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static inline uint32_t rt_ld32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline uint64_t rt_ld64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
-static inline V128 rt_ld128(const uint8_t *p) { V128 v; memcpy(&v, p, 16); return v; }
-static inline void rt_st8(uint8_t *p, uint32_t v) { *p = (uint8_t)v; }
-static inline void rt_st16(uint8_t *p, uint32_t v) { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); }
-static inline void rt_st32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static inline void rt_st64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
-static inline void rt_st128(uint8_t *p, V128 v) { memcpy(p, &v, 16); }
+/* MINA_MEMTRACE builds (cmake -DMINA_MEMTRACE=ON): the game thread's loads and stores in the
+ * traced frames recorded (runtime/src/memtrace.c); otherwise these are plain accesses */
+#ifdef MINA_MEMTRACE
+extern volatile int mt_on;
+void mt_access(const void *p, unsigned n, int write);
+void mt_enter(uint32_t site, int kind, uint64_t obj, uint64_t sp);
+void mt_leave(int kind);
+#define MT_R(p, n) do { if (__builtin_expect(mt_on, 0)) mt_access((p), (n), 0); } while (0)
+#define MT_W(p, n) do { if (__builtin_expect(mt_on, 0)) mt_access((p), (n), 1); } while (0)
+#else
+#define MT_R(p, n) ((void)0)
+#define MT_W(p, n) ((void)0)
+#endif
+static inline uint32_t rt_ld8(const uint8_t *p) { MT_R(p, 1); return *p; }
+static inline uint32_t rt_ld16(const uint8_t *p) { MT_R(p, 2); uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t rt_ld32(const uint8_t *p) { MT_R(p, 4); uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t rt_ld64(const uint8_t *p) { MT_R(p, 8); uint64_t v; memcpy(&v, p, 8); return v; }
+static inline V128 rt_ld128(const uint8_t *p) { MT_R(p, 16); V128 v; memcpy(&v, p, 16); return v; }
+static inline void rt_st8(uint8_t *p, uint32_t v) { MT_W(p, 1); *p = (uint8_t)v; }
+static inline void rt_st16(uint8_t *p, uint32_t v) { MT_W(p, 2); uint16_t t = (uint16_t)v; memcpy(p, &t, 2); }
+static inline void rt_st32(uint8_t *p, uint32_t v) { MT_W(p, 4); memcpy(p, &v, 4); }
+static inline void rt_st64(uint8_t *p, uint64_t v) { MT_W(p, 8); memcpy(p, &v, 8); }
+static inline void rt_st128(uint8_t *p, V128 v) { MT_W(p, 16); memcpy(p, &v, 16); }
 
 #define LD8(a) rt_ld8(GA(a))
 #define LD16(a) rt_ld16(GA(a))
@@ -221,7 +234,7 @@ static inline void *G(uint64_t a) { return (void *)((uintptr_t)g_mem + (uint32_t
 #define AT_STORE(T, p, v) __atomic_store_n((T *)(p), (T)(v), __ATOMIC_SEQ_CST)
 
 #define RT_ATOMIC_OPS(T, N)                                                            \
-    static inline T rt_ldadd##N(uint8_t *p, T v) { return __atomic_fetch_add((T *)p, v, __ATOMIC_SEQ_CST); } \
+    static inline T rt_ldadd##N(uint8_t *p, T v) { MT_R(p, sizeof(T)); MT_W(p, sizeof(T)); return __atomic_fetch_add((T *)p, v, __ATOMIC_SEQ_CST); } \
     static inline T rt_ldclr##N(uint8_t *p, T v) { return __atomic_fetch_and((T *)p, (T)~v, __ATOMIC_SEQ_CST); } \
     static inline T rt_ldeor##N(uint8_t *p, T v) { return __atomic_fetch_xor((T *)p, v, __ATOMIC_SEQ_CST); } \
     static inline T rt_ldset##N(uint8_t *p, T v) { return __atomic_fetch_or((T *)p, v, __ATOMIC_SEQ_CST); } \
