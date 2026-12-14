@@ -2364,6 +2364,9 @@ def write_tables(prog, out):
         f.write("\n".join(lines) + "\n")
 
 
+SUPPORTED_TEXT_SHA256 = "aa22c7cda95826f0443d3487dfea7dae3ed96adaae2c381c0094856c7fc7de9b"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("exe")
@@ -2376,6 +2379,16 @@ def main():
     ap.add_argument("--hot", help="file listing the functions that run (tools/vita/hot_list.py); the others are compiled for size")
     args = ap.parse_args()
     prog = Program(args.exe)
+    # every address in gen.py's patches, runtime/natives.txt and runtime/src is this build's
+    import hashlib
+    have = hashlib.sha256(prog.m.read(prog.text.addr, prog.text.size)).hexdigest()
+    if have != SUPPORTED_TEXT_SHA256:
+        raise SystemExit(
+            "this executable is not the game version mina-recomp supports (its arm64 code differs):\n"
+            "  supported: the Steam macOS build of October 2026 (MinaTheHollower: universal, 37315696 bytes)\n"
+            "  __text sha256: %s, expected %s\n"
+            "The addresses the runtime patches and replaces are that build's; see README (Game version)."
+            % (have, SUPPORTED_TEXT_SHA256))
     hot = None
     if args.hot and os.path.exists(args.hot):
         with open(args.hot) as f:

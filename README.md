@@ -44,6 +44,17 @@ cmake -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake -
 cmake --build build-vita -j8              # build-vita/mina.vpk, eboot.bin
 ```
 
+### Game version
+
+The recompiler and runtime are tied to one build of the game: the Steam macOS
+release of October 2026 (`Contents/MacOS/MinaTheHollower`, a universal binary of
+37,315,696 bytes). The patches in `tools/recomp/gen.py`, the functions in
+`runtime/natives.txt` and the addresses in `runtime/src` are that build's. Any
+other build (a later Steam update, an arm64-only copy of another version) stops
+the configure step with *"this executable is not the game version mina-recomp
+supports"* (before this check: *"patch at 0x1000cb3bc: unexpected instruction"*).
+Newer versions need those addresses carried over; until then, only that build works.
+
 `-DMINA_PROFILE=ON` adds the sampling profiler's function marks (`MINA_PROFILE=1`
 in `ux0:data/mina/env.txt` turns it on).
 
