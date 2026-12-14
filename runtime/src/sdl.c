@@ -602,7 +602,7 @@ int mina_start_level_index(void)
 }
 /* (tests) ux0:data/mina/input.txt: keys for the Vita's pad, read once per
  * write and played in order ("x enter left:1 wait:3"; the names of
- * tools/vita/vkey.sh, ":s" held that long, default 0.15): scripted runs drive
+ * tools/vita/vkey.sh, ":s" held that long, default 0.15; MINA_INPUT_FILE=1): scripted runs drive
  * the game without the emulator's window (no keyboard focus taken) */
 #if defined(__vita__)
 #include <psp2/io/stat.h>
@@ -628,7 +628,12 @@ static void file_input(void)
         until = now + q[qi].ms;
         return;
     }
-    if (now - last_poll < 200)
+    /* only with MINA_INPUT_FILE=1 (tools/vita/vkey.sh's runs): a stat on the card 5 times a
+     * second otherwise, for nothing */
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_INPUT_FILE") != NULL;
+    if (!on || now - last_poll < 200)
         return;
     last_poll = now;
     SceIoStat st;

@@ -215,6 +215,8 @@ void rt_bad_jump(Ctx *c, uint32_t pc, uint64_t target)
  * directly, so it survives an abort). */
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/processmgr.h>
+#include <stdlib.h>
 /* Writes to the memory card take tens of ms (each opens the file: what is
  * written survives a crash). Lines starting with '[' (the periodic reports and
  * diagnostics) wait in a buffer that a thread of the lowest priority writes
@@ -295,9 +297,18 @@ int rt_background_cores(void)
 static void log_write(const char *fmt, va_list ap)
 {
     char buf[2048];
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    /* MINA_LOG_TIME=1: each line starts with the seconds since the process started (the boot's
+     * parts: the eboot's load is before the first line) */
+    static int timed = -1;
+    if (timed < 0)
+        timed = getenv("MINA_LOG_TIME") != NULL;
+    int at = 0;
+    if (timed)
+        at = snprintf(buf, sizeof buf, "%8.3f ", (double)sceKernelGetProcessTimeWide() / 1e6);
+    int n = vsnprintf(buf + at, sizeof buf - at, fmt, ap);
     if (n < 0)
         return;
+    n += at;
     if (n > (int)sizeof buf - 1)
         n = (int)sizeof buf - 1;
     pthread_mutex_lock(&log_lock);
@@ -310,7 +321,7 @@ static void log_write(const char *fmt, va_list ap)
         else
             log_writer = -1;
     }
-    const int later = buf[0] == '[' && log_writer > 0;
+    const int later = buf[at] == '[' && log_writer > 0;
     if (later && log_held + n <= (int)sizeof log_hold) {
         memcpy(log_hold + log_held, buf, (size_t)n);
         log_held += n;

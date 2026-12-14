@@ -80,9 +80,11 @@ int main(int argc, char **argv)
     if (getenv("MINA_TRACE"))
         g_trace_imports = 1;
 
+    rt_log("[boot] main: the eboot is loaded\n");
     mem_init();
     imports_init();
     loader_load(exe);
+    rt_log("[boot] the game's executable is loaded\n");
     cpu_init();
     metal_init();
     objc_init();
@@ -118,10 +120,12 @@ int main(int argc, char **argv)
     char *apple_s[1] = { (char *)"executable_path=" };
     uint32_t gapple = guest_strv(1, apple_s);
 
+    rt_log("[boot] runtime ready: the game's static initializers\n");
     for (uint32_t k = 0; k < g_mod_init_count; k++) {
         uint64_t fn = rt_ld64(G(g_mod_init + 8 * k));
         guest_call(c, fn, 4, (uint64_t)gargc, (uint64_t)gargv, (uint64_t)genvp, (uint64_t)gapple);
     }
+    rt_log("[boot] the game's main\n");
     uint64_t r = guest_call(c, g_entry, 4, (uint64_t)gargc, (uint64_t)gargv, (uint64_t)genvp, (uint64_t)gapple);
     run_atexit(c);
     return (int)r;
