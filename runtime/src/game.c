@@ -137,11 +137,20 @@ void f_ae1690(Ctx *c);     /* StatusMenu::Warp(int level): the game's own warp (
 int mina_level_index(const char *name);
 /* (tests) a level named in ux0:data/mina/warp.txt (MINA_WARP_FILE on the Mac) is
  * warped to by the game's StatusMenu::Warp, from the game thread, once per write */
+static uint32_t g_player_updates;   /* Player::Update's calls: the game is in play */
 static void warp_requests(Ctx *c)
 {
     static uint32_t tick;
+    static int done;
     if (++tick % 30)
         return;
+#if defined(__vita__)
+    /* the file can wait on the card from boot (the FTP server is off while the game runs): it is
+     * taken once the player has been updated for some seconds (a save loaded, not the title), and
+     * only once */
+    if (done || g_player_updates < 300)
+        return;
+#endif
 #if defined(__vita__)
     /* (tests) only with MINA_WARP=1: the console's game thread opened the file twice a second,
      * and an open behind the card's other reads (the music banks) held it 100-260 ms (the
@@ -174,6 +183,7 @@ static void warp_requests(Ctx *c)
     }
     if (idx <= 0)
         return;
+    done = 1;
     const Ctx save = *c;
     c->x[0] = 0;
     c->x[1] = (uint64_t)idx;
@@ -188,6 +198,7 @@ void f_96b63c(Ctx *c);      /* the box of a GameAnim */
 void nat__ZN6Player6UpdateEf(Ctx *c)
 {
     static int on = -1, wait;
+    g_player_updates++;
     if (on < 0)
         on = getenv("MINA_TOWER_TEST") != NULL;
     if (on) {
