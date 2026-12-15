@@ -45,6 +45,8 @@ prepare)
         ftp "$URL/$SAVEDIR/$f" -o "$keep/$f" 2> /dev/null || rm -f "$keep/$f"
     done
     ftp "$URL/ux0:/data/mina/env.txt" -o "$keep/env.txt" 2> /dev/null || : > "$keep/env.txt"
+    # the console's own env.txt, once: not one this script wrote (MINA_WARP=play)
+    grep -q '^MINA_WARP=play' "$keep/env.txt" || cp "$keep/env.txt" "$SAVES/env.console"
     if cmp -s "$keep/saveData.yc" "$SAVES/tower-test/saveData.yc"; then
         rm -rf "$keep"      # already the test's (prepare twice): the copy kept before stays the newest
         echo "the console already has the test save"
@@ -75,7 +77,7 @@ finish)
     for f in $FILES; do
         [ -f "$keep/$f" ] && put "$keep/$f" "$SAVEDIR/$f"
     done
-    [ -f "$keep/env.txt" ] && put "$keep/env.txt" "ux0:/data/mina/env.txt"
+    [ -f "$SAVES/env.console" ] && put "$SAVES/env.console" "ux0:/data/mina/env.txt"
     echo "the console's saves put back from $keep"
     ;;
 *)
