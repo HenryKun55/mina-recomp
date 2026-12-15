@@ -853,6 +853,15 @@ static inline void io_note(Ctx *c, uint64_t t0, const char *path)
         snprintf(g_spk_io_file[id], sizeof g_spk_io_file[id], "%s", n > 63 ? path + n - 63 : path);
     }
 }
+/* MINA_BOOT_LOG=1: every file the game opens and every read of 4 KiB or more, with sizes and times (the
+ * boot's gap between the game's main and the first menu) */
+static int boot_log(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_BOOT_LOG") != NULL;
+    return on;
+}
 static void imp_fopen_(Ctx *c);
 static void imp_fopen(Ctx *c)
 {
@@ -863,6 +872,9 @@ static void imp_fopen(Ctx *c)
     snprintf(keep, sizeof keep, "%s", path);
     imp_fopen_(c);
     io_note(c, t0, keep);
+    if (boot_log())
+        rt_log("[io] t%u open %s (%s): %s, %.2f ms\n", c->thread_id, keep, gstr(A1), c->x[0] ? "ok" : "fails",
+               (io_now() - t0) / 1000.0);
 }
 static void imp_fopen_(Ctx *c)
 {
@@ -973,12 +985,83 @@ static int pak_is_kept(uint32_t a)
 #else
 static int pak_is_kept(uint32_t a) { (void)a; return 0; }
 #endif
+#if defined(__vita__)
+/* Big reads (ycFile::Read takes whole files: global_startup.pak 42.6 MB, global.pak 13.7 MB, the
+ * levels' paks ~1 MB) straight into guest memory with one pread: newlib's fread went through the
+ * FILE's 1 KiB buffer, one sceIoRead per KiB (~56,000 calls for the boot's paks). The same bytes
+ * from the same offset; the FILE is moved past them as fread would. MINA_BIG_READS=0: fread. */
+#define BIG_READ (16u << 10)
+static int big_reads(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MINA_BIG_READS");
+        on = !v || atoi(v) != 0;
+    }
+    return on;
+}
+static size_t pread_all(int fd, uint8_t *dst, size_t n, off_t at)
+{
+    size_t done = 0;
+    while (fd >= 0 && done < n) {
+        const ssize_t r = pread(fd, dst + done, n - done, at + (off_t)done);
+        if (r <= 0)
+            break;
+        done += (size_t)r;
+    }
+    return done;
+}
+/* MINA_VERIFY_READS=1: each big read also read by fread from a FILE of its own and compared */
+static void big_read_verify(const char *path, const uint8_t *dst, size_t done, off_t at)
+{
+    static pthread_mutex_t vl = PTHREAD_MUTEX_INITIALIZER;
+    static uint32_t checked, bad;
+    static uint64_t bytes;
+    FILE *g = path ? fopen(path, "rb") : NULL;
+    uint8_t *ref = malloc(done ? done : 1);
+    size_t got = 0;
+    if (g && ref && fseeko(g, at, SEEK_SET) == 0)
+        got = fread(ref, 1, done, g);
+    if (g)
+        fclose(g);
+    const int diff = got != done || (ref && memcmp(ref, dst, got) != 0);
+    free(ref);
+    pthread_mutex_lock(&vl);
+    checked++;
+    bytes += done;
+    bad += diff != 0;
+    rt_log("[verify] reads: %u checked (%.1f MiB), %u differ%s%s\n", checked, bytes / 1048576.0, bad, diff ? ": " : "",
+           diff ? path : "");
+    pthread_mutex_unlock(&vl);
+}
+static size_t big_read(FILE *f, uint8_t *dst, size_t want, off_t at, const char *path)
+{
+    static int verify = -1;
+    if (verify < 0)
+        verify = getenv("MINA_VERIFY_READS") != NULL;
+    size_t done = pread_all(fileno(f), dst, want, at);
+    fseeko(f, at + (off_t)done, SEEK_SET);
+    if (done < want)                           /* the end of the file, or a read that failed: as fread */
+        done += fread(dst + done, 1, want - done, f);
+    if (verify)
+        big_read_verify(path, dst, done, at);
+    return done;
+}
+#endif
 static void imp_fread_(Ctx *c);
 static void imp_fread(Ctx *c)
 {
     const uint64_t t0 = io_now();
+    const uint64_t want = A1 * A2, fa = A3;
+    FILE *bf = boot_log() ? host_file(A3) : NULL;
+    const off_t at = bf ? ftello(bf) : 0;
     imp_fread_(c);
     io_note(c, t0, NULL);
+    if (bf && want >= 4096) {
+        const char *p = file_path_of(fa);
+        rt_log("[io] t%u read %llu bytes at %lld of %s: %.2f ms\n", c->thread_id, (unsigned long long)want, (long long)at,
+               p ? p : "?", (io_now() - t0) / 1000.0);
+    }
 }
 static void imp_fread_(Ctx *c)
 {
@@ -994,7 +1077,11 @@ static void imp_fread_(Ctx *c)
         /* the allocator may put a header first: the file starts at A0 */
         size_t room = LAZY_PREFIX - (size_t)(A0 - lb->base);
         const off_t from = ftello(f);
+#if defined(__vita__)
+        size_t got = from >= 0 && big_reads() ? big_read(f, G(A0), room, from, file_path_of(A3)) : fread(G(A0), 1, room, f);
+#else
         size_t got = fread(G(A0), 1, room, f);
+#endif
         if (got < room) {
             got = file_read_again(A3, G(A0), got, room, from);
             f = host_file(A3);
@@ -1011,9 +1098,13 @@ static void imp_fread_(Ctx *c)
     const off_t at = ftello(f);
     const uint32_t fe = file_fail_every();
     static uint32_t freads;
-    size_t got = fe && __atomic_add_fetch(&freads, 1, __ATOMIC_RELAXED) % fe == 0
-                     ? fread(G(A0), (size_t)A1, (size_t)A2 / 2, f)
-                     : fread(G(A0), (size_t)A1, (size_t)A2, f);
+    size_t got;
+    if (fe && __atomic_add_fetch(&freads, 1, __ATOMIC_RELAXED) % fe == 0)
+        got = fread(G(A0), (size_t)A1, (size_t)A2 / 2, f);
+    else if (want >= BIG_READ && A1 && at >= 0 && big_reads())
+        got = big_read(f, G(A0), (size_t)want, at, file_path_of(A3)) / (size_t)A1;
+    else
+        got = fread(G(A0), (size_t)A1, (size_t)A2, f);
     if (got < A2 && A1)
         got = file_read_again(A3, G(A0), got * (size_t)A1, (size_t)want, at) / (size_t)A1;
     if (at == 0 && got * A1 >= (16u << 20))
@@ -1377,8 +1468,79 @@ static void imp_qsort(Ctx *c) { qsort_impl(c, (uint32_t)A0, A1, A2, A3); }
 
 /* Insertion sort for small arrays, heap sort otherwise: the comparator is a
  * guest function, so the order of calls only has to be valid, not libc's. */
+/* libvorbis's sort32a (sharedbook.c: codebook setup sorts its codewords, every Ogg stream
+ * opened: the boot's sound banks decode ~200 short sounds, 13.8 million comparisons), compared
+ * here instead of through a guest call: **(uint32_t **)a against **(uint32_t **)b, as its code at
+ * 0x100096920 does; arrays of 8-byte pointers are sorted by sort32a_sort, the same comparisons
+ * and swaps as qsort_impl's. MINA_VERIFY_QSORT=1: the game's comparator runs too and the results
+ * are compared. MINA_SORT32A=0: the game's comparator. */
+#define SORT32A (GUEST_IMAGE_BASE + (uint32_t)(0x100096920ull - GUEST_ORIG_BASE))
+static int sort32a_mode(void)          /* 0: the game's comparator, 1: native, 2: native and checked */
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("MINA_SORT32A");
+        mode = v && !atoi(v) ? 0 : getenv("MINA_VERIFY_QSORT") ? 2 : 1;
+    }
+    return mode;
+}
+static inline uint32_t sort32a_key(const uint8_t *gm, uint32_t e) { return rt_ld32(gm + rt_ld32(gm + e)); }
+static inline void swap8(uint8_t *gm, uint32_t a, uint32_t b)
+{
+    const uint64_t x = rt_ld64(gm + a), y = rt_ld64(gm + b);
+    rt_st64(gm + a, y);
+    rt_st64(gm + b, x);
+}
+static void sort32a_sift(uint8_t *gm, uint32_t base, uint64_t root, uint64_t end)
+{
+    for (;;) {
+        uint64_t child = 2 * root + 1;
+        if (child > end)
+            return;
+        if (child + 1 <= end &&
+            sort32a_key(gm, base + (uint32_t)(child * 8)) < sort32a_key(gm, base + (uint32_t)((child + 1) * 8)))
+            child++;
+        if (sort32a_key(gm, base + (uint32_t)(root * 8)) < sort32a_key(gm, base + (uint32_t)(child * 8))) {
+            swap8(gm, base + (uint32_t)(root * 8), base + (uint32_t)(child * 8));
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+static void sort32a_sort(uint32_t base, uint64_t n)
+{
+    uint8_t *const gm = g_mem;
+    if (n <= 16) {
+        for (uint64_t i = 1; i < n; i++)
+            for (uint64_t j = i; j > 0 && sort32a_key(gm, base + (uint32_t)((j - 1) * 8)) > sort32a_key(gm, base + (uint32_t)(j * 8)); j--)
+                swap8(gm, base + (uint32_t)((j - 1) * 8), base + (uint32_t)(j * 8));
+        return;
+    }
+    for (int64_t start = (int64_t)(n - 2) / 2; start >= 0; start--)
+        sort32a_sift(gm, base, (uint64_t)start, n - 1);
+    for (uint64_t end = n - 1; end > 0; end--) {
+        swap8(gm, base, base + (uint32_t)(end * 8));
+        sort32a_sift(gm, base, 0, end - 1);
+    }
+}
 static int qcmp(Ctx *c, uint64_t cmp, uint32_t a, uint32_t b)
 {
+    const int verify = sort32a_mode() == 2;
+    if (cmp == SORT32A && sort32a_mode()) {
+        const uint32_t x = rt_ld32(G(rt_ld32(G(a)))), y = rt_ld32(G(rt_ld32(G(b))));
+        const int r = (x > y) - (x < y);
+        if (verify) {
+            static uint32_t checked, bad;
+            const int g = (int)(int32_t)guest_call(c, cmp, 2, (uint64_t)a, (uint64_t)b);
+            const uint32_t n = __atomic_add_fetch(&checked, 1, __ATOMIC_RELAXED);
+            if (g != r)
+                __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+            if (g != r || (n & 0xffff) == 0)
+                rt_log("[verify] sort32a: %u comparisons checked, %u differ\n", n, bad);
+        }
+        return r;
+    }
     return (int)(int32_t)guest_call(c, cmp, 2, (uint64_t)a, (uint64_t)b);
 }
 static void qswap(uint32_t a, uint32_t b, uint64_t size)
@@ -1408,6 +1570,36 @@ static void sift(Ctx *c, uint32_t base, uint64_t size, uint64_t cmp, uint64_t ro
 static void qsort_impl(Ctx *c, uint32_t base, uint64_t n, uint64_t size, uint64_t cmp)
 {
     if (n < 2) return;
+    if (cmp == SORT32A && size == 8 && sort32a_mode()) {
+        if (sort32a_mode() == 2 && n <= (1u << 20)) {     /* the generic sort (each comparison checked), then this one */
+            static uint32_t sorts, bad;
+            uint8_t *in = malloc(n * 8), *out = malloc(n * 8);
+            memcpy(in, G(base), n * 8);
+            for (int64_t start = (int64_t)(n - 2) / 2; n > 16 && start >= 0; start--)
+                sift(c, base, 8, cmp, (uint64_t)start, n - 1);
+            for (uint64_t end = n - 1; n > 16 && end > 0; end--) {
+                qswap(base, base + (uint32_t)(end * 8), 8);
+                sift(c, base, 8, cmp, 0, end - 1);
+            }
+            for (uint64_t i = 1; n <= 16 && i < n; i++)
+                for (uint64_t j = i; j > 0 && qcmp(c, cmp, base + (uint32_t)((j - 1) * 8), base + (uint32_t)(j * 8)) > 0; j--)
+                    qswap(base + (uint32_t)((j - 1) * 8), base + (uint32_t)(j * 8), 8);
+            memcpy(out, G(base), n * 8);
+            memcpy(G(base), in, n * 8);
+            sort32a_sort(base, n);
+            const int differs = memcmp(out, G(base), n * 8) != 0;
+            const uint32_t k = __atomic_add_fetch(&sorts, 1, __ATOMIC_RELAXED);
+            if (differs)
+                __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+            if (differs || (k & 255) == 0)
+                rt_log("[verify] sort32a sorts: %u checked, %u differ\n", k, bad);
+            free(in);
+            free(out);
+            return;
+        }
+        sort32a_sort(base, n);
+        return;
+    }
     if (n <= 16) {
         for (uint64_t i = 1; i < n; i++)
             for (uint64_t j = i; j > 0 &&
