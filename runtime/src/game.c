@@ -145,10 +145,15 @@ static void warp_requests(Ctx *c)
     if (++tick % 30)
         return;
 #if defined(__vita__)
-    /* the file can wait on the card from boot (the FTP server is off while the game runs): it is
-     * taken once the player has been updated for some seconds (a save loaded, not the title), and
-     * only once */
-    if (done || g_player_updates < 300)
+    /* MINA_WARP=play: the file can wait on the card from boot (the FTP server is off while the
+     * game runs): it is taken once the player has been updated for some seconds (a save loaded,
+     * not the title), and only once. MINA_WARP=1: at once, each write (tools/vita/warp_tour.sh) */
+    static int at_play = -1;
+    if (at_play < 0) {
+        const char *w = getenv("MINA_WARP");
+        at_play = w && !strcmp(w, "play");
+    }
+    if (at_play && (done || g_player_updates < 300))
         return;
 #endif
 #if defined(__vita__)

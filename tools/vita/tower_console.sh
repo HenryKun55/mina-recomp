@@ -1,0 +1,85 @@
+#!/bin/sh
+# The tower test on the console, the same each time: a save known to load into play, the
+# game's own warp to the spark tower once a save is in play (MINA_WARP, runtime/src/game.c), the
+# person playing the climb. The console's own save is kept aside and put back after.
+#
+# usage: tools/vita/tower_console.sh IP prepare   the console's saves -> $SAVES/vita-<time>;
+#                                                 $SAVES/tower-test -> the console; env.txt
+#                                                 (MINA_WARP=play and the timers: $TIMERS) and
+#                                                 warp.txt (the tower)
+#        tools/vita/tower_console.sh IP finish    the run's log -> $BUILD/vita-tower-<time>.log
+#                                                 and its summary; the console's saves put back
+#                                                 (the newest $SAVES/vita-*), env.txt as before
+# env:   SAVES  where saves are kept (default ../mina-saves next to the repo)
+#        LEVEL  the warp's level (default levels/extra/tower_septemburg)
+#        BUILD  Vita build directory (default build-vita-hot)
+#        TIMERS the analyses on (default: frame times, log times, the world step's parts,
+#               GameAnim::PostUpdate, physics queries; none of them turns a fast path off)
+set -eu
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+[ $# -eq 2 ] || { sed -n 2,16p "$0" >&2; exit 1; }
+IP=$1
+URL="ftp://$IP:1337"
+SAVES=${SAVES:-$(dirname "$ROOT")/mina-saves}
+LEVEL=${LEVEL:-levels/extra/tower_septemburg}
+BUILD=${BUILD:-$ROOT/build-vita-hot}
+TIMERS=${TIMERS:-MINA_FPS MINA_LOG_TIME MINA_ZONES MINA_PU_TIME MINA_PHYS_STATS}
+SAVEDIR="ux0:/data/Yacht%20Club%20Games/Mina%20the%20Hollower%20(recomp)"
+FILES="saveData.yc saveData.bak.yc gamePrefs.yc"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+ftp() { curl --disable-epsv -sS --connect-timeout 10 "$@"; }
+size() { ftp "$URL/${1%/*}/" | awk -v n="${1##*/}" '{ f = $0; sub(/^([^ ]+ +){8}/, "", f); if (f == n) print $5 }'; }
+put() {     # put LOCAL REMOTE: and its size checked
+    ftp --ftp-create-dirs -T "$1" "$URL/$2"
+    [ "$(size "$2")" = "$(wc -c < "$1" | tr -d ' ')" ] || { echo "cannot send $1 -> $2" >&2; exit 1; }
+}
+nc -z -G 3 "$IP" 1337 > /dev/null 2>&1 || { echo "no FTP at $IP:1337 (VitaShell, SELECT)" >&2; exit 1; }
+
+case $2 in
+prepare)
+    [ -f "$SAVES/tower-test/saveData.yc" ] || { echo "no $SAVES/tower-test/saveData.yc" >&2; exit 1; }
+    keep="$SAVES/vita-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$keep"
+    for f in $FILES; do
+        ftp "$URL/$SAVEDIR/$f" -o "$keep/$f" 2> /dev/null || rm -f "$keep/$f"
+    done
+    ftp "$URL/ux0:/data/mina/env.txt" -o "$keep/env.txt" 2> /dev/null || : > "$keep/env.txt"
+    if cmp -s "$keep/saveData.yc" "$SAVES/tower-test/saveData.yc"; then
+        rm -rf "$keep"      # already the test's (prepare twice): the copy kept before stays the newest
+        echo "the console already has the test save"
+    else
+        echo "the console's saves -> $keep: $(ls "$keep" | tr '\n' ' ')"
+    fi
+    for f in $FILES; do
+        [ -f "$SAVES/tower-test/$f" ] && put "$SAVES/tower-test/$f" "$SAVEDIR/$f"
+    done
+    ftp "$URL/ux0:/data/mina/env.txt" -o "$TMP/env.old" 2> /dev/null || : > "$TMP/env.old"
+    echo MINA_WARP=play > "$TMP/env.txt"
+    for kv in $TIMERS; do echo "$kv=1" >> "$TMP/env.txt"; done
+    grep -v -F -f "$TMP/env.txt" "$TMP/env.old" | grep -v -e '^MINA_WARP=' >> "$TMP/env.txt" || true
+    put "$TMP/env.txt" "ux0:/data/mina/env.txt"
+    echo "$LEVEL" > "$TMP/warp.txt"
+    put "$TMP/warp.txt" "ux0:/data/mina/warp.txt"
+    echo "ready: open the game, load the save, walk a few seconds: the game goes to $LEVEL by itself"
+    ;;
+finish)
+    log="$BUILD/vita-tower-$(date +%Y%m%d-%H%M%S).log"
+    ftp "$URL/ux0:/data/mina/mina.log" -o "$log"
+    echo "log -> $log"
+    grep -a -E '\[boot\]|\[warp\]|menus.sndbnk.yc: 103' "$log" || true
+    awk '/\[warp\]/ { on = 1 } on && /\[fps\] [0-9]/ { n++; fps += $3; for (i = 1; i <= NF; i++) if ($i == "fixed" && $(i + 1) == "updates") { split($(i + 2), a, "("); fu += substr(a[2], 1); } }
+         END { if (n) printf "after the warp: %d reports, %.1f fps on average, %.1f ms of fixed updates a frame\n", n, fps / n, fu / n }' "$log"
+    keep=$(ls -d "$SAVES"/vita-* 2> /dev/null | tail -1)
+    [ -n "$keep" ] || { echo "no saved copy of the console's saves in $SAVES" >&2; exit 1; }
+    for f in $FILES; do
+        [ -f "$keep/$f" ] && put "$keep/$f" "$SAVEDIR/$f"
+    done
+    [ -f "$keep/env.txt" ] && put "$keep/env.txt" "ux0:/data/mina/env.txt"
+    echo "the console's saves put back from $keep"
+    ;;
+*)
+    sed -n 2,16p "$0" >&2
+    exit 1
+    ;;
+esac
