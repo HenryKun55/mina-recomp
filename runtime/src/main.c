@@ -81,6 +81,13 @@ int main(int argc, char **argv)
         g_trace_imports = 1;
 
     rt_log("[boot] main: the eboot is loaded\n");
+#if defined(__vita__)
+    {   /* the system's screenshots (PS + START): none were saved in play; asked for here, the
+         * answer logged */
+        int sceScreenShotEnable(void);
+        rt_log("[boot] screenshots enabled: %#x\n", (unsigned)sceScreenShotEnable());
+    }
+#endif
     mem_init();
     imports_init();
     loader_load(exe);
