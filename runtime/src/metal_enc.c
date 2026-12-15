@@ -1779,6 +1779,33 @@ static void batch_key(BKey *k, REnc *e, MPipeline *p)
         k->samp[i] = sm < 0 ? 0 : p->texb[i].stage ? e->fsamp[sm & 15] : e->vsamp[sm & 15];
     }
 }
+/* MINA_FPS: what differed when a held batch's key did not match (depth/stencil state, stencil
+ * reference, cull/winding, viewport/scissor, depth bias, a texture, a sampler, a texture other
+ * than the first binding: the palettes) */
+uint32_t g_key_why[8];
+static void key_why(const BKey *a, const BKey *b)
+{
+    if (a->ds != b->ds)
+        g_key_why[0]++;
+    if (a->stencil_ref != b->stencil_ref)
+        g_key_why[1]++;
+    if (a->cull != b->cull || a->winding != b->winding)
+        g_key_why[2]++;
+    if (a->vp_set != b->vp_set || a->sc_set != b->sc_set || a->to_display != b->to_display ||
+        memcmp(a->vp, b->vp, sizeof a->vp) || memcmp(a->sc, b->sc, sizeof a->sc))
+        g_key_why[3]++;
+    if (a->depth_bias != b->depth_bias || a->depth_slope != b->depth_slope)
+        g_key_why[4]++;
+    int tex = 0, samp = 0, later = 0;
+    for (int i = 0; i < 8; i++) {
+        tex |= a->tex[i] != b->tex[i];
+        later |= i > 0 && a->tex[i] != b->tex[i];
+        samp |= a->samp[i] != b->samp[i];
+    }
+    g_key_why[5] += tex;
+    g_key_why[6] += samp;
+    g_key_why[7] += later;
+}
 static int key_same(const BKey *a, const BKey *b)
 {
     const uint64_t *x = (const uint64_t *)(const void *)a, *y = (const uint64_t *)(const void *)b;
@@ -2028,6 +2055,8 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
         if (!same) {
             batch_key(&k, e, p);
             same = key_same(&k, &B.key);
+            if (!same)
+                key_why(&k, &B.key);
         }
         if (same && batch_ub_same(e, p) && batch_append(e, idx, count, type)) {
             B.n++;
