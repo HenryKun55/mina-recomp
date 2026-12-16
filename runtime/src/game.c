@@ -2791,8 +2791,13 @@ void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
  * differ. Its inputs: the angle's whole part and quarter (+0x170), the palette (+0x814), the sizes
  * (+0x7fc..+0x804), the map (the manager's entry: +0xa8..+0xb8). All as in the last call: nothing
  * can differ; left are the barriers' frames (+0x7b0), which each call sets. ResetTiles clears the
- * tiles' states: looked at again. Every 16th call runs the game's anyway.
- * MINA_VERIFY_TOWER=1: the tiles must come out of the game's code as they were. */
+ * tiles' states: looked at again. (Every write of the game's Update other than the barriers' is
+ * behind a compare with a tile's field and changes that field: a call with all inputs as before
+ * writes nothing but the barriers.) MINA_TOWER_REFRESH=N: every Nth call runs the game's anyway
+ * (it was 16; off by default since the check below found nothing to refresh).
+ * MINA_VERIFY_TOWER=1: each call with nothing moved done this way and the game's from the same
+ * memory, and compared: the tiles, each tile's anims (+0x150..+0x290, their palette component,
+ * +0xf8's), the tile's +0xa0 object and its listeners, +0xa8's position, the barriers' anims. */
 void f_721e44_orig(Ctx *c);
 void f_723f7c_orig(Ctx *c);
 typedef struct { uint32_t self, entry, tiles, map, cells, quarter, age; int32_t whole, w[10]; } TowerKey;
@@ -2802,13 +2807,124 @@ void nat__ZN16TowerScrollingBg10ResetTilesEv(Ctx *c)
     memset(g_tower, 0, sizeof g_tower);
     f_723f7c_orig(c);
 }
+/* The call with nothing moved: only the barriers' anims (+0x7b0, 0x200 each: lists at +0x150
+ * (0x20 each) and +0x1d0 (8 each)) get the quarter and their frame looked at again, as the game's
+ * code does on every call. */
+static void tower_hit(Ctx *c, uint32_t O, uint32_t quarter)
+{
+    const Ctx save = *c;
+    for (uint32_t i = 0; i < (uint32_t)rt_ld64(G(O + 0x7b8)); i++) {
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            const uint32_t at = (pass ? 0x1d0u : 0x150u) + (i << 9), size = pass ? 8 : 32;
+            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(O + 0x7b0)) + at + 8)); j++) {
+                const uint32_t lst = (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(O + 0x7b0)) + at));
+                const uint32_t anim = (uint32_t)rt_ld64(G(lst + j * size));
+                rt_st32(G(anim + 0x158), quarter);
+                rt_st32(G(anim + 0x164), 0);
+                *(uint8_t *)G(anim + 0x174) = 1;
+                c->x[0] = anim;
+                c->sp = save.sp;     /* (the recompiled code returns with sp where its own calls left it) */
+                f_d3d2c(c);
+            }
+        }
+    }
+    *c = save;
+}
+/* MINA_VERIFY_TOWER: the memory the game's Update can write, as regions: the tiles; for each
+ * tile its anims (the slots +0, 0x20 each, +0xc0 of them: +0x150..+0x290 (frame, palette state,
+ * flags), their palette component (+0x128: 0x100) and +0xf8's object (0x48)); the tile's +0xa0
+ * object (+0x1c8..+0x1d8, its +0xf8's object, its listeners' (+0x128 list, +0x18 next) objects
+ * (+8) and theirs (+0x1c8..+0x1d8, +0xf8's)); the +0xa8 position (16); the barriers' anims
+ * (0x300 each, from +0x48). */
+typedef struct { uint32_t at, len, off; } TwReg;
+static TwReg tw_reg[65536];
+static uint8_t *tw_buf[3];
+static uint32_t tw_cap, tw_used, tw_n, tw_bytes;
+static void tw_add(uint32_t at, uint32_t len)
+{
+    if (!at || tw_n >= 65536)
+        return;
+    tw_reg[tw_n++] = (TwReg){ at, len, tw_used };
+    tw_used += len;
+}
+static uint32_t tower_regions(uint32_t O, uint32_t tiles, uint32_t ntiles)
+{
+    tw_n = tw_used = 0;
+    tw_add(tiles, ntiles * 0xc8u);
+    for (uint32_t t = 0; t < ntiles; t++) {
+        const uint32_t T = tiles + t * 0xc8u;
+        const int32_t cnt = (int32_t)rt_ld32(G(T + 0xc0));
+        for (int32_t s = 0; s < cnt && s < 6; s++) {
+            const uint32_t e = (uint32_t)rt_ld64(G(T + 32 * s));
+            if (!e)
+                continue;
+            tw_add(e + 0x150, 0x140);
+            tw_add((uint32_t)rt_ld64(G(e + 0x128)), 0x100);
+            tw_add((uint32_t)rt_ld64(G(e + 0xf8)), 0x48);
+        }
+        const uint32_t o = (uint32_t)rt_ld64(G(T + 0xa0));
+        if (o) {
+            tw_add(o + 0x1c8, 0x10);
+            tw_add((uint32_t)rt_ld64(G(o + 0xf8)), 0x48);
+            for (uint32_t l = (uint32_t)rt_ld64(G(o + 0x128)), guard = 0; l && guard < 256; l = (uint32_t)rt_ld64(G(l + 0x18)), guard++) {
+                const uint32_t a = (uint32_t)rt_ld64(G(l + 8));
+                if (!a)
+                    continue;
+                tw_add(a + 8, 8);
+                const uint32_t b = (uint32_t)rt_ld64(G(a));
+                if (b) {
+                    tw_add(b + 0x1c8, 0x10);
+                    tw_add((uint32_t)rt_ld64(G(b + 0xf8)), 0x48);
+                }
+            }
+        }
+        tw_add((uint32_t)rt_ld64(G(T + 0xa8)), 16);
+    }
+    for (uint32_t i = 0; i < (uint32_t)rt_ld64(G(O + 0x7b8)); i++)
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            const uint32_t B = (uint32_t)rt_ld64(G(O + 0x7b0)) + (pass ? 0x1d0u : 0x150u) + (i << 9), size = pass ? 8 : 32;
+            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G(B + 8)); j++)
+                tw_add((uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(B)) + j * size)) + 0x48, 0x300);
+        }
+    if (tw_cap < tw_used) {
+        tw_cap = tw_used;
+        for (int k = 0; k < 3; k++)
+            tw_buf[k] = realloc(tw_buf[k], tw_cap);
+    }
+    tw_bytes = tw_used;
+    return tw_n;
+}
+/* 0: memory -> before, 1: memory -> mine, 2: before -> memory */
+static void tower_take(uint32_t n, int k)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *g = G(tw_reg[i].at), *b = (k == 1 ? tw_buf[1] : tw_buf[0]) + tw_reg[i].off;
+        if (k == 2)
+            memcpy(g, b, tw_reg[i].len);
+        else
+            memcpy(b, g, tw_reg[i].len);
+    }
+    if (k == 2)     /* (regions may overlap: the first ones' bytes put back last) */
+        for (uint32_t i = n; i-- > 0;)
+            memcpy(G(tw_reg[i].at), tw_buf[0] + tw_reg[i].off, tw_reg[i].len);
+}
+/* 0 when the same, else 1 + the first region that differs */
+static int tower_diff(uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (memcmp(G(tw_reg[i].at), tw_buf[1] + tw_reg[i].off, tw_reg[i].len))
+            return 1 + (int)i;
+    return 0;
+}
 void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
     static int on = -1, verify;
-    static uint32_t hits, calls, bad;
+    static uint32_t hits, calls, bad, refresh;
     if (on < 0) {
         on = getenv("MINA_NO_TOWER") == NULL;
         verify = getenv("MINA_VERIFY_TOWER") != NULL;
+        const char *r = getenv("MINA_TOWER_REFRESH");
+        refresh = r ? (uint32_t)atoi(r) : 0;
     }
     const uint32_t O = (uint32_t)c->x[0];
     const uint32_t region = (uint32_t)rt_ld64(G(O + 0x168));
@@ -2867,50 +2983,40 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
     const uint32_t age = m->age;
     k.age = age;
     calls++;
-    const int hit = !memcmp(m, &k, sizeof k) && (age & 15) != 15;
-    const uint32_t bytes = k.map * 0xc8u;
-    uint32_t h0 = 0;
-    static uint8_t *copy;
-    static uint32_t cap;
-    if (!hit || verify) {
-        if (hit) {
-            if (cap < bytes)
-                copy = realloc(copy, cap = bytes);
-            memcpy(copy, G(k.tiles), bytes);
-        }
+    const int hit = !memcmp(m, &k, sizeof k) && (!refresh || age % refresh != refresh - 1);
+    m->age = age + 1;
+    if (!hit) {
         f_721e44_orig(c);
-        if (hit) {
-            h0 = memcmp(copy, G(k.tiles), bytes) != 0;
-            bad += h0;
-            hits++;
-        } else {
-            k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
-            k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
-            *m = k;
-        }
-        m->age = age + 1;
-        if (verify && calls % 512 == 0)
-            rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved, %u of them differ\n", calls, hits, bad);
+        k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
+        k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
+        k.age = age + 1;
+        *m = k;
         return;
     }
     hits++;
-    m->age = age + 1;
-    const Ctx save = *c;
-    for (uint32_t i = 0; i < (uint32_t)rt_ld64(G(O + 0x7b8)); i++) {
-        for (uint32_t pass = 0; pass < 2; pass++) {
-            const uint32_t at = (pass ? 0x1d0u : 0x150u) + (i << 9), size = pass ? 8 : 32;
-            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(O + 0x7b0)) + at + 8)); j++) {
-                const uint32_t lst = (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(O + 0x7b0)) + at));
-                const uint32_t anim = (uint32_t)rt_ld64(G(lst + j * size));
-                rt_st32(G(anim + 0x158), k.quarter);
-                rt_st32(G(anim + 0x164), 0);
-                *(uint8_t *)G(anim + 0x174) = 1;
-                c->x[0] = anim;
-                f_d3d2c(c);
-            }
-        }
+    if (!verify) {
+        tower_hit(c, O, k.quarter);
+        return;
     }
-    *c = save;
+    /* verified: this call's way (the barriers) and the game's from the same memory, everything
+     * the game's could write compared */
+    const uint32_t n = tower_regions(O, k.tiles, k.map);
+    tower_take(n, 0);
+    const Ctx in = *c;
+    tower_hit(c, O, k.quarter);
+    tower_take(n, 1);
+    tower_take(n, 2);           /* back as before */
+    *c = in;
+    f_721e44_orig(c);
+    *c = in;
+    const int d = tower_diff(n);
+    bad += d;
+    if (d && bad <= 10)
+        rt_log("[verify] TowerScrollingBg::Update differs: tower %#x, region %u of %u at %#x\n", O, (uint32_t)(d - 1) & 0xffff, n,
+               tw_reg[(d - 1) & 0xffff].at);
+    if (calls % 512 == 0)
+        rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved (all checked: tiles, their anims, the barriers), %u differ, %u bytes compared\n",
+               calls, hits, bad, tw_bytes);
 }
 
 /* ---- ycCutterAnimComponent::UpdateRenderFrame: its indices checked ------------------------------
