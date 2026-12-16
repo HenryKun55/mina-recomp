@@ -112,12 +112,13 @@ int renc_same_bias(void *re, float b, float s);
 int renc_same_vbuffer(void *re, int i, uint64_t buf, uint32_t off);
 void renc_set_bytes(void *re, int frag, int i, uint64_t src, uint32_t n);
 void renc_draw_indexed(Ctx *c);
+int metal_dc_ne(const void *a, const void *b, uint32_t n);   /* memcmp(a, b, n) != 0 (metal_enc.c) */
 
 /* ---- DrawCall's own costs, by the climb's profile. MINA_VERIFY_DC=1: each piece checked against
  * the way before. MINA_DC_AB=1 (Vita3K-icount.app): by turns of 32 presented frames, turn t % 4 == 0
  * all pieces new, turn k (1 to 3) the piece of bit 1 << (k - 1) as before (g_dc_old), the guest
  * instructions of every DrawCall (all it calls included) summed per turn. Bits: 1 the fallback
- * loop, 2 every constant buffer slot looked at ---- */
+ * loop, 2 every constant buffer slot looked at, 4 memcmp (metal_dc_ne) ---- */
 int g_dc_old;
 /* dc_fallback: the twelve sampler descriptors' words (P+0x1c0, filter in byte 0, the compare and
  * the "own sampler" flag in byte 3) asked whether the game's own switch must make the draw's
@@ -459,7 +460,7 @@ static void draw_call(Ctx *c)
     const int nkey = snap_key(gm_, P, R, key);
     struct Snap *sn = snap_of(desc);
     const int same = nkey >= 0 && sn->desc == desc && sn->n == (uint32_t)nkey &&
-                     !memcmp(sn->k, key, (size_t)nkey * sizeof key[0]);
+                     !metal_dc_ne(sn->k, key, (uint32_t)nkey * sizeof key[0]);
     if (same)
         goto pipeline_set;
 
@@ -686,7 +687,7 @@ pipeline_set:
         const uint32_t mh = (rt_ld32(raw) * 0x9E3779B1u) ^ (rt_ld32(raw + 4) * 0x85EBCA77u) ^
                             (rt_ld32(raw + 8) * 0xC2B2AE3Du) ^ (rt_ld32(raw + 12) * 0x27D4EB2Fu);
         __typeof__(&ds_memo[0]) dm = &ds_memo[mh >> 26];
-        if (dm->valid && !memcmp(dm->raw, raw, 16) && dm->h == L64(G_DS_HASH)) {
+        if (dm->valid && !metal_dc_ne(dm->raw, raw, 16) && dm->h == L64(G_DS_HASH)) {
             if (L8(P + 0x20e) && !(re && renc_same_stencil_ref(re, L8(P + 0x203))))
                 SEND("setStencilReferenceValue:", pass, (uint64_t)L8(P + 0x203));
             goto ds_done;
