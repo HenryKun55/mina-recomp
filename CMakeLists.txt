@@ -34,6 +34,7 @@ set(GEN_INPUTS
   ${CMAKE_SOURCE_DIR}/tools/recomp/simd.py
   ${CMAKE_SOURCE_DIR}/tools/analysis/macho.py
   ${CMAKE_SOURCE_DIR}/runtime/natives.txt
+  ${CMAKE_SOURCE_DIR}/runtime/natives_probe.txt
   ${CMAKE_SOURCE_DIR}/runtime/timed.txt
   ${CMAKE_SOURCE_DIR}/runtime/hot.txt
   ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt
@@ -57,16 +58,31 @@ if(MINA_MEMTRACE)
   set(MINA_GEN_MEMTRACE --memtrace ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt)
   add_compile_definitions(MINA_MEMTRACE=1)
 endif()
+# MINA_PROBE: a few of the game's functions passed through natives that count their guest
+# instructions (runtime/natives_probe.txt; MINA_PROBE=1 / MINA_ENEMY_STATS=1 at run time, Vita3K-icount)
+option(MINA_PROBE "build with the instruction-counting probes" OFF)
+set(MINA_GEN_PROBE "")
+if(MINA_PROBE)
+  set(MINA_GEN_PROBE --natives ${CMAKE_SOURCE_DIR}/runtime/natives_probe.txt)
+  add_compile_definitions(MINA_PROBE=1)
+endif()
 # MINA_HOT: functions that never ran in the profiles (not in runtime/hot.txt) compiled for size, apart
 option(MINA_HOT "separate the code that runs from the rest (runtime/hot.txt)" ${VITA})
 set(MINA_GEN_HOT "")
 if(MINA_HOT)
   set(MINA_GEN_HOT --hot ${CMAKE_SOURCE_DIR}/runtime/hot.txt)
 endif()
+# MINA_JTAB: the game's jump tables switched on the target's index (a table) instead of its address
+# (a tree of 64-bit compares); off: the generated code as before
+option(MINA_JTAB "jump tables by index in the generated code" OFF)
+set(MINA_GEN_JTAB "")
+if(MINA_JTAB)
+  set(MINA_GEN_JTAB --jtab)
+endif()
 execute_process(
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/recomp/gen.py ${MINA_EXE} ${GEN_DIR}
           --natives ${CMAKE_SOURCE_DIR}/runtime/natives.txt --timed ${CMAKE_SOURCE_DIR}/runtime/timed.txt
-          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT} ${MINA_GEN_MEMTRACE}
+          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT} ${MINA_GEN_MEMTRACE} ${MINA_GEN_JTAB} ${MINA_GEN_PROBE}
   RESULT_VARIABLE GEN_RESULT)
 if(NOT GEN_RESULT EQUAL 0)
   message(FATAL_ERROR "recompilation failed")
@@ -134,6 +150,9 @@ set_source_files_properties(runtime/src/game.c PROPERTIES COMPILE_OPTIONS "-O3")
 # PhysicsManager::Update: the recompiled function's copy (as the generated code is compiled)
 set_source_files_properties(runtime/src/physupd.c PROPERTIES COMPILE_OPTIONS
   "-O3;-g0;-fno-var-tracking;-fno-var-tracking-assignments;-Wno-unused-label;-Wno-unused-variable;-Wno-unused-but-set-variable")
+# ycRenderCmdList::Execute: the generated function with a loop added (as the generated code is compiled)
+set_source_files_properties(runtime/src/execute.c PROPERTIES COMPILE_OPTIONS
+  "-O3;-g0;-fno-var-tracking;-fno-var-tracking-assignments;-Wno-unused-label;-Wno-unused-variable;-Wno-unused-but-set-variable")
 set_source_files_properties(runtime/src/tower.c PROPERTIES COMPILE_OPTIONS "-O3")
 set_source_files_properties(runtime/src/anim.c PROPERTIES COMPILE_OPTIONS "-O3")
 set_source_files_properties(runtime/src/props.c PROPERTIES COMPILE_OPTIONS "-O3")
@@ -159,9 +178,53 @@ if(VITA)
     message(WARNING "deps/vitaGL/libvitaGL.a not found: linking the SDK's vitaGL (run tools/build_vitagl.sh)")
   endif()
   set(MINA_VITAGL_LIB "${MINA_VITAGL_DEFAULT}" CACHE STRING "vitaGL library to link (name or path)")
+  # MINA_GXD (runtime/src/gxd.c): vitaGL's sceGxm setters that repeat what the context holds left
+  # out; its archive linked with those references renamed to gxd_* (runtime/gxd.syms)
+  option(MINA_GXD "vitaGL's redundant sceGxm setters left out (runtime/src/gxd.c)" ON)
+  # MINA_PACK (with MINA_GXD; runtime/vitagl/packed-stream.patch, its runtime in gxd.c): vitaGL's
+  # custom_shaders.c patched in a copy (build/vitagl/) and built with tools/build_vitagl.sh's flags
+  # (unpatched, that build's custom_shaders.o, instruction for instruction), put in a copy of the
+  # archive in place of its own; deps/vitaGL is left as it is
+  option(MINA_PACK "vitaGL's packed attributes through one vertex stream (runtime/vitagl/packed-stream.patch)" ON)
+  set(VGL_DIR ${CMAKE_SOURCE_DIR}/deps/vitaGL)
+  if(MINA_GXD AND MINA_PACK AND EXISTS "${VGL_DIR}/source/custom_shaders.c" AND EXISTS "${MINA_VITAGL_LIB}")
+    set(PACK_DIR ${CMAKE_BINARY_DIR}/vitagl)
+    set(PACK_LIB ${CMAKE_BINARY_DIR}/libvitaGL-pack.a)
+    add_custom_command(OUTPUT ${PACK_LIB}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${PACK_DIR}/source
+      COMMAND ${CMAKE_COMMAND} -E copy ${VGL_DIR}/source/custom_shaders.c ${PACK_DIR}/source/custom_shaders.c
+      COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch
+      COMMAND ${CMAKE_C_COMPILER} -g -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types
+              -Wno-stringop-overflow -mfp16-format=ieee "-DVGL_GIT_HASH=\"464876a\"" -I${VGL_DIR}/source
+              -DSKIP_SPLASHSCREEN -DDISABLE_CLIB -DHAVE_SHARK_LOG -DLOG_ERRORS -DSTORE_DEPTH_STENCIL -DHAVE_SHADER_CACHE
+              -c -o ${PACK_DIR}/custom_shaders.o ${PACK_DIR}/source/custom_shaders.c
+      COMMAND ${CMAKE_COMMAND} -E copy ${MINA_VITAGL_LIB} ${PACK_LIB}
+      COMMAND ${CMAKE_AR} r ${PACK_LIB} ${PACK_DIR}/custom_shaders.o
+      DEPENDS ${MINA_VITAGL_LIB} ${VGL_DIR}/source/custom_shaders.c ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch)
+    set(GXD_IN ${PACK_LIB})
+  else()
+    set(GXD_IN ${MINA_VITAGL_LIB})
+  endif()
+  if(MINA_GXD AND EXISTS "${MINA_VITAGL_LIB}")
+    set(GXD_LIB ${CMAKE_BINARY_DIR}/libvitaGL-gxd.a)
+    add_custom_command(OUTPUT ${GXD_LIB}
+      COMMAND ${CMAKE_OBJCOPY} --redefine-syms=${CMAKE_SOURCE_DIR}/runtime/gxd.syms
+              ${GXD_IN} ${GXD_LIB}
+      DEPENDS ${GXD_IN} ${CMAKE_SOURCE_DIR}/runtime/gxd.syms)
+    add_custom_target(vitagl_gxd DEPENDS ${GXD_LIB})
+    add_dependencies(mina vitagl_gxd)
+    set(MINA_VITAGL_LINK ${GXD_LIB})
+    target_compile_definitions(mina PRIVATE MINA_GXD=1)
+    # our own uploads change what a texture holds: what gxd.c remembers of textures forgotten
+    target_link_options(mina PRIVATE -Wl,--wrap=glTexSubImage2D
+      -Wl,--wrap=glTexImage2D -Wl,--wrap=glCompressedTexImage2D -Wl,--wrap=glGenerateMipmap
+      -Wl,--wrap=glDeleteTextures)
+  else()
+    set(MINA_VITAGL_LINK ${MINA_VITAGL_LIB})
+  endif()
   target_include_directories(mina PRIVATE "$ENV{VITASDK}/arm-vita-eabi/include/SDL2")
   target_link_libraries(mina PRIVATE
-    SDL2 ${MINA_VITAGL_LIB} vitashark SceShaccCgExt mathneon taihen_stub
+    SDL2 ${MINA_VITAGL_LINK} vitashark SceShaccCgExt mathneon taihen_stub
     SceShaccCg_stub SceKernelDmacMgr_stub SceCtrl_stub SceTouch_stub SceHid_stub SceMotion_stub
     SceAudio_stub SceAudioIn_stub SceDisplay_stub SceGxm_stub SceCommonDialog_stub SceSysmodule_stub
     ScePower_stub SceAppMgr_stub SceAppUtil_stub SceIme_stub SceLibKernel_stub SceProcessmgr_stub
@@ -178,6 +241,28 @@ if(VITA)
   if(MINA_MEMSTAT)
     set_source_files_properties(runtime/src/memstat.c PROPERTIES COMPILE_DEFINITIONS MINA_MEMSTAT=1)
     target_link_options(mina PRIVATE -Wl,--wrap=memcpy -Wl,--wrap=memmove -Wl,--wrap=memset)
+  endif()
+  # MINA_HLECOUNT (runtime/src/hlecount.c, a measurement): the calls into the system's libraries
+  # counted per thread (runtime/hlecount.txt: the import stubs wrapped)
+  option(MINA_HLECOUNT "count the renderer's and game thread's import calls" OFF)
+  if(MINA_HLECOUNT)
+    file(STRINGS ${CMAKE_SOURCE_DIR}/runtime/hlecount.txt HLE_LINES REGEX "^sce")
+    set(HLE_H "")
+    set(HLE_I 0)
+    foreach(l ${HLE_LINES})
+      string(REGEX MATCH "^[A-Za-z0-9_]+" n "${l}")
+      if(l MATCHES " t$")
+        string(APPEND HLE_H "HLE_T(${HLE_I}, ${n})\n")
+      else()
+        string(APPEND HLE_H "HLE(${HLE_I}, ${n})\n")
+      endif()
+      target_link_options(mina PRIVATE -Wl,--wrap=${n})
+      math(EXPR HLE_I "${HLE_I} + 1")
+    endforeach()
+    file(WRITE ${GEN_DIR}/hlecount_list.h "${HLE_H}")
+    target_link_options(mina PRIVATE -Wl,--wrap=__getreent -Wl,--wrap=free)
+    set_source_files_properties(runtime/src/hlecount.c PROPERTIES COMPILE_OPTIONS "-marm"
+      COMPILE_DEFINITIONS MINA_HLECOUNT=1)
   endif()
   # MINA_SCENELOG (runtime/src/scenelog.c): the GXM scenes our GL calls make
   target_link_options(mina PRIVATE -Wl,--wrap=glBindFramebuffer -Wl,--wrap=glViewport -Wl,--wrap=vglRestartScene

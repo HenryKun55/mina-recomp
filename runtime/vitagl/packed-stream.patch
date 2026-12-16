@@ -1,0 +1,95 @@
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -494,6 +494,42 @@
+ // Internal shaders and array
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
++
++// Mina: packed attributes read through one vertex stream (one sceGxmSetVertexStream a draw instead
++// of one an attribute). The runtime's mina_pack_mode() says whether (runtime/src/gxd.c:
++// MINA_NO_PACK, MINA_PACK_AB); with mina_pack_verify set, each draw tells the runtime what each
++// attribute would read with a stream an attribute (vitaGL's way), compared at sceGxmDraw with what
++// the vertex program bound and the streams set read (MINA_VERIFY_PACK).
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++extern int mina_pack_mode(void);
++extern int mina_pack_verify;
++extern void mina_pack_ref(const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams, int n, void *const *bases);
++static SceGxmVertexAttribute pack_attrs[VERTEX_ATTRIBS_NUM];
++// 1 when every attribute is enabled, in its own stream (i), and every stream has stream 0's stride
++// and index source: the attributes, all read from ptrs[0] at their offsets, read the same bytes
++// through stream 0 alone (pack_attrs: the attributes with stream 0)
++static inline __attribute__((always_inline)) int pack_one_stream(program *p, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
++	for (int i = 0; i < p->attr_num; i++) {
++		if (!(cur_vao->vertex_attrib_state & (1 << p->attr_map[i])) || attributes[i].streamIndex != i ||
++			streams[i].stride != streams[0].stride || streams[i].indexSource != streams[0].indexSource)
++			return 0;
++	}
++	for (int i = 0; i < p->attr_num; i++) {
++		pack_attrs[i] = attributes[i];
++		pack_attrs[i].streamIndex = 0;
++	}
++	return 1;
++}
++// what each stream would be set to, a stream an attribute
++static inline __attribute__((always_inline)) void pack_report(program *p, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams, GLboolean is_packed, void **ptrs) {
++	void *bases[VERTEX_ATTRIBS_NUM];
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t attr_idx = p->attr_map[i];
++		bases[i] = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? (is_packed ? ptrs[0] : ptrs[i]) : (void *)cur_vao->vertex_attrib_value[attr_idx];
++	}
++	mina_pack_ref(attributes, streams, p->attr_num, bases);
++}
++#endif
+ 
+ #ifdef HAVE_SHARK_LOG
+ static char *shark_log = NULL;
+@@ -1303,6 +1339,14 @@
+ #endif
+ 
+ 	// Uploading new vertex program
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	if (mina_pack_verify)
++		pack_report(p, attributes, streams, is_packed, ptrs);
++	const int one_stream = is_packed && mina_pack_mode() && pack_one_stream(p, attributes, streams);
++	if (one_stream)
++		patch_vertex_program(p->vshader->id, pack_attrs, p->attr_num, streams, 1, &p->vprog);
++	else
++#endif
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ARRAYS, layout_variant, is_packed, GL_FALSE, attributes, streams);
+@@ -1323,7 +1367,8 @@
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 			sceGxmSetVertexStream(gxm_context, i, is_packed[i] ? ptrs[0] : ptrs[i]);
+ #else
+-			sceGxmSetVertexStream(gxm_context, i, is_packed ? ptrs[0] : ptrs[i]);
++			if (!one_stream || i == 0)
++				sceGxmSetVertexStream(gxm_context, i, is_packed ? ptrs[0] : ptrs[i]);
+ #endif
+ #endif
+ 		} else {
+@@ -1643,6 +1688,14 @@
+ #endif
+ 
+ 	// Uploading new vertex program
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	if (mina_pack_verify)
++		pack_report(p, attributes, streams, is_packed, ptrs);
++	const int one_stream = is_packed && mina_pack_mode() && pack_one_stream(p, attributes, streams);
++	if (one_stream)
++		patch_vertex_program(p->vshader->id, pack_attrs, p->attr_num, streams, 1, &p->vprog);
++	else
++#endif
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
+@@ -1663,7 +1716,8 @@
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 			sceGxmSetVertexStream(gxm_context, i, is_packed[i] ? ptrs[0] : ptrs[i]);
+ #else
+-			sceGxmSetVertexStream(gxm_context, i, is_packed ? ptrs[0] : ptrs[i]);
++			if (!one_stream || i == 0)
++				sceGxmSetVertexStream(gxm_context, i, is_packed ? ptrs[0] : ptrs[i]);
+ #endif
+ #endif
+ 		} else {

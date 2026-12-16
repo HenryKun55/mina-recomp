@@ -857,15 +857,29 @@ void objc_trace_ref(Obj *o, const char *op)
 }
 
 /* MINA_REFSITES=<class>: retains and releases of that class's objects by the
- * host code doing them (a site releasing more than it retains stands out) */
+ * host code doing them (a site releasing more than it retains stands out).
+ * MINA_REFSITES=*: of every class, on the render thread (the one DrawCall runs on:
+ * objc_refsites_thread), with the presented frames so far (a per-frame figure) */
 static const char *refsites_cls = (const char *)1;
-static struct { uintptr_t ra; int plus, minus; } refsites[64];
+#define REFSITES 256
+static struct { uintptr_t ra; int plus, minus; } refsites[REFSITES];
 static Class *refsites_k;
+static int refsites_all;
+static pthread_t refsites_thread;
+static int refsites_have_thread;
+void objc_refsites_thread(void)
+{
+    refsites_thread = pthread_self();
+    __atomic_store_n(&refsites_have_thread, 1, __ATOMIC_RELEASE);
+}
 static void refsite(Obj *o, uintptr_t ra, int plus)
 {
-    if (o->cls != refsites_k)
+    if (refsites_all) {
+        if (!__atomic_load_n(&refsites_have_thread, __ATOMIC_ACQUIRE) || !pthread_equal(pthread_self(), refsites_thread))
+            return;
+    } else if (o->cls != refsites_k)
         return;
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < REFSITES; i++)
         if (refsites[i].ra == ra || !refsites[i].ra) {
             refsites[i].ra = ra;
             if (plus)
@@ -879,15 +893,20 @@ void objc_refsites_report(void)
 {
     if (refsites_cls == (const char *)1) {    /* (looked up here: once a second, on the presenting thread) */
         refsites_cls = getenv("MINA_REFSITES");
-        if (refsites_cls)
+        if (refsites_cls && !strcmp(refsites_cls, "*")) {
+            refsites_all = 1;
+            refsites_k = (Class *)1;         /* (refsite is called while refsites_k is set) */
+        } else if (refsites_cls)
             refsites_k = objc_class_named(refsites_cls);
     }
     if (!refsites_k)
         return;
-    for (int i = 0; i < 64 && refsites[i].ra; i++)
-        rt_log("[refsites] %s at %p: +%d -%d\n", refsites_cls, (void *)refsites[i].ra, refsites[i].plus, refsites[i].minus);
+    extern int g_present_frames;
+    for (int i = 0; i < REFSITES && refsites[i].ra; i++)
+        rt_log("[refsites] %s at %p: +%d -%d (frame %d)\n", refsites_cls, (void *)refsites[i].ra, refsites[i].plus,
+               refsites[i].minus, g_present_frames);
 }
-uint64_t objc_retain_obj(uint64_t a)
+static inline __attribute__((always_inline)) uint64_t retain_body(uint64_t a)
 {
     Obj *o = obj_tagged(a);              /* (a host object: the common case, inline) */
     if (!o)
@@ -901,6 +920,14 @@ uint64_t objc_retain_obj(uint64_t a)
             objc_trace_ref(o, "retain");
     }
     return a;
+}
+uint64_t objc_retain_obj(uint64_t a) { return retain_body(a); }
+/* the same, a symbol of its own: what an a/b's turn retains, told apart in the profile */
+uint64_t objc_retain_obj_ab(uint64_t a)
+{
+    const uint64_t r = retain_body(a);
+    __asm__ volatile("" ::: "memory");
+    return r;
 }
 
 /* ---- weak references -------------------------------------------------------------
@@ -995,13 +1022,32 @@ void objc_frame_end(void)
     }
 }
 
+/* MINA_NO_DEALLOC_GUARD=1: the registers as -dealloc leaves them (the bug's own test) */
+int g_no_dealloc_guard = -1;
 static void destroy(Ctx *c, uint64_t a)
 {
-    /* -dealloc may be a guest method (which ends in [super dealloc]) */
+    /* -dealloc may be a guest method (which ends in [super dealloc]); it runs on this thread's
+     * context, so a native that lets go of an object's last reference (a flush in a draw, a
+     * binding replaced) would find its own receiver and arguments (SELF, MARG) overwritten: the
+     * registers kept around it (a guest caller of release takes x0-x18 and x30 as clobbered, and
+     * the rest the dealloc keeps) */
+    if (__builtin_expect(g_no_dealloc_guard != 0, 0)) {
+        if (g_no_dealloc_guard < 0)
+            g_no_dealloc_guard = getenv("MINA_NO_DEALLOC_GUARD") != NULL;
+        if (g_no_dealloc_guard) {
+            objc_send(c, a, "dealloc", 0);
+            return;
+        }
+    }
+    uint64_t x[31];
+    memcpy(x, c->x, sizeof x);
     objc_send(c, a, "dealloc", 0);
+    memcpy(c->x, x, sizeof x);
 }
 
-void objc_release_obj(uint64_t a)
+/* debug: called with an object whose references reached 0 (MINA_VERIFY_BORROW) */
+void (*g_objc_zero_hook)(uint64_t);
+static inline __attribute__((always_inline)) void release_body(uint64_t a)
 {
     Obj *o = a ? obj_tagged(a) : NULL;
     if (!o)
@@ -1014,12 +1060,20 @@ void objc_release_obj(uint64_t a)
     if (o->traced)
         objc_trace_ref(o, "release");
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_SEQ_CST) == 0) {
+        if (__builtin_expect(g_objc_zero_hook != NULL, 0))
+            g_objc_zero_hook(a);
         if (o->cls->gpu_lifetime && gpu_hold(o))
             return;
         if (o->weak)
             weak_clear(o);
         destroy(thread_ctx(), a);
     }
+}
+void objc_release_obj(uint64_t a) { release_body(a); }
+void objc_release_obj_ab(uint64_t a)
+{
+    release_body(a);
+    __asm__ volatile("" ::: "memory");
 }
 
 /* NSObject -dealloc: host destructors along the chain, then the memory. */

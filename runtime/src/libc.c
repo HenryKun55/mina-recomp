@@ -172,11 +172,19 @@ static void imp_sincos_stret(Ctx *c)
     c->v[0] = vset_f64(sin(x));
     c->v[1] = vset_f64(cos(x));
 }
+/* also called by natives that do the game's sincosf themselves (game.c: UpdateShapes), so both
+ * run the very same code */
+__attribute__((noinline)) void rt_sincosf(float x, float *s, float *co)
+{
+    *s = sinf(x);
+    *co = cosf(x);
+}
 static void imp_sincosf_stret(Ctx *c)
 {
-    float x = FARG(0);
-    c->v[0] = vset_f32(sinf(x));
-    c->v[1] = vset_f32(cosf(x));
+    float s, co;
+    rt_sincosf(FARG(0), &s, &co);
+    c->v[0] = vset_f32(s);
+    c->v[1] = vset_f32(co);
 }
 
 /* ---- lazy files ---------------------------------------------------------------

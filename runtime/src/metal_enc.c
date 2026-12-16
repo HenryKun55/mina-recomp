@@ -2,11 +2,13 @@
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
+#include <pthread.h>
 #include <stddef.h>
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
 #endif
 #include "metal_gl.h"
+#include "mem_ne.h"
 
 #include <string.h>
 #include <time.h>
@@ -138,14 +140,36 @@ typedef struct REnc {
     int sc[4];
 } REnc;
 
+/* MINA_BINDLAST=1: a binding's releases, and those that were the buffer's last reference (the
+ * game let go of it while bound: the binding kept it alive) */
+static int g_bindlast = -1;
+static uint32_t bl_n, bl_last;
+static void bind_last(uint64_t o, const char *where)
+{
+    if (g_bindlast < 0)
+        g_bindlast = getenv("MINA_BINDLAST") != NULL;
+    if (!g_bindlast)
+        return;
+    Obj *ob = objc_obj(o);
+    bl_n++;
+    if (ob && ob->refs == 1 && bl_last++ < 20)
+        rt_log("[bindlast] %#llx: its last reference, the binding's (%s)\n", (unsigned long long)o, where);
+    if ((bl_n & 0xffff) == 0)
+        rt_log("[bindlast] %u binding releases, %u of them the last reference\n", bl_n, bl_last);
+}
 static void bind_release(Binding *b)
 {
-    if (b->obj)
+    if (b->obj) {
+        if (__builtin_expect(g_bindlast != 0, 0))
+            bind_last(b->obj, "encoder freed");
         objc_release_obj(b->obj);
-    free(b->bytes);
+    }
+    if (b->bytes)                               /* (free(NULL) asks the C library for this thread's */
+        free(b->bytes);                         /* state: an import call; 62 an encoder) */
     memset(b, 0, sizeof *b);
 }
 
+static void enc_drop(REnc *e, uint64_t o);
 static void renc_dealloc(void *h)
 {
     REnc *e = h;
@@ -153,18 +177,21 @@ static void renc_dealloc(void *h)
         bind_release(&e->vb[i]);
         bind_release(&e->fb[i]);
     }
+    /* (nil slots, most of them: no call) */
     for (int i = 0; i < 16; i++) {
-        objc_release_obj(e->vtex[i]);
-        objc_release_obj(e->ftex[i]);
-        objc_release_obj(e->vsamp[i]);
-        objc_release_obj(e->fsamp[i]);
+        enc_drop(e, e->vtex[i]);
+        enc_drop(e, e->ftex[i]);
+        enc_drop(e, e->vsamp[i]);
+        enc_drop(e, e->fsamp[i]);
     }
     for (int i = 0; i < MAX_COLOR; i++) {
-        objc_release_obj(e->color_obj[i]);
-        objc_release_obj(e->resolve_obj[i]);
+        if (e->color_obj[i])
+            objc_release_obj(e->color_obj[i]);
+        if (e->resolve_obj[i])
+            objc_release_obj(e->resolve_obj[i]);
     }
-    objc_release_obj(e->pipeline);
-    objc_release_obj(e->ds);
+    enc_drop(e, e->pipeline);
+    enc_drop(e, e->ds);
 }
 
 Class cls_RenderEnc;
@@ -915,9 +942,9 @@ static void batch_flush(void);
 static int batch_pending(void);
 static void re_endEncoding(Ctx *c)
 {
+    REnc *e = objc_host(SELF);           /* (before the flush: see destroy in objc.c) */
     batch_flush();
     GL_DIRTY();
-    REnc *e = objc_host(SELF);
     if (e->ended)
         return;
     e->ended = 1;
@@ -955,8 +982,11 @@ static void set_binding(Binding *b, uint64_t buf, uint32_t offset)
 {
     if (b->obj != buf) {
         objc_retain_obj(buf);
-        if (b->obj)
+        if (b->obj) {
+            if (__builtin_expect(g_bindlast != 0, 0))
+                bind_last(b->obj, "rebound");
             objc_release_obj(b->obj);
+        }
         b->obj = buf;
         b->buf = buf ? objc_host(buf) : NULL;
     }
@@ -975,8 +1005,11 @@ static void set_bytes(Binding *b, uint64_t src, uint32_t n)
         g_sb_n[n <= 128 ? 0 : n <= 256 ? 1 : n <= 512 ? 2 : n <= 1024 ? 3 : 4]++;
         g_sb_bytes += n;
     }
-    if (b->obj)
+    if (b->obj) {
+        if (__builtin_expect(g_bindlast != 0, 0))
+            bind_last(b->obj, "bytes instead");
         objc_release_obj(b->obj);
+    }
     b->obj = 0;
     b->buf = NULL;
     b->offset = 0;
@@ -1013,10 +1046,7 @@ static void set_bytes_ext(Binding *b, uint64_t src, uint32_t n)
             b->ext = G(src);
         return;
     }
-    if (g_bd > 0) {
-        g_sb_n[5]++;
-        g_sb_bytes += n;
-    }
+    g_sb_n[5]++;
     if (b->obj)
         objc_release_obj(b->obj);
     b->obj = 0;
@@ -1057,21 +1087,46 @@ static void re_setFragmentBytes(Ctx *c) { set_bytes(&((REnc *)objc_host(SELF))->
 /* bumped by every change to the state a batch is keyed on (batch_key):
  * while it holds, a draw's key is the batch's */
 static uint32_t g_kgen;
-static void set_obj(uint64_t *slot, uint64_t v)
+static void set_obj(REnc *e, uint64_t *slot, uint64_t v)
 {
     if (*slot == v)
         return;
     g_kgen++;
-    objc_retain_obj(v);
-    objc_release_obj(*slot);
+    if (v)
+        objc_retain_obj(v);
+    enc_drop(e, *slot);
     *slot = v;
 }
-static void re_setVertexTexture(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->vtex[MARG(1) & 15], MARG(0)); }
-static void re_setFragmentTexture(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->ftex[MARG(1) & 15], MARG(0)); }
-static void re_setVertexSampler(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->vsamp[MARG(1) & 15], MARG(0)); }
-static void re_setFragmentSampler(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->fsamp[MARG(1) & 15], MARG(0)); }
-static void re_setPipeline(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->pipeline, MARG(0)); }
-static void re_setDepthStencil(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->ds, MARG(0)); }
+static void re_setVertexTexture(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->vtex[MARG(1) & 15], MARG(0));
+}
+static void re_setFragmentTexture(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->ftex[MARG(1) & 15], MARG(0));
+}
+static void re_setVertexSampler(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->vsamp[MARG(1) & 15], MARG(0));
+}
+static void re_setFragmentSampler(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->fsamp[MARG(1) & 15], MARG(0));
+}
+static void re_setPipeline(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->pipeline, MARG(0));
+}
+static void re_setDepthStencil(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->ds, MARG(0));
+}
 static void re_setStencilRef(Ctx *c) { g_kgen++; ((REnc *)objc_host(SELF))->stencil_ref = (uint32_t)MARG(0); }
 static void re_setCull(Ctx *c) { g_kgen++; ((REnc *)objc_host(SELF))->cull = (uint32_t)MARG(0); }
 static void re_setWinding(Ctx *c) { g_kgen++; ((REnc *)objc_host(SELF))->winding = (uint32_t)MARG(0); }
@@ -1341,9 +1396,36 @@ static void set_uniform4fv(GLint loc, GLsizei n, const GLfloat *d)
 {
     glUniform4fv(loc, n, d);
 }
+/* the constant buffers a pipeline's shaders read (bit i: vcb[i] or fcb[i] a location) */
+static uint32_t cb_used_of(const MPipeline *p)
+{
+    uint32_t m = 0;
+    for (int i = 0; i < MAX_VBUF; i++)
+        if (p->vcb[i] >= 0 || p->fcb[i] >= 0)
+            m |= 1u << i;
+    return m;
+}
+/* only the slots the shaders read (31 looked at each draw before: ~200 instructions of
+ * draw_setup_p's); the same calls in the same order. MINA_VERIFY_UMASK: the mask made
+ * again each draw and compared */
 static void apply_uniforms(REnc *e, MPipeline *p)
 {
-    for (int i = 0; i < MAX_VBUF; i++) {
+    if (__builtin_expect(!p->cb_ok, 0)) {
+        p->cb_used = cb_used_of(p);
+        p->cb_ok = 1;
+    }
+    static int verify = -1;
+    if (__builtin_expect(verify < 0, 0))
+        verify = getenv("MINA_VERIFY_UMASK") != NULL;
+    if (verify) {
+        static uint32_t checked, bad;
+        if (cb_used_of(p) != p->cb_used && bad++ < 10)
+            rt_log("[verify] uniform mask of vs %d fs %d: %#x, made %#x\n", p->vs, p->fs, cb_used_of(p), p->cb_used);
+        if ((++checked & 0xffff) == 0)
+            rt_log("[verify] uniform masks: %u checked, %u differ\n", checked, bad);
+    }
+    for (uint32_t m = p->cb_used; m; m &= m - 1) {
+        const int i = __builtin_ctz(m);
         uint32_t avail;
         if (p->vcb[i] >= 0) {
             const uint8_t *d = binding_data(&e->vb[i], &avail);
@@ -2047,8 +2129,152 @@ static struct {
     uint32_t ni, icap;
     uint64_t held[34];           /* objects kept alive while held (a texture released between draws) */
     int nheld;
+    /* borrowed: the batch's objects are all its encoder's (its pipeline, depth/stencil state,
+     * textures and samplers, as batch_key takes them), so instead of a reference of its own
+     * for each, the encoder's references are kept: one the encoder lets go of (enc_drop: a slot
+     * set to another object, or the encoder freed) while the batch holds that object is released
+     * at the flush (def), as the batch's own would have been. Otherwise (MINA_NO_BORROW) each
+     * held object retained and released at the flush */
+    int borrowed, ndef;
+    uint64_t def[64];
 } B;
+/* MINA_HOLD_AB=1: the batch's objects borrowed and not by turns of 32 presented frames (as a
+ * batch begins); its own retains and releases through these (not tail calls: the profile's caller
+ * of objc_retain_obj and objc_release_obj tells them apart) */
+static int g_hold_ab;
+static volatile uint32_t hold_off_calls;   /* (keeps the linker from folding on and off) */
+static __attribute__((noinline)) uint64_t hold_retain_off(uint64_t o)
+{
+    extern uint64_t objc_retain_obj_ab(uint64_t);
+    hold_off_calls++;
+    const uint64_t r = objc_retain_obj_ab(o);
+    __asm__ volatile("" ::: "memory");
+    return r;
+}
+static __attribute__((noinline)) void hold_release_off(uint64_t o)
+{
+    extern void objc_release_obj_ab(uint64_t);
+    hold_off_calls += 2;
+    objc_release_obj_ab(o);
+    __asm__ volatile("" ::: "memory");
+}
+static int hold_turn_off(void)
+{
+    extern int g_present_frames;
+    return (g_present_frames >> 5) & 1;
+}
+static inline uint64_t hold_retain(uint64_t o)
+{
+    if (__builtin_expect(g_hold_ab, 0))
+        return hold_retain_off(o);
+    return objc_retain_obj(o);
+}
+static inline void hold_release(uint64_t o)
+{
+    if (__builtin_expect(g_hold_ab, 0)) {
+        hold_release_off(o);
+        return;
+    }
+    objc_release_obj(o);
+}
+static int g_no_borrow;              /* MINA_NO_BORROW=1: the batch retains what it holds */
+static int g_verify_borrow;          /* MINA_VERIFY_BORROW=1: no borrowed object at its last reference */
+static uint32_t borrow_bad, borrow_checked, borrow_deferred, borrow_last;
+static int g_borrow_nodefer;         /* MINA_VERIFY_BORROW=2: no release deferred (the check's own test: it must see some) */
+static int batch_held(uint64_t o)
+{
+    for (int i = 0; i < B.nheld; i++)
+        if (B.held[i] == o)
+            return 1;
+    return 0;
+}
+static void batch_flush(void);
+/* an object the batch holds: the encoder's reference (borrowed) or its own */
+static inline uint64_t hold_obj(uint64_t o) { return B.borrowed ? o : hold_retain(o); }
+/* the encoder e lets go of its reference to o */
+static pthread_t borrow_thread;      /* (verify: the batch's thread) */
+static void enc_drop(REnc *e, uint64_t o)
+{
+    if (!o)
+        return;
+    if (__builtin_expect(g_verify_borrow, 0) && !pthread_equal(pthread_self(), borrow_thread) && borrow_bad++ < 10)
+        rt_log("[verify] batch borrow: an encoder's reference let go of on another thread than the batch's\n");
+    if (B.n && B.borrowed && B.key.e == e && batch_held(o) && (++borrow_deferred, !g_borrow_nodefer)) {
+        if (__builtin_expect(g_verify_borrow, 0)) {
+            Obj *ob = objc_obj(o);
+            if (ob && ob->refs == 1)
+                borrow_last++;            /* (the encoder's was its last: without the batch, freed now) */
+        }
+        if (B.ndef < 64) {
+            B.def[B.ndef++] = o;
+            return;
+        }
+        batch_flush();
+    }
+    objc_release_obj(o);
+}
+/* MINA_VERIFY_BORROW, at a flush: every object held alive (its references reached 0 nowhere:
+ * borrow_zero) */
+static void borrow_check_held(void)
+{
+    for (int i = 0; i < B.nheld; i++) {
+        Obj *o = objc_obj(B.held[i]);
+        if ((!o || o->refs < 1) && borrow_bad++ < 10)
+            rt_log("[verify] batch borrow: %#llx gone at the flush\n", (unsigned long long)B.held[i]);
+    }
+}
+/* MINA_VERIFY_BORROW=3: the check's own test, once, before any batch: a real object (an encoder
+ * object, nothing bound) held by a made-up batch whose encoder lets go of it, the release
+ * deferred and then not; the second must be caught twice (its last reference while held, and
+ * gone at the flush), the first not at all */
+extern Class cls_RenderEnc;
+static void borrow_selftest(Ctx *c)
+{
+    /* (freeing the object sends it -dealloc on this thread's context: the draw's registers kept) */
+    uint64_t x[31];
+    memcpy(x, c->x, sizeof x);
+    static char dummy;
+    uint32_t caught[2];
+    for (int nodefer = 0; nodefer < 2; nodefer++) {
+        const uint64_t o = objc_new_object(&cls_RenderEnc);
+        const uint32_t bad0 = borrow_bad;
+        const int nd0 = g_borrow_nodefer;
+        g_borrow_nodefer = nodefer;
+        B.n = 1;
+        B.borrowed = 1;
+        B.key.e = (REnc *)&dummy;
+        B.nheld = 1;
+        B.held[0] = o;
+        B.ndef = 0;
+        enc_drop((REnc *)&dummy, o);      /* (its only reference: the "encoder's") */
+        borrow_check_held();
+        B.n = 0;
+        B.nheld = 0;
+        for (int i = 0; i < B.ndef; i++)
+            objc_release_obj(B.def[i]);
+        B.ndef = 0;
+        B.borrowed = 0;
+        B.key.e = NULL;
+        g_borrow_nodefer = nd0;
+        caught[nodefer] = borrow_bad - bad0;
+        borrow_bad = bad0;
+    }
+    memcpy(c->x, x, sizeof x);
+    rt_log("[verify] batch borrow self-test: deferred %u caught (want 0), not deferred %u caught (want 2): %s\n", caught[0],
+           caught[1], caught[0] == 0 && caught[1] == 2 ? "ok" : "FAILED");
+}
+/* MINA_VERIFY_BORROW: objc_release_obj's call when an object's references reach 0 */
+static void borrow_zero(uint64_t a)
+{
+    if (B.n && B.borrowed && batch_held(a) && borrow_bad++ < 10)
+        rt_log("[verify] batch borrow: %#llx at its last reference while the batch holds it\n", (unsigned long long)a);
+}
 static int batch_on = -1;
+/* MINA_FORCE_DEALLOC=1: every flush frees an object (made for it: an encoder, nothing bound), its
+ * -dealloc on the draw's context, as a held texture's last reference let go of there would */
+static int g_force_dealloc;
+extern Class cls_RenderEnc;
+static void force_dealloc(void) { objc_release_obj(objc_new_object(&cls_RenderEnc)); }
 uint32_t g_batched_draws, g_batches;
 uint32_t g_batch_why[8];     /* a held batch not joined: key, constants, vertices, no index data, encoder, pipeline */
 
@@ -2195,10 +2421,38 @@ static BPlan *batch_plan(MPipeline *p, MPipeline *bp)
     bp->bplan = pl;
     return pl;
 }
+/* ---- the draw path's "do these bytes differ": mem_ne.h. Out of line here: the MINA_DC_AB turns
+ * that run it as before (g_dc_old 4: the C library's memcmp; 8: a call to the NEON compare, its
+ * fixed cost, as before it was inlined) and the MINA_VERIFY_NE check */
+int g_verify_ne;
+void metal_dc_ne_init(void)
+{
+    static int done;
+    if (!done) {
+        done = 1;
+        g_verify_ne = getenv("MINA_VERIFY_NE") != NULL;
+    }
+}
+__attribute__((noinline)) int metal_dc_ne(const void *a, const void *b, uint32_t n)
+{
+    if (g_dc_old & 4)
+        return memcmp(a, b, n) != 0;
+    return mem_ne(a, b, n);
+}
+__attribute__((noinline)) void metal_ne_check(const void *a, const void *b, uint32_t n, int r)
+{
+    static uint32_t checked, bad, ne;
+    ne += r;
+    if (r != (memcmp(a, b, n) != 0) && bad++ < 10)
+        rt_log("[verify] mem_ne: %u bytes, %d, memcmp the other\n", n, r);
+    if ((++checked & 0xffff) == 0)
+        rt_log("[verify] mem_ne: %u checked (%u differ in memory), %u answers differ\n", checked, ne, bad);
+}
+
 /* The words of every constant buffer but vcb1 the shaders read, as
  * apply_uniforms sent them: into out (0: one read was not sent, so the draw
  * would read an older value), or compared with B.ub (cmp) */
-static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int cmp)
+static inline __attribute__((always_inline)) uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int cmp)
 {
     const BPlan *pl = batch_plan(p, bp);
     if (!pl->ok)
@@ -2216,9 +2470,14 @@ static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int
                 return 0;
             if (cmp) {
                 const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
-                for (uint32_t k = 0; k < len; k += 4)
-                    if (rt_ld32(x + k) != rt_ld32(y + k))
+                if (len >= 16) {             /* (equal or not: 32 bytes a step) */
+                    if (dc_ne(x, y, len))
                         return 0;
+                } else {
+                    for (uint32_t k = 0; k < len; k += 4)
+                        if (rt_ld32(x + k) != rt_ld32(y + k))
+                            return 0;
+                }
             } else
                 memcpy(out + n, d + pl->run[r].off, len);
             n += len;
@@ -2226,7 +2485,55 @@ static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int
     }
     return n ? n : 1;
 }
-static int batch_ub_same(REnc *e, MPipeline *p) { return batch_ub(e, p, B.bp, NULL, 1) != 0; }
+/* MINA_UB_AB=1: by turns of 32 presented frames, the comparison as before (word by word, and
+ * done twice when a draw does not join: batch_ub_cmp_old) */
+static int g_ub_ab;
+static __attribute__((noinline)) uint32_t batch_ub_cmp_old(REnc *e, MPipeline *p, MPipeline *bp)
+{
+    const BPlan *pl = batch_plan(p, bp);
+    if (!pl->ok)
+        return 0;
+    uint32_t n = 0;
+    for (int b = 0; b < pl->nbuf; b++) {
+        const int st = pl->buf[b].st, i = pl->buf[b].idx;
+        uint32_t avail;
+        const uint8_t *d = binding_data(st ? &e->fb[i] : &e->vb[i], &avail);
+        if (!d || avail < pl->buf[b].need)
+            return 0;
+        for (int r = pl->buf[b].run0; r < pl->buf[b].run0 + pl->buf[b].nrun; r++) {
+            const uint32_t len = 4u * pl->run[r].words;
+            if (n + len > BATCH_UB)
+                return 0;
+            const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
+            for (uint32_t k = 0; k < len; k += 4)
+                if (rt_ld32(x + k) != rt_ld32(y + k))
+                    return 0;
+            n += len;
+        }
+    }
+    return n ? n : 1;
+}
+static int ub_turn_old(void)
+{
+    extern int g_present_frames;
+    return g_ub_ab && ((g_present_frames >> 5) & 1);
+}
+/* MINA_VERIFY_UB=1: every comparison made both ways, the answers compared */
+static int g_verify_ub;
+static __attribute__((noinline)) int batch_ub_same(REnc *e, MPipeline *p)
+{
+    if (__builtin_expect(ub_turn_old(), 0))
+        return batch_ub_cmp_old(e, p, B.bp) != 0;
+    const uint32_t r = batch_ub(e, p, B.bp, NULL, 1);
+    if (__builtin_expect(g_verify_ub, 0)) {
+        static uint32_t n, bad;
+        if (batch_ub_cmp_old(e, p, B.bp) != r)
+            bad++;
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] batch ub compare: %u checked, %u differ\n", n, bad);
+    }
+    return r != 0;
+}
 
 /* every attribute from one buffer, per vertex, float formats */
 static int batch_layout(MPipeline *p, uint32_t *vbi)
@@ -2440,11 +2747,27 @@ static void batch_flush(void)
     gl_check("batch");
     g_batches++;
     g_batched_draws += (uint32_t)B.n;
+    if (__builtin_expect(g_force_dealloc, 0))
+        force_dealloc();
     B.n = 0;
     B.nv = 0;
     B.ni = 0;
+    if (B.borrowed) {
+        if (__builtin_expect(g_verify_borrow, 0)) {
+            borrow_check_held();
+            if ((++borrow_checked & 0xfff) == 0)
+                rt_log("[verify] batch borrow: %u batches checked, %u differ (%u releases deferred, or with MINA_VERIFY_BORROW=2 not; %u of them the last reference)\n",
+                       borrow_checked, borrow_bad, borrow_deferred, borrow_last);
+        }
+        const int nd = B.ndef;
+        B.ndef = 0;
+        B.nheld = 0;
+        for (int i = 0; i < nd; i++)
+            objc_release_obj(B.def[i]);
+        return;
+    }
     for (int i = 0; i < B.nheld; i++)
-        objc_release_obj(B.held[i]);
+        hold_release(B.held[i]);
     B.nheld = 0;
 }
 
@@ -2457,10 +2780,27 @@ void metal_batch_forget(MPipeline *bp)
 
 /* drawIndexedPrimitives through the batch: 1 when it was taken (held, or
  * nothing to draw); otherwise what is held is drawn and the caller draws it */
+static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32_t count, uint32_t type);
 static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
 {
-    if (batch_on < 0)
+    if (batch_on < 0) {
         batch_on = getenv("MINA_NO_BATCH") == NULL;
+        g_no_borrow = getenv("MINA_NO_BORROW") != NULL;
+        g_force_dealloc = getenv("MINA_FORCE_DEALLOC") != NULL;
+        g_verify_borrow = getenv("MINA_VERIFY_BORROW") != NULL;
+        g_borrow_nodefer = g_verify_borrow && atoi(getenv("MINA_VERIFY_BORROW")) == 2;
+        g_hold_ab = getenv("MINA_HOLD_AB") != NULL;
+        if (g_verify_borrow) {
+            extern void (*g_objc_zero_hook)(uint64_t);
+            borrow_thread = pthread_self();
+            g_objc_zero_hook = borrow_zero;
+            if (atoi(getenv("MINA_VERIFY_BORROW")) == 3)
+                borrow_selftest(c);
+        }
+        g_ub_ab = getenv("MINA_UB_AB") != NULL;
+        g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
+        metal_dc_ne_init();
+    }
     if (!batch_on || g_framelog || !e->pipeline
 #if defined(__vita__)
         || (e->standin && standin_mode() == 2)
@@ -2491,17 +2831,22 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
             if (!same)
                 key_why(&k, &B.key);
         }
-        if (same && batch_ub_same(e, p) && batch_append(e, idx, count, type)) {
+        const int ub_same = same && batch_ub_same(e, p);     /* (once: it compares, it writes nothing) */
+        if (ub_same && batch_append(e, idx, count, type)) {
             B.n++;
             return 1;
         }
-        g_batch_why[same ? (batch_ub_same(e, p) ? 2 : 1) : 0]++;
+        g_batch_why[same ? ((ub_turn_old() ? batch_ub_same(e, p) : ub_same) ? 2 : 1) : 0]++;
     } else if (B.n) {
         g_batch_why[!idx ? 3 : B.key.e != e ? 4 : 5]++;
     }
     batch_flush();
     if (!idx)
         return 0;
+    return batch_begin(c, e, p, idx, count, type);
+}
+static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32_t count, uint32_t type)
+{
     uint32_t vbi;
     if (p->ntex > 8 || !batch_layout(p, &vbi))
         return 0;
@@ -2531,20 +2876,28 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
     B.kgen = g_kgen;
     B.n = 1;
     B.nheld = 0;
-    B.held[B.nheld++] = objc_retain_obj(e->pipeline);
+    B.ndef = 0;
+    B.borrowed = !g_no_borrow && !(g_hold_ab && hold_turn_off());
+    B.held[B.nheld++] = hold_obj(e->pipeline);
     if (e->ds)
-        B.held[B.nheld++] = objc_retain_obj(e->ds);
+        B.held[B.nheld++] = hold_obj(e->ds);
     for (int i = 0; i < p->ntex && i < 8; i++) {
         if (B.key.tex[i])
-            B.held[B.nheld++] = objc_retain_obj(B.key.tex[i]);
+            B.held[B.nheld++] = hold_obj(B.key.tex[i]);
         if (B.key.samp[i] && B.nheld < 34)
-            B.held[B.nheld++] = objc_retain_obj(B.key.samp[i]);
+            B.held[B.nheld++] = hold_obj(B.key.samp[i]);
         if (B.nheld >= 33)
             break;
     }
     return 1;
 }
 #else
+static void enc_drop(REnc *e, uint64_t o)
+{
+    (void)e;
+    if (o)
+        objc_release_obj(o);
+}
 static void batch_flush(void) {}
 static int batch_pending(void) { return 0; }
 #endif
@@ -2588,13 +2941,21 @@ static uint64_t mono_ns(void)
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 #endif
 }
-/* one draw in 8 is timed (the clock is an import): its time counts 8 times */
+/* with MINA_FPS, one draw in 64 is timed (the clock is an import, two calls): its time counts
+ * 64 times */
+static int draw_timing(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_FPS") != NULL;
+    return on;
+}
 #define TIMED(acc, call)                                                                       \
     do {                                                                                       \
-        if ((g_draw_calls++ & 7) == 0) {                                                       \
+        if ((g_draw_calls++ & 63) == 0 && draw_timing()) {                                     \
             const uint64_t t0_ = mono_ns();                                                    \
             call;                                                                              \
-            acc += (mono_ns() - t0_) * 8;                                                      \
+            acc += (mono_ns() - t0_) * 64;                                                     \
         } else {                                                                               \
             call;                                                                              \
         }                                                                                      \
@@ -2602,9 +2963,14 @@ static uint64_t mono_ns(void)
 /* MINA_VERIFY_STANDIN: a stand-in pass's draws go to its texture as well */
 static void draw_twice(Ctx *c, void (*fn)(Ctx *, uint32_t), uint32_t instances)
 {
+#if defined(__vita__)
+    REnc *e = objc_host(SELF);           /* (before the draw, which may flush: see destroy in objc.c) */
+#endif
     fn(c, instances);
 #if defined(__vita__)
-    REnc *e = objc_host(SELF);
+    extern int g_no_dealloc_guard;
+    if (__builtin_expect(g_no_dealloc_guard > 0, 0))
+        e = objc_host(SELF);             /* (MINA_NO_DEALLOC_GUARD: as it was) */
     if (e->standin && e->begun && standin_mode() == 2) {
         standin_dup(e, 1);
         fn(c, instances);
@@ -3087,6 +3453,14 @@ void renc_set_bytes(void *re, int frag, int i, uint64_t src, uint32_t n)
 {
     REnc *e = re;
     Binding *b = frag ? &e->fb[i % MAX_VBUF] : &e->vb[i % MAX_VBUF];
+    if (__builtin_expect(!sb_mode && ren_ic != 1 && !b->obj, 1)) {     /* set_bytes_ext's common case */
+        b->buf = NULL;
+        b->offset = 0;
+        b->ext = G(src);
+        b->nbytes = n;
+        g_sb_n[5]++;
+        return;
+    }
     if (__builtin_expect(ren_ic == 1, 0)) {
         static uint32_t turn;
         const int v = ++turn & 1;

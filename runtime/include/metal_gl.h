@@ -176,6 +176,10 @@ typedef struct MPipeline {
     /* uniform locations: vertex/fragment constant buffers and textures by Metal index */
     GLint vcb[MAX_VBUF], fcb[MAX_VBUF];
     GLint vcb_size[MAX_VBUF], fcb_size[MAX_VBUF];
+    /* metal_enc.c: bit i set when vcb[i] or fcb[i] is a location (cb_ok: made; cleared
+     * wherever vcb/fcb are written) */
+    uint32_t cb_used;
+    int cb_ok;
     /* texture bindings: stage (0 vertex, 1 fragment), Metal texture and sampler
      * indices (-1: no sampler), GL texture unit */
     struct { int stage, tex, samp, unit; GLint size_loc; } texb[16];   /* size_loc: CG <sampler>_texsize */

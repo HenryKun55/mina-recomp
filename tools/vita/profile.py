@@ -6,7 +6,9 @@ with the recompiled functions (f_<offset>) named after the game's symbols.
 
 usage: tools/vita/profile.py [-b baseline.txt] [-t thread] [profile.txt] [top]
    -b  subtracts an earlier copy of the (cumulative) profile, to count only
-       what happened after it was taken
+       what happened after it was taken. Take the copies with
+       tools/vita/profile_snap.sh (a plain cp during one of Vita3K's rewrites
+       lacks rows)
 Weights are guest instructions at Vita speed (plus billed HLE time): shares
 of CPU time on the device.
 """
@@ -73,23 +75,39 @@ def sym(pc):
     return ("g:" + game_name(int(m.group(1), 16))) if m else s
 
 
+# Vita3K keeps a row per (thread, pc); its lr is the last one seen there, so it can change between
+# two copies of the same row. Rows are matched by (thread, pc) (matched by (thread, pc, lr), as
+# before, a row whose lr had changed was not subtracted: its whole cumulative weight counted as
+# the window's). The lr shown is the later copy's.
 def load(path):
     rows = {}
     for line in open(path):
-        t, pc, lr, w = line.split()
-        rows[(t, int(pc, 16), int(lr, 16))] = int(w)
+        p = line.split()
+        if len(p) != 4:
+            print("warning: %s: a cut line (%r): a copy taken during a rewrite?" % (path, line[:40]),
+                  file=sys.stderr)
+            continue
+        t, pc, lr, w = p
+        rows[(t, int(pc, 16))] = [int(w), int(lr, 16)]
     return rows
 
 
 rows = load(prof)
 if baseline:
-    for k, w0 in load(baseline).items():
+    missing = 0
+    for k, (w0, _) in load(baseline).items():
         if k in rows:
-            rows[k] -= w0
+            rows[k][0] -= w0
+        else:
+            missing += 1
+    if missing:
+        # (rows only grow: one of the two copies was taken during a rewrite)
+        print("warning: %d rows of the baseline are not in %s: a cut copy (tools/vita/profile_snap.sh)"
+              % (missing, prof), file=sys.stderr)
 
 self_w, thread_w, caller_w = defaultdict(int), defaultdict(int), defaultdict(int)
 total = 0
-for (t, pc, lr), w in rows.items():
+for (t, pc), (w, lr) in rows.items():
     if w <= 0 or (only_thread and t != only_thread):
         continue
     total += w

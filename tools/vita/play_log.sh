@@ -20,7 +20,7 @@ until grep -aq '^\[play\]' "$DATA/mina.log" 2>/dev/null; do
     [ $waited -lt 300 ] || { echo "no gameplay after 300 s" >&2; break; }
 done
 sleep "$PLAY"
-pkill -f "Vita3K -c .* -r MINA00001" || true
+"$ROOT/tools/vita/stop.sh"
 sleep 2
 printf '\n' > "$DATA/env.txt"
 sed -n '/^\[play\]/,$p' "$DATA/mina.log" | grep -a '^\[fps\]' | tail -40

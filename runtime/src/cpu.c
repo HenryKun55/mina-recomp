@@ -391,6 +391,13 @@ void rt_fatal(const char *fmt, ...)
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     rt_log("fatal: %s\n", msg);
+    /* The process ends here, the other threads with it. Not abort(): newlib's _exit frees the
+     * heap's block first (_free_vita_newlib) while the other threads still run, and in Vita3K
+     * the first of them to touch the heap (a mutex in it, the audio's buffer) died on the
+     * unmapped memory: a second crash, its report taken for the cause. */
+    sceKernelExitProcess(1);
+    for (;;)   /* (Vita3K returns from it and ends the process from its own thread) */
+        sceKernelDelayThread(1000000);
 #endif
     abort();
 }

@@ -10,6 +10,7 @@
 
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
+#include <psp2/io/stat.h>
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
 #else
 #include <time.h>
@@ -330,12 +331,14 @@ typedef struct {
 static BdQ bd_q[2][3];      /* [1]: fixed updates timed callback by callback, [0]: by queue run only */
 static int bd_fine;
 static int bd_cur;          /* the level of the queue running (pu_flush's) */
-/* par_run, by kind (0: PostUpdate's transforms, 1: Game::Update's render passes): calls, units, the
+/* par_run, by kind (0: PostUpdate's transforms, 1: Game::Update's render passes, 2: the tower's
+ * remapped things' world transforms, tower.c): calls, units, the
  * worker's units, total, the game thread's units, its wait; the worker's busy time, wake latency,
  * wakes too late for any unit */
 static int par_tag;
-static uint64_t bd_par_n[2], bd_par_units[2], bd_par_us[2], bd_par_mine[2], bd_par_wait[2];
-static volatile uint64_t bd_w_busy[2], bd_w_lat[2], bd_w_units[2], bd_w_wakes[2], bd_w_late[2];
+enum { PAR_KINDS = 3 };
+static uint64_t bd_par_n[PAR_KINDS], bd_par_units[PAR_KINDS], bd_par_us[PAR_KINDS], bd_par_mine[PAR_KINDS], bd_par_wait[PAR_KINDS];
+static volatile uint64_t bd_w_busy[PAR_KINDS], bd_w_lat[PAR_KINDS], bd_w_units[PAR_KINDS], bd_w_wakes[PAR_KINDS], bd_w_late[PAR_KINDS];
 static volatile uint64_t bd_par_t_sig;
 static uint64_t bd_render_us, bd_render_n, bd_render_nested;
 static int bd_in_update;
@@ -588,8 +591,8 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
         for (unsigned k = 0; k < sizeof hs / sizeof *hs; k++)
             bd_hreset(hs[k]);
     }
-    static const char *const kind[2] = { "PostUpdate transforms", "render passes" };
-    for (int k = 0; k < 2; k++)
+    static const char *const kind[PAR_KINDS] = { "PostUpdate transforms", "render passes", "tower remap transforms" };
+    for (int k = 0; k < PAR_KINDS; k++)
         if (bd_par_n[k])
             rt_log("[bd] par_run %s per frame: %.1f calls, %.1f units (worker %.1f); %.3f ms = game thread's units %.3f + waiting %.3f; "
                    "worker busy %.3f ms, wakes %.1f (%.1f too late), wake latency %.1f us\n",
@@ -607,7 +610,7 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
     memset(bd_cb, 0, sizeof bd_cb);
     bd_fix_us = bd_fix_n = bd_fix_stamps = bd_fix_fine = bd_fix_us_c = bd_fix_stamps_c = 0;
     memset(bd_q, 0, sizeof bd_q);
-    for (int k = 0; k < 2; k++)
+    for (int k = 0; k < PAR_KINDS; k++)
         bd_par_n[k] = bd_par_units[k] = bd_par_us[k] = bd_par_mine[k] = bd_par_wait[k] = bd_w_busy[k] = bd_w_lat[k] =
             bd_w_units[k] = bd_w_wakes[k] = bd_w_late[k] = 0;
     bd_render_us = bd_render_n = bd_render_nested = 0;
@@ -887,8 +890,36 @@ static void rate_frame(uint64_t update_us)
     sum_us = max_us = 0;
 }
 
+/* MINA_FREEZE=1 (a test: images compared with MINA_GXD_AB's MINA_GXD_TAG): while ux0:data/mina/freeze.txt is there (looked for
+ * every 30 updates), the game's time stands still: no fixed updates and Game::Update with dt 0, so
+ * each frame draws the same picture */
+volatile int g_frozen;
+static int freeze_poll(void)
+{
+    static int on = -1;
+    static uint32_t n;
+    if (on < 0)
+        on = getenv("MINA_FREEZE") != NULL;
+    if (!on)
+        return 0;
+    if (n++ % 30 == 0) {
+#if defined(__vita__)
+        SceIoStat st;
+        const int f = sceIoGetstat("ux0:data/mina/freeze.txt", &st) >= 0;
+#else
+        const int f = 0;
+#endif
+        if (f != g_frozen)
+            rt_log("[freeze] the game's time %s\n", f ? "stands still" : "runs again");
+        g_frozen = f;
+    }
+    return g_frozen;
+}
+
 void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 {
+    if (g_frozen)
+        return;
     {
         void ains_snapshot(int k);
         ains_snapshot(0);
@@ -948,6 +979,8 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 void f_9a0638_orig(Ctx *c);
 void nat__ZN4Game6UpdateEf(Ctx *c)
 {
+    if (freeze_poll())
+        c->v[0].f[0] = 0.0f;                    /* dt */
     gt_frame(c);
     GtMark gm;
     gt_in(c, &gm);
@@ -4156,6 +4189,13 @@ static void par_run(Ctx *c, ParFn fn, int n)
     g_par_active = 0;
 }
 
+/* par_run for the other files (tower.c): kind, PAR_KINDS' index (MINA_BREAKDOWN's lines) */
+void rt_par_run(Ctx *c, void (*fn)(Ctx *c, int i, int thr), int n, int kind)
+{
+    par_tag = kind;
+    par_run(c, fn, n);
+}
+
 /* MINA_BREAKDOWN: Game::Update's views by their rank (0: the biggest, taken first; 1; the others):
  * instructions (the icount app), those of the sort, objects of the pass, visible ones, which thread */
 static uint64_t rpu_r_ic[3], rpu_r_sort[3], rpu_r_objs[3], rpu_r_vis[3], rpu_r_n[3], rpu_r_gt[3];
@@ -4669,9 +4709,18 @@ static __attribute__((noinline)) int frame_steps(uint8_t *gm_, const uint64_t O,
     }
     return changed;
 }
+#ifdef MINA_PROBE
+int pr_live(void);
+void pr_seg(int k, const char *name, uint64_t d);
+static int uf_p = -1;
+#endif
 static void update_frame(Ctx *c)
 {
     CALLS(2);
+#ifdef MINA_PROBE
+    if (uf_p < 0)
+        uf_p = pr_live();
+#endif
     GM_BEGIN;
     const uint64_t O = c->x[0];
     float dt = c->v[0].f[0];
@@ -4711,8 +4760,20 @@ static void update_frame(Ctx *c)
     }
     if (changed && (uint32_t)c->x[1] & 0xff) {
         c->x[0] = O;
+#ifdef MINA_PROBE
+        if (uf_p > 0) {
+            const uint64_t i0 = v3k_icount();
+            f_d3d2c(c);
+            pr_seg(60, "UpdateFrame: its UpdateRenderFrame (a new frame)", v3k_icount() - i0 - 18);
+            return;
+        }
+#endif
         f_d3d2c(c);
     }
+#ifdef MINA_PROBE
+    if (uf_p > 0 && changed)
+        pr_seg(61, "UpdateFrame: frame changed, no render (w1 0)", 0);
+#endif
 }
 void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
 {
@@ -5720,6 +5781,8 @@ static inline int ptr_ok_heap_first(uint32_t a)
     return a - g_ok_lo[1] < g_ok_len[1] || a - g_ok_lo[0] < g_ok_len[0];
 }
 static void urf_body(Ctx *c);
+/* the last urf_body call that ended with its frame shown: the component and the frame */
+static uint32_t urf_shown_o, urf_shown_f;
 extern int g_ts_on;
 extern uint64_t g_ts[32];
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
@@ -5779,6 +5842,8 @@ static void urf_body(Ctx *c)
         const uint32_t F = frames + 0x58u * f;
         if (rt_ld32(GP(F + 0x40)) & 4) {
             if (rt_ld32(GP(O + 0x48)) == F && rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10))) {
+                urf_shown_o = O;
+                urf_shown_f = F;
                 static int urf_verify = -1;
                 if (__builtin_expect(urf_verify != 0, 0)) {
                     if (urf_verify < 0)
@@ -5793,6 +5858,8 @@ static void urf_body(Ctx *c)
             /* a new frame: natively too (runtime/src/anim.c) */
             if (anim_render_change(c, O, f)) {
                 CALLS(23);
+                urf_shown_o = O;
+                urf_shown_f = F;
                 return;
             }
         }
@@ -5811,14 +5878,20 @@ bad:
  * - the same, but moved, with every shape kept: the shapes moved and the bounds made again, 1;
  * - no anim (S+0x58 clear, ~2/3 of the calls in the tower climb): the position from the entity,
  *   the shapes moved (those flagged so) and the bounds made again, 1.
- * That decided from reads only; anything else (a new frame, a shape not kept yet: the property
- * lookups) runs the original untouched. The arithmetic in the original's order (fp-contract off).
- * MINA_NO_NATIVES=ShapesFast. MINA_VERIFY_SHAPES=1: each native return checked against the
- * original. MINA_SHAPES_STATS=1: the calls by case, and how many of each ran the original. */
+ * That decided from reads only; anything else with an anim (a new frame, animation, scale or
+ * rotation, a shape not kept yet) goes to shapes_slow: the shapes looked up again by name, also
+ * natively unless a shape must be allocated, freed or added to the list. The arithmetic in the
+ * original's order (fp-contract off). MINA_NO_NATIVES=ShapesFast (all of it) or ShapesSlow.
+ * MINA_VERIFY_SHAPES=1: each native return checked against the original (the shape, its list
+ * and its shapes' data). MINA_SHAPES_STATS=1: the calls by case, how many of each ran the
+ * original, and why the slow path did. */
 void f_987cac_orig(Ctx *c);
 static int shapes_fast(Ctx *c);
+static uint32_t shsl_bail[8], shsl_done;
+static uint32_t sh_dbg[6]; /* MINA_VERIFY_SHAPES: the last native return (path, same, stl, kind 0, fl 0, keep 0) */
 /* MINA_SHAPES_STATS=1: the calls by case (the order of shapes_fast's checks) */
 static uint32_t shst_r[16], shst_f[16], shst_tot;
+static int g_sh_old; /* MINA_SHAPES_STEP2_AB (below) */
 static int shapes_stats(Ctx *c)
 {
     GM_BEGIN;
@@ -5847,6 +5920,10 @@ static void shapes_stats_done(int k, int fast)
                "frame %u/%u scale %u/%u rot %u/%u same %u/%u\n", shst_tot, shst_r[0], shst_f[0], shst_r[1], shst_f[1],
                shst_r[2], shst_f[2], shst_r[3], shst_f[3], shst_r[4], shst_f[4], shst_r[5], shst_f[5], shst_r[6], shst_f[6],
                shst_r[7], shst_f[7], shst_r[8], shst_f[8], shst_r[9], shst_f[9]);
+    if ((shst_tot & 0x3fff) == 0)
+        rt_log("[shapes] the slow path natively %u; to the game's code: e254 %u, >32 shapes %u, list to grow %u, "
+               "to allocate %u, to free %u, null name %u, long name %u\n", shsl_done, shsl_bail[0], shsl_bail[1],
+               shsl_bail[2], shsl_bail[3], shsl_bail[4], shsl_bail[5], shsl_bail[6]);
 }
 void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
 {
@@ -5859,6 +5936,41 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
         if (stats < 0) {
             stats = getenv("MINA_SHAPES_STATS") != NULL;
             ab = getenv("MINA_SHAPES_AB") != NULL;
+        }
+        static int ab2 = -1;
+        if (ab2 < 0)
+            ab2 = getenv("MINA_SHAPES_STEP2_AB") != NULL;
+        if (ab2) {
+            /* MINA_SHAPES_STEP2_AB=1: the bounds' code before and after the step by turns, call by
+             * call, in guest instructions, by case (noA, the same frame moved: the two using it) */
+            static uint32_t k2, rnd = 12345;
+            static uint64_t ic2[2][16], n2[2][16];
+            const int cls = shapes_stats(c);
+            /* the arm by a pseudo-random bit: by turns, the same objects (called in the same order
+             * each frame) would always get the same arm */
+            rnd = rnd * 1103515245u + 12345u;
+            const int arm = (rnd >> 16) & 1;
+            k2++;
+            g_sh_old = arm;
+            const uint64_t i0 = v3k_icount();
+            const int fast = shapes_fast(c);
+            const uint64_t d = v3k_icount() - i0;
+            g_sh_old = 0;
+            if (!fast)
+                f_987cac_orig(c);
+            else
+                ic2[arm][cls] += d, n2[arm][cls]++;
+            if ((k2 & 0xffff) == 0) {
+                rt_log("[shapes-ab] noA: before %llu calls %.1f a call, after %llu calls %.1f a call; same: before %llu "
+                       "calls %.1f, after %llu calls %.1f\n", (unsigned long long)n2[1][2],
+                       n2[1][2] ? (double)ic2[1][2] / n2[1][2] : 0.0, (unsigned long long)n2[0][2],
+                       n2[0][2] ? (double)ic2[0][2] / n2[0][2] : 0.0, (unsigned long long)n2[1][9],
+                       n2[1][9] ? (double)ic2[1][9] / n2[1][9] : 0.0, (unsigned long long)n2[0][9],
+                       n2[0][9] ? (double)ic2[0][9] / n2[0][9] : 0.0);
+                memset(ic2, 0, sizeof ic2);
+                memset(n2, 0, sizeof n2);
+            }
+            return;
         }
         if (ab) {
             /* MINA_SHAPES_AB=1: the game's code and this by turns, call by call, each timed on
@@ -5899,35 +6011,79 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
      * shape (0x1a0 bytes), its kept shapes' data (0x18 bytes each) and the return */
     GM_BEGIN;
     static uint32_t checked, moved, bad;
-    static uint8_t s0[0x1a0], s1[0x1a0], d0[64][0x18], d1[64][0x18];
+    static uint8_t s0[0x1a0], s1[0x1a0], d0[64][0x18], d1[64][0x18], t0[64 * 32], t1[64 * 32];
     static uint32_t dp[64];
     const uint64_t S = c->x[0];
     memcpy(s0, GP(S), sizeof s0);
+    const uint64_t vA = lp(S + 0x58);
+    const uint32_t vfr = vA ? rt_ld32(GP(vA + 0x158)) : 0, van = vA ? rt_ld32(GP(vA + 0x17c)) : 0;
     uint32_t nd = 0;
+    const uint64_t tab0 = lp(S + 0x178), cnt0 = rt_ld64(GP(S + 0x180));
+    const uint32_t nt = cnt0 < 64 ? (uint32_t)cnt0 : 64;
+    memcpy(t0, GP(tab0), 32 * nt);
     {
-        const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178);
-        for (uint64_t i = 0; i < cnt && nd < 64; i++)
-            if ((dp[nd] = (uint32_t)rt_ld64(GP(tab + 32 * i + 8))))
+        for (uint64_t i = 0; i < cnt0 && nd < 64; i++)
+            if ((dp[nd] = (uint32_t)rt_ld64(GP(tab0 + 32 * i + 8))))
                 memcpy(d0[nd], GP(dp[nd]), 0x18), nd++;
     }
     const Ctx save = *c;
+    sh_dbg[0] = 0;
     if (!shapes_fast(c)) {
         f_987cac_orig(c);
         return;
     }
     const uint64_t mine = c->x[0];
-    memcpy(s1, GP(S), sizeof s1);
-    memcpy(GP(S), s0, sizeof s0);
-    for (uint32_t k = 0; k < nd; k++)
-        memcpy(d1[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), d0[k], 0x18);
+    /* everything the native wrote saved first, then restored (they overlap: a short list sits in
+     * the shape itself, its first 4 entries at +0xf8..+0x178, inside the 0x1a0 bytes saved).
+     * MINA_VERIFY_SHAPES_OLD_ORDER=1: the order used before 426cbdf (the list saved after the
+     * shape was restored), to show its false differences. */
+    static int old_order = -1;
+    if (old_order < 0)
+        old_order = getenv("MINA_VERIFY_SHAPES_OLD_ORDER") != NULL;
+    if (old_order) {
+        memcpy(s1, GP(S), sizeof s1);
+        memcpy(GP(S), s0, sizeof s0);
+        for (uint32_t k = 0; k < nd; k++)
+            memcpy(d1[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), d0[k], 0x18);
+        memcpy(t1, GP(tab0), 32 * nt);
+        memcpy(GP(tab0), t0, 32 * nt);
+    } else {
+        memcpy(s1, GP(S), sizeof s1);
+        for (uint32_t k = 0; k < nd; k++)
+            memcpy(d1[k], GP(dp[k]), 0x18);
+        memcpy(t1, GP(tab0), 32 * nt);
+        memcpy(GP(tab0), t0, 32 * nt);
+        for (uint32_t k = 0; k < nd; k++)
+            memcpy(GP(dp[k]), d0[k], 0x18);
+        memcpy(GP(S), s0, sizeof s0);
+    }
     *c = save;
     f_987cac_orig(c);
     checked++;
     moved += mine != 0;
+    static uint32_t inl;
+    inl += tab0 >= S && tab0 < S + 0x1a0;
     int dk = -1;
     for (uint32_t k = 0; k < nd && dk < 0; k++)
         if (memcmp(d1[k], GP(dp[k]), 0x18))
             dk = (int)k;
+    if (dk < 0 && (lp(S + 0x178) != tab0 || memcmp(t1, GP(tab0), 32 * nt)))
+        dk = 100; /* the list (types, data, flags) */
+    if (dk == 100 && bad < 10) {
+        uint32_t o = 0;
+        while (o < 32 * nt && t1[o] == ((uint8_t *)GP(tab0))[o]) o++;
+        o &= ~3u;
+        const uint64_t nm0 = save.x[1] ? rt_ld64(GP(save.x[1])) : 0;
+        if (o < 32 * nt)
+            rt_log("[verify]   list differs at +%#x: mine %08x, game %08x, before %08x; n %u, name 0 '%.40s', "
+                   "+0x198 %#x, +0x40 %u; the anim's frame %d then %d, animation %d then %d\n", o, rt_ld32(t1 + o),
+                   rt_ld32(GP(tab0 + o)), rt_ld32(t0 + o), (unsigned)save.x[2], nm0 ? (const char *)GP(nm0) : "",
+                   rt_ld32(s0 + 0x198), s0[0x40], (int)vfr, vA ? (int)rt_ld32(GP(vA + 0x158)) : 0, (int)van,
+                   vA ? (int)rt_ld32(GP(vA + 0x17c)) : 0);
+        rt_log("[verify]   S %#llx, list %#llx, shape 0 data %#x\n", (unsigned long long)S, (unsigned long long)tab0, nd ? dp[0] : 0);
+        rt_log("[verify]   mine by path %u (1 fast moved, 2 slow): same %u, b4 %u, kind %u, found by %u, keep %u; S+0x68 %d S+0xb0 %d\n",
+               sh_dbg[0], sh_dbg[1], sh_dbg[2], sh_dbg[3], sh_dbg[4], sh_dbg[5], (int)rt_ld32(s0 + 0x68), (int)rt_ld32(s0 + 0xb0));
+    }
     if ((memcmp(s1, GP(S), sizeof s1) || mine != c->x[0] || dk >= 0) && bad++ < 10) {
         unsigned i = 0;
         while (i < sizeof s1 && s1[i] == ((uint8_t *)GP(S))[i]) i++;
@@ -5951,9 +6107,57 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
         }
     }
     if ((checked & 0xfff) == 0)
-        rt_log("[verify] UpdateShapes: %u fast returns checked (%u moved), %u differ\n", checked, moved, bad);
+        rt_log("[verify] UpdateShapes: %u fast returns checked (%u moved, %u with the list inside the shape), %u differ\n",
+               checked, moved, inl, bad);
 }
 #define LB8(a) (*(uint8_t *)GP(a))
+/* One shape taken into the bounds (bc centre, bh half sizes), as the game's loop at 0x100988044 /
+ * 0x1009880a4: type 1 box (corner, size), 4 (centre, half sizes), 8 (centre, radius). */
+static inline __attribute__((always_inline)) void shapes_acc(uint8_t *gm_, uint64_t q, uint32_t ty, float bc[3], float bh[3])
+{
+    const float px = ldfp(q), py = ldfp(q + 4), pz = ldfp(q + 8);
+    float c0, c1, c2, h0, h1, h2;
+    if (ty == 1) {
+        const float z1 = pz + ldfp(q + 0x14);
+        const float zl = pz < z1 ? pz : z1, z0 = pz + 0.0f, zh = z0 < z1 ? z1 : z0;
+        const float dz = zh - zl;
+        const float x2 = px + ldfp(q + 0xc), y2 = py + ldfp(q + 0x10);
+        const float xl = x2 > px ? px : x2, yl = y2 > py ? py : y2;
+        const float x0 = px + 0.0f, y0 = py + 0.0f;
+        const float xh = x2 > x0 ? x2 : x0, yh = y2 > y0 ? y2 : y0;
+        h0 = (xh - xl) * 0.5f;
+        h1 = (yh - yl) * 0.5f;
+        h2 = dz * 0.5f;
+        c0 = xl + h0;
+        c1 = yl + h1;
+        c2 = zl + h2;
+    } else if (ty == 4) {
+        c0 = px, c1 = py, c2 = pz;
+        h0 = ldfp(q + 0xc), h1 = ldfp(q + 0x10), h2 = ldfp(q + 0x14);
+    } else {
+        c0 = px, c1 = py, c2 = pz;
+        h0 = h1 = h2 = ldfp(q + 0xc);
+    }
+    {
+        float lo = bc[2] - bh[2];
+        const float sl = c2 - h2;
+        lo = lo < sl ? lo : sl;
+        float hi = bc[2] + bh[2];
+        const float sh = h2 + c2;
+        hi = hi < sh ? sh : hi;
+        bh[2] = (hi - lo) * 0.5f;
+        bc[2] = lo + bh[2];
+    }
+    const float cc[2] = { c0, c1 }, hh[2] = { h0, h1 };
+    for (int k = 0; k < 2; k++) {
+        const float sl = cc[k] - hh[k], sh = hh[k] + cc[k];
+        float lo = bc[k] - bh[k], hi = bc[k] + bh[k];
+        lo = sl > lo ? lo : sl;
+        hi = sh > hi ? sh : hi;
+        bh[k] = (hi - lo) * 0.5f;
+        bc[k] = lo + bh[k];
+    }
+}
 /* The shapes' bounds made again, as the game's loop over the shapes (n of them) does when the
  * owner moved: each kept shape (+0x178, 32 bytes each, count +0x180; its data at +8, its type at
  * +0, its flags at +0x10) of type 1 (box: corner, size), 4 (centre, half sizes) or 8 (centre,
@@ -5962,6 +6166,42 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
  * shapes flagged 4 (and not 1) move. The caller has checked that no shape needs the game's code
  * (shapes_rebound_ok). The arithmetic in the game's order, its compares (NaN, -0) included. */
 static void shapes_rebound(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
+{
+    float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
+    bh[0] = bh[1] = bh[2] = hexf(0xfe7fffffu);
+    const float mx = ldfp(S + 0x84), my = ldfp(S + 0x88);
+    /* the shapes past the list's count are skipped: the loop stops at the smaller of the two */
+    const uint32_t tab = rt_ld32(GP(S + 0x178));
+    const uint64_t cnt = rt_ld64(GP(S + 0x180));
+    const uint32_t m = cnt < n ? (uint32_t)cnt : n;
+    for (uint32_t i = 0; i < m; i++) {
+        const uint32_t e = tab + 32u * i;
+        if (!(rt_ld32(GP(e + 8)) | rt_ld32(GP(e + 12))))
+            continue;
+        const uint32_t ty = rt_ld32(GP(e));
+        if (ty != 1 && ty != 4 && ty != 8)
+            continue;
+        const uint64_t q = lp(e + 8);
+        if (!noanim || !(rt_ld32(GP(e + 0x10)) & 1)) {
+            stfp(q, mx + ldfp(q));
+            stfp(q + 4, my + ldfp(q + 4));
+            rt_st32(GP(q + 8), 0);
+        }
+        shapes_acc(gm_, q, ty, bc, bh);
+    }
+    for (int k = 0; k < 3; k++) {
+        stfp(S + 0x14 + 4 * k, bc[k]);
+        stfp(S + 0x20 + 4 * k, bh[k]);
+    }
+}
+/* MINA_SHAPES_STEP2_AB=1: the code before the step (shapes_acc called, 64-bit loop) by turns
+ * with the current, call by call, in guest instructions (v3k_icount) */
+static int g_sh_old;
+static __attribute__((noinline)) void shapes_acc_old(uint8_t *gm_, uint64_t q, uint32_t ty, float bc[3], float bh[3])
+{
+    shapes_acc(gm_, q, ty, bc, bh);
+}
+static __attribute__((noinline)) void shapes_rebound_old(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
 {
     float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
     bh[0] = bh[1] = bh[2] = hexf(0xfe7fffffu);
@@ -5982,48 +6222,7 @@ static void shapes_rebound(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
             stfp(q + 4, my + ldfp(q + 4));
             rt_st32(GP(q + 8), 0);
         }
-        const float px = ldfp(q), py = ldfp(q + 4), pz = ldfp(q + 8);
-        float c0, c1, c2, h0, h1, h2;
-        if (ty == 1) {
-            const float z1 = pz + ldfp(q + 0x14);
-            const float zl = pz < z1 ? pz : z1, z0 = pz + 0.0f, zh = z0 < z1 ? z1 : z0;
-            const float dz = zh - zl;
-            const float x2 = px + ldfp(q + 0xc), y2 = py + ldfp(q + 0x10);
-            const float xl = x2 > px ? px : x2, yl = y2 > py ? py : y2;
-            const float x0 = px + 0.0f, y0 = py + 0.0f;
-            const float xh = x2 > x0 ? x2 : x0, yh = y2 > y0 ? y2 : y0;
-            h0 = (xh - xl) * 0.5f;
-            h1 = (yh - yl) * 0.5f;
-            h2 = dz * 0.5f;
-            c0 = xl + h0;
-            c1 = yl + h1;
-            c2 = zl + h2;
-        } else if (ty == 4) {
-            c0 = px, c1 = py, c2 = pz;
-            h0 = ldfp(q + 0xc), h1 = ldfp(q + 0x10), h2 = ldfp(q + 0x14);
-        } else {
-            c0 = px, c1 = py, c2 = pz;
-            h0 = h1 = h2 = ldfp(q + 0xc);
-        }
-        {
-            float lo = bc[2] - bh[2];
-            const float sl = c2 - h2;
-            lo = lo < sl ? lo : sl;
-            float hi = bc[2] + bh[2];
-            const float sh = h2 + c2;
-            hi = hi < sh ? sh : hi;
-            bh[2] = (hi - lo) * 0.5f;
-            bc[2] = lo + bh[2];
-        }
-        const float cc[2] = { c0, c1 }, hh[2] = { h0, h1 };
-        for (int k = 0; k < 2; k++) {
-            const float sl = cc[k] - hh[k], sh = hh[k] + cc[k];
-            float lo = bc[k] - bh[k], hi = bc[k] + bh[k];
-            lo = sl > lo ? lo : sl;
-            hi = sh > hi ? sh : hi;
-            bh[k] = (hi - lo) * 0.5f;
-            bc[k] = lo + bh[k];
-        }
+        shapes_acc_old(gm_, q, ty, bc, bh);
     }
     for (int k = 0; k < 3; k++) {
         stfp(S + 0x14 + 4 * k, bc[k]);
@@ -6041,10 +6240,12 @@ static int shapes_noanim(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt
         return 0;
     const uint32_t n = rt_ld32(GP(S + (LB8(S + 0xbe) ? 0x54 : 0x50)));
     {
-        const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
-        for (uint32_t i = 0; i < n && i < cnt; i++) {
-            const uint64_t e = tab + 32ull * i;
-            if (!rt_ld64(GP(e + 8)))
+        const uint32_t tab = rt_ld32(GP(S + 0x178));
+        const uint64_t cnt = rt_ld64(GP(S + 0x180));
+        const uint32_t m = cnt < n ? (uint32_t)cnt : n;
+        for (uint32_t i = 0; i < m; i++) {
+            const uint32_t e = tab + 32u * i;
+            if (!(rt_ld32(GP(e + 8)) | rt_ld32(GP(e + 12))))
                 continue;
             const uint32_t f = rt_ld32(GP(e + 0x10));
             if (!(f & 4) || ((f & 0x21) == 0x20))
@@ -6074,7 +6275,448 @@ static int shapes_noanim(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt
     stfp(S + 0x7c, y);
     stfp(S + 0x80, z);
     stfp(S + 0xac, z);
-    shapes_rebound(gm_, S, n, 1);
+    if (__builtin_expect(g_sh_old, 0))
+        shapes_rebound_old(gm_, S, n, 1);
+    else
+        shapes_rebound(gm_, S, n, 1);
+    rt_st64(GP(S + 0xc0), 0);
+    rt_st32(GP(S + 0xc8), 0);
+    c->x[0] = 1;
+    return 1;
+}
+/* ---- UpdateShapes with an anim, every case (the game's code from 0x100987d18 on) --------------
+ * A new frame, animation, scale or rotation, another anim, the flag at +0xbd, the flag 0x10 of
+ * +0xb4, or a shape not kept yet: the shapes looked up again by name in the anim's properties
+ * (GetProperty by hashlittle of the name, then of name "_floor", "_floorAdd" and "_ground", as the
+ * game builds them; the property tagged 0xf633fc51ca9e5de7), each one's box made from the
+ * property (offset +0x10, half sizes +0x18, angle +0x20) scaled by the anim's scale and its
+ * layer's (+0x10 +0xd0), the first one by +0xb8 too, and the global at 0x100e14e28; turned by the
+ * angle (and the anim's, with +0x40: the game's acosf) as a quaternion (the game's sincosf, the
+ * same code as its import); stored in the kept shape (+0x178) as type 4; the flags 8, 0x10, 0x800
+ * as the lookup found it (unless flagged 0x400), +0x44 cleared when the size changed; a shape no
+ * longer found forgotten. Then the bounds as the game makes them.
+ * All of it decided from reads first: a shape to allocate, to free or to add to the list (the
+ * game's allocator, its ycVector), the entity's flag +0x254 (a virtual call per shape), a name
+ * too long or null, or more than 32 shapes: the game's code instead. The arithmetic in the
+ * game's order, lane by lane where it used NEON (fp-contract off). */
+static uint32_t hash_little(const uint8_t *k, uint32_t length);
+void nat__ZNK21ycCutterAnimComponent11GetPropertyEjii(Ctx *c);
+void rt_sincosf(float x, float *s, float *co);
+/* MINA_SHAPES_STATS=1: what sent the slow path to the game's code (shsl_bail, above) */
+enum { SHB_E254, SHB_MANY, SHB_GROW, SHB_ALLOC, SHB_FREE, SHB_NONAME, SHB_LONG };
+#define SH_PROP_TAG 0xf633fc51ca9e5de7ull
+static uint64_t shapes_lookup(Ctx *c, uint8_t *gm_, uint64_t A, const char *s, uint32_t len)
+{
+    c->x[0] = A;
+    c->x[1] = hash_little((const uint8_t *)s, len);
+    c->x[2] = 0xffffffffu;
+    c->x[3] = 0xffffffffu;
+    nat__ZNK21ycCutterAnimComponent11GetPropertyEjii(c);
+    const uint64_t p = c->x[0];
+    return p && rt_ld64(GP(p)) == SH_PROP_TAG ? p : 0;
+}
+static inline void shapes_flag(uint8_t *gm_, uint64_t e, uint32_t f, int on)
+{
+    const uint32_t v = rt_ld32(GP(e + 0x10));
+    rt_st32(GP(e + 0x10), on ? v | f : v & ~f);
+}
+enum { SHK_NONE, SHK_OFFSET, SHK_CUSTOM, SHK_PROP, SHK_CLEAR };
+static int shapes_slow(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt)
+{
+    static int off = -1;
+    if (off < 0)
+        off = rt_native_off("ShapesSlow");
+    if (off)
+        return 0;
+    const uint64_t A64 = rt_ld64(GP(S + 0x58)), A = (uint32_t)A64;
+    const uint64_t E = lp(S + 0x38);
+    if (!E || LB8(E + 0x254)) {
+        shsl_bail[SHB_E254]++;
+        return 0;
+    }
+    uint32_t w20 = (st >> 3) & 2;
+    float s1 = ldfp(A + 0x25c), s2 = ldfp(A + 0x260);
+    const float s0 = ldfp(A + 0x264);
+    const uint64_t P = rt_ld64(GP(A + 0x200));
+    if (P) {
+        const uint64_t p = (uint32_t)P;
+        const float s3 = ldfp(p + 0x94) - ldfp(p + 0xa0);
+        const float d0 = ldfp(p + 0x98) - ldfp(p + 0xa4), d1 = ldfp(p + 0x9c) - ldfp(p + 0xa8);
+        s1 = s1 - s3;
+        s2 = s2 - d0;
+        s2 = s2 - d1;
+    }
+    const float s8 = s1 + ldfp(S + 0xd8);
+    const float s9 = s0 + 0.0f;
+    const float s10 = (s2 + ldfp(S + 0xdc)) + ldfp(S + 0xe0);
+    const float s12 = s8 - ldfp(S + 0x6c), s11 = s10 - ldfp(S + 0x70), m = s9 - ldfp(S + 0x74);
+    const int moved = !(s12 == 0.0f) || !(s11 == 0.0f);
+    int same = rt_ld64(GP(S + 0x60)) == A64 && !LB8(S + 0xbd) && rt_ld32(GP(S + 0x68)) == rt_ld32(GP(A + 0x17c)) &&
+               rt_ld32(GP(S + 0xb0)) == rt_ld32(GP(A + 0x158)) && ldfp(S + 0x9c) == ldfp(A + 0x190) &&
+               ldfp(S + 0xa0) == ldfp(A + 0x194) && ldfp(S + 0xa4) == ldfp(A + 0x198);
+    if (same && LB8(S + 0x40)) {
+        float r = acosf(ldfp(A + 0x18c));
+        r = r + r;
+        if (ldfp(A + 0x188) < 0.0f)
+            r = -r;
+        same = ldfp(S + 0xa8) == r;
+    }
+    uint32_t stl;
+    if (!same)
+        stl = 2;
+    else
+        stl = moved ? (w20 | 1) : w20;
+    const int loop = !same || stl != 0;
+    /* the shapes' plan, from reads only */
+    const uint32_t n = rt_ld32(GP(S + (LB8(S + 0xbe) ? 0x54 : 0x50)));
+    uint8_t kind[32], keep[32], fl[32];
+    uint64_t prop[32];
+    if (loop) {
+        if (n > 32) {
+            shsl_bail[SHB_MANY]++;
+            return 0;
+        }
+        const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178), names = c->x[1];
+        const uint32_t n50 = rt_ld32(GP(S + 0x50)), narg = (uint32_t)c->x[2];
+        /* +0x198 (the flags for shapes not kept yet, its 0x400 read by every shape) is read again
+         * by the game for each shape: were it a forgotten entry's flags it would change (it is not:
+         * the list sits at +0xf8 or on the heap; kept exact anyway) */
+        uint32_t f198 = rt_ld32(GP(S + 0x198));
+        const uint64_t sp0 = c->sp;
+        /* the lookups use c: the arguments kept for the game's code when it runs instead */
+        uint64_t sx[31];
+        V128 sv[8];
+        memcpy(sx, c->x, sizeof sx);
+        memcpy(sv, c->v, sizeof sv);
+        c->sp = sp0 - 0x230;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint64_t e = tab + 32ull * i;
+            const uint64_t ptr = i < cnt ? rt_ld64(GP(e + 8)) : 0;
+            const uint32_t f = i < cnt ? rt_ld32(GP(e + 0x10)) : 0;
+            prop[i] = 0;
+            keep[i] = 0;
+            fl[i] = 0;
+            if ((stl & 3) == 1 && ptr) {
+                kind[i] = SHK_OFFSET;
+                continue;
+            }
+            if (i < cnt && (f & 4)) {
+                kind[i] = SHK_CUSTOM;
+                continue;
+            }
+            if (i >= narg) {
+                kind[i] = SHK_NONE;
+                continue;
+            }
+            const uint64_t name = i < n50 ? rt_ld64(GP(names + 8ull * i)) : 0;
+            if (!name) {
+                shsl_bail[SHB_NONAME]++;
+                memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
+                return 0;
+            }
+            keep[i] = (ptr && (f & 0x400)) || (cnt >= i && (f198 & 0x400));
+            if (!keep[i] && i >= cnt) {
+                shsl_bail[SHB_GROW]++;
+                memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
+                return 0;
+            }
+            const char *nm = (const char *)GP(name);
+            const size_t L = strlen(nm);
+            if (L > 200) {
+                shsl_bail[SHB_LONG]++;
+                memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
+                return 0;
+            }
+            uint64_t pr = shapes_lookup(c, gm_, A64, nm, (uint32_t)L);
+            if (!pr) {
+                char b[216];
+                memcpy(b, nm, L);
+                memcpy(b + L, "_floorAdd", 9);
+                if ((pr = shapes_lookup(c, gm_, A64, b, (uint32_t)L + 6)))
+                    fl[i] = 1; /* flag 8 set */
+                else if ((pr = shapes_lookup(c, gm_, A64, b, (uint32_t)L + 9)))
+                    fl[i] = 2; /* flag 0x10 set */
+                else {
+                    memcpy(b + L, "_ground", 7);
+                    if ((pr = shapes_lookup(c, gm_, A64, b, (uint32_t)L + 7)))
+                        fl[i] = 4; /* flag 0x800 set */
+                }
+            }
+            if (pr) {
+                if (!ptr) {
+                    shsl_bail[SHB_ALLOC]++;
+                    memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
+                    return 0;
+                }
+                kind[i] = SHK_PROP;
+                prop[i] = pr;
+            } else {
+                if (ptr && (f & 2)) {
+                    shsl_bail[SHB_FREE]++;
+                    memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
+                    return 0;
+                }
+                kind[i] = SHK_CLEAR;
+                if (ptr && e + 0x10 == S + 0x198)
+                    f198 = 2;
+            }
+        }
+        memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
+    }
+    shsl_done++;
+    sh_dbg[0] = 2, sh_dbg[1] = same, sh_dbg[2] = stl, sh_dbg[3] = loop ? kind[0] : 99, sh_dbg[4] = loop ? fl[0] : 99, sh_dbg[5] = loop ? keep[0] : 99;
+    /* the game's code from here, its writes in its order */
+    stfp(S + 0x44, ldfp(S + 0x44) + dt);
+    stfp(S + 0x48, ldfp(S + 0x48) + dt);
+    rt_st32(GP(S + 0xb4), w20);
+    stfp(S + 0x90, s12);
+    stfp(S + 0x94, s11);
+    stfp(S + 0x98, m);
+    const uint64_t eb = rt_ld64(GP(E + 0xb0));
+    if (!same) {
+        rt_st64(GP(S + 0x60), A64);
+        rt_st32(GP(S + 0x68), rt_ld32(GP(A + 0x17c)));
+        rt_st32(GP(S + 0xb0), rt_ld32(GP(A + 0x158)));
+        if (moved) {
+            stfp(S + 0x6c, s8);
+            stfp(S + 0x70, s10);
+            stfp(S + 0x74, s9);
+        }
+        if (LB8(S + 0xbf)) {
+            const float lim = ldfp(S + 0xe4);
+            float a = s12 + (ldfp(S + 0xc0) + ldfp(S + 0xcc));
+            a = a > 0.0f ? a : -a;
+            int stop = a > lim;
+            if (!stop) {
+                float b = s11 + (ldfp(S + 0xc4) + ldfp(S + 0xd0));
+                b = b > 0.0f ? b : -b;
+                stop = !(b <= lim);
+            }
+            if (stop)
+                rt_st32(GP(S + 0x48), 0);
+        }
+        rt_st64(GP(S + 0x9c), rt_ld64(GP(A + 0x190)));
+        rt_st32(GP(S + 0xa4), rt_ld32(GP(A + 0x198)));
+        float r = acosf(ldfp(A + 0x18c));
+        r = r + r;
+        if (ldfp(A + 0x188) < 0.0f)
+            r = -r;
+        stfp(S + 0xa8, r);
+        rt_st32(GP(S + 0xb4), 2);
+        if (eb)
+            stfp(S + 0xac, (rt_ld64(GP(E + 0x1d0)) & 0x80000) ? 0.0f : ldfp(lp((uint32_t)eb + 0x10) + 0xe4));
+    } else {
+        if (moved) {
+            stfp(S + 0x6c, s8);
+            stfp(S + 0x70, s10);
+            stfp(S + 0x74, s9);
+            rt_st32(GP(S + 0xb4), stl);
+            if (eb)
+                stfp(S + 0xac, (rt_ld64(GP(E + 0x1d0)) & 0x80000) ? 0.0f : ldfp(lp((uint32_t)eb + 0x10) + 0xe4));
+        }
+        if (LB8(S + 0xbf)) {
+            const float lim = ldfp(S + 0xe4);
+            float a = s12 - (ldfp(S + 0xc0) + ldfp(S + 0xcc));
+            a = a > 0.0f ? a : -a;
+            int stop = a > lim;
+            if (!stop) {
+                float b = s11 - (ldfp(S + 0xc4) + ldfp(S + 0xd0));
+                b = b > 0.0f ? b : -b;
+                stop = !(b <= lim);
+            }
+            if (stop)
+                rt_st32(GP(S + 0x48), 0);
+        }
+        if (!stl) {
+            rt_st64(GP(S + 0xc0), 0);
+            rt_st32(GP(S + 0xc8), 0);
+            c->x[0] = 0;
+            return 1;
+        }
+    }
+    {
+        const float d0 = s8 - ldfp(S + 0x78), d1 = s10 - ldfp(S + 0x7c), d2 = s9 - ldfp(S + 0x80);
+        stfp(S + 0x84, d0);
+        stfp(S + 0x88, d1);
+        stfp(S + 0x8c, d2);
+        stfp(S + 0x78, s8);
+        stfp(S + 0x7c, s10);
+        stfp(S + 0x80, s9);
+    }
+    /* the shapes */
+    float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
+    bh[0] = bh[1] = bh[2] = hexf(0xfe7fffffu);
+    const float K = ldfp(0x1e14e28u); /* the game's global at 0x100e14e28 */
+    const int rotf = LB8(S + 0x40);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
+        const uint64_t e = tab + 32ull * i;
+        const uint64_t ptr = i < cnt ? rt_ld64(GP(e + 8)) : 0;
+        const uint64_t q = (uint32_t)ptr;
+        const uint32_t ty = i < cnt ? rt_ld32(GP(e)) : 0;
+        const int tyok = ty == 1 || ty == 4 || ty == 8;
+        switch (kind[i]) {
+        case SHK_OFFSET:
+            if (tyok) {
+                stfp(q, ldfp(S + 0x84) + ldfp(q));
+                stfp(q + 4, ldfp(S + 0x88) + ldfp(q + 4));
+                rt_st32(GP(q + 8), 0);
+            }
+            break;
+        case SHK_CUSTOM: {
+            const uint32_t f = rt_ld32(GP(e + 0x10));
+            if (!ptr || (f & 1))
+                break;
+            if (f & 0x20) {
+                if (tyok) {
+                    stfp(q, ldfp(A + 0x25c) + ldfp(q));
+                    stfp(q + 4, ldfp(A + 0x260) + ldfp(q + 4));
+                    rt_st32(GP(q + 8), 0);
+                }
+                shapes_flag(gm_, e, 0x20, 0);
+            } else if (tyok) {
+                stfp(q, ldfp(S + 0x84) + ldfp(q));
+                stfp(q + 4, ldfp(S + 0x88) + ldfp(q + 4));
+                rt_st32(GP(q + 8), 0);
+            }
+            break;
+        }
+        case SHK_CLEAR:
+            if (!keep[i]) {
+                shapes_flag(gm_, e, 8, 0);
+                shapes_flag(gm_, e, 0x10, 0);
+            }
+            if (ptr && !(rt_ld32(GP(e + 0x10)) & 4)) {
+                rt_st32(GP(e), 0);
+                rt_st64(GP(e + 8), 0);
+                rt_st32(GP(e + 0x10), 2);
+            }
+            break;
+        case SHK_PROP: {
+            if (!keep[i]) {
+                shapes_flag(gm_, e, 8, 0);
+                shapes_flag(gm_, e, 0x10, 0);
+            }
+            const uint64_t pr = (uint32_t)prop[i];
+            const uint64_t D = lp(A + 0x10);
+            float vx = ldfp(A + 0x190) * ldfp(D + 0xd0), vy = ldfp(A + 0x194) * ldfp(D + 0xd4);
+            if (i == 0) {
+                const float k = ldfp(S + 0xb8);
+                vx = vx * k;
+                vy = vy * k;
+            }
+            const float ox = ldfp(pr + 0x10), oy = ldfp(pr + 0x14), a0 = ldfp(pr + 0x20);
+            float ang = vx < 0.0f ? -a0 : a0;
+            if (rotf) {
+                float r = acosf(ldfp(A + 0x18c));
+                r = r + r;
+                if (ldfp(A + 0x188) < 0.0f)
+                    r = -r;
+                ang = ang + r;
+            }
+            float q0, q1, cw;
+            if (ang == 0.0f) {
+                q0 = 0.0f;
+                q1 = 0.0f;
+                cw = 1.0f;
+            } else {
+                float sn, cs;
+                rt_sincosf(ang * 0.5f, &sn, &cs);
+                q0 = sn;
+                q1 = sn * 0.0f;
+                cw = cs;
+            }
+            float px = vx * ox, py = vy * oy;
+            px = px * K;
+            py = py * K;
+            float hx = vx * ldfp(pr + 0x18), hy = vy * ldfp(pr + 0x1c);
+            hx = hx * K;
+            hy = hy * K;
+            hx = hx > 0.0f ? hx : -hx;
+            hy = hy > 0.0f ? hy : -hy;
+            float oa, ob0, ob1;
+            if (!rotf) {
+                oa = hx;
+                ob0 = hy;
+                ob1 = 0.0f;
+            } else {
+                /* 0x100988574..0x10098863c, lane by lane */
+                const float t3a = 0.0f * q1, t3b = hx * q1;
+                const float v4a = q0 * py;
+                const float v5a = px * q0;
+                const float v6a = px * q1, v6b = py * q1;
+                const float w6a = v6b - v6a;
+                const float u4a = t3a - v4a, u4b = v5a - t3a;
+                const float u5a = q0 * u4a, u5b = q1 * w6a;
+                const float u7a = q0 * u4b, u7b = u5b;
+                const float x5a = u5b - u7a, x5b = u5a - u7b;
+                float y4a = u4a * cw, y4b = u4b * cw;
+                y4a = y4a + x5a;
+                y4b = y4b + x5b;
+                y4a = y4a + y4a;
+                y4b = y4b + y4b;
+                px = px + y4a;
+                py = py + y4b;
+                const float m4a = q0 * hy, m4b = q1 * hy;
+                const float z4a = t3a - m4a, z4b = t3b - m4b;
+                (void)z4b;
+                const float z5a = q0 * hx, z5b = q1 * hy;
+                const float s6 = cw * z4a;
+                const float z3a = z5a - t3a, z3b = z5b - t3b;
+                const float r5a = q0 * z3a;
+                const float r7a = z3b * q1, r7b = z4a * q1;
+                const float k5a = r7a - r5a;
+                const float p0a = q0 * z4a, p0b = q1 * z3a;
+                const float o0a = p0a - r7a, o0b = p0b - r7b;
+                const float c1a = z3a * cw, c1b = z3b * cw;
+                const float s3 = s6 + k5a;
+                float g0a = c1a + o0a, g0b = c1b + o0b;
+                float sa = s3 + s3;
+                g0a = g0a + g0a;
+                g0b = g0b + g0b;
+                sa = hx + sa;
+                g0a = hy + g0a;
+                g0b = 0.0f + g0b;
+                oa = sa > 0.0f ? sa : -sa;
+                ob0 = g0a > 0.0f ? g0a : -g0a;
+                ob1 = g0b > 0.0f ? g0b : -g0b;
+            }
+            const float cx = px + ldfp(S + 0x78), cy = py + ldfp(S + 0x7c);
+            int w21;
+            if (ldfp(q + 0xc) == oa && ldfp(q + 0x10) == ob0)
+                w21 = !(ldfp(q + 0x14) == ob1);
+            else
+                w21 = 1;
+            stfp(q, cx);
+            stfp(q + 4, cy);
+            rt_st32(GP(q + 8), 0);
+            stfp(q + 0xc, oa);
+            stfp(q + 0x10, ob0);
+            stfp(q + 0x14, ob1);
+            if (!keep[i]) {
+                shapes_flag(gm_, e, 8, fl[i] == 1);
+                shapes_flag(gm_, e, 0x10, fl[i] == 2);
+                shapes_flag(gm_, e, 0x800, fl[i] == 4);
+            }
+            if (w21)
+                rt_st32(GP(S + 0x44), 0);
+            break;
+        }
+        default:
+            break;
+        }
+        /* taken into the bounds (the entry read again: a forgotten one is not) */
+        if (i < cnt) {
+            const uint64_t p2 = rt_ld64(GP(e + 8));
+            const uint32_t t2 = rt_ld32(GP(e));
+            if (p2 && (t2 == 1 || t2 == 4 || t2 == 8))
+                shapes_acc(gm_, (uint32_t)p2, t2, bc, bh);
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        stfp(S + 0x14 + 4 * k, bc[k]);
+        stfp(S + 0x20 + 4 * k, bh[k]);
+    }
     rt_st64(GP(S + 0xc0), 0);
     rt_st32(GP(S + 0xc8), 0);
     c->x[0] = 1;
@@ -6194,12 +6836,16 @@ static int shapes_fast(Ctx *c)
             stfp(S + 0x80, s9);
             stfp(S + 0x84, d0);
         }
-        shapes_rebound(gm_, S, n, 0);
+        sh_dbg[0] = 1;
+        if (__builtin_expect(g_sh_old, 0))
+            shapes_rebound_old(gm_, S, n, 0);
+        else
+            shapes_rebound(gm_, S, n, 0);
         c->x[0] = 1;
         return 1;
     }
 orig:
-    return 0;
+    return shapes_slow(c, gm_, S, st, dt);
 }
 
 /* ---- GameAnim::UpdateFacing: its early out natively ------------------------------------------
@@ -6242,6 +6888,62 @@ static inline void gameanim_xform(Ctx *c, uint8_t *gm_, uint64_t O)
     }
     rt_st32(GP(O + 0x1e4), f & ~0x20u);
 }
+/* GameAnim::Update's UpdateRenderFrame right after UpdateFrame's own (a new frame, ~2 in 3 calls in
+ * the climb): when that call ended with the frame shown (urf_shown_*: the same frame and texture,
+ * or a new one set up) and nothing ran since, the game's second call reads the same memory, finds
+ * the same frame (the indices and the anim's tables unchanged) and returns at its first test
+ * (frame +0x48 and texture +0x110 as shown, set up flag): it writes nothing. Those three tests
+ * here, from the frame found. Not with the tower's traces or MINA_VERIFY_URF.
+ * MINA_VERIFY_URF2=1: the game's way (the native's full call) every time, checked that it found
+ * the same frame and returned there. MINA_NO_NATIVES=RenderAgain. */
+static int ga_render_again(Ctx *c, uint8_t *gm_, uint32_t O)
+{
+    static int off = -1, verify = 0;
+    if (__builtin_expect(off < 0, 0)) {
+        off = rt_native_off("RenderAgain") || anim_verify_urf();
+        verify = getenv("MINA_VERIFY_URF2") != NULL;
+    }
+    if (urf_shown_o != O || off || g_tw_stub | g_tw_rec || g_tw_trace_on)
+        return 0;
+    const uint32_t F = urf_shown_f;
+    const int same = (rt_ld32(GP(F + 0x40)) & 4) && rt_ld32(GP(O + 0x48)) == F &&
+                     rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10));
+    if (verify) {
+        static uint32_t checked, bad;
+        urf_shown_o = 0;
+        const uint32_t c4 = g_calls[4];
+        c->x[0] = O;
+        nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(c);
+        const int ok = !same || (urf_shown_o == O && urf_shown_f == F && g_calls[4] == c4 + 1);
+        checked += same;
+        if (!ok && bad++ < 10)
+            rt_log("[verify] GameAnim's second UpdateRenderFrame: component %#x, frame %#x: the game's call did not return at its first test\n", O, F);
+        if (same && (checked & 0xffff) == 0)
+            rt_log("[verify] GameAnim's second UpdateRenderFrame: %u skips checked, %u differ\n", checked, bad);
+        return 1;
+    }
+    if (!same)
+        return 0;
+    CALLS(3);
+    CALLS(4);
+    c->x[0] = O;
+    return 1;
+}
+#ifdef MINA_PROBE
+/* MINA_PROBE=1: GameAnim::Update's parts in guest instructions (pr_seg; a counter read's 18 off) */
+int pr_live(void);
+void pr_seg(int k, const char *name, uint64_t d);
+static int ga_p = -1;
+#define GA_T(v) const uint64_t v = ga_p > 0 ? v3k_icount() : 0
+#define GA_S(k, name, a, b)                                                                       \
+    do {                                                                                          \
+        if (ga_p > 0)                                                                             \
+            pr_seg(k, name, (b) - (a) - 18);                                                      \
+    } while (0)
+#else
+#define GA_T(v)
+#define GA_S(k, name, a, b)
+#endif
 void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
     if (gameanim_uq_off < 0)
@@ -6250,32 +6952,83 @@ void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
         f_9a7af0_orig(c);
         return;
     }
+#ifdef MINA_PROBE
+    if (ga_p < 0)
+        ga_p = pr_live();
+#endif
+    GA_T(t0);
     GM_BEGIN;
     const uint64_t O = c->x[0];
     const float dt = ldfp(c->x[1] + 8) * ldfp(lp(O + 0x10) + 0x68);
     nat__ZN8GameAnim12UpdateFacingEv(c);
+    GA_T(t1);
+    GA_S(51, "GameAnim::Update: dt and UpdateFacing", t0, t1);
     if ((int32_t)rt_ld32(GP(O + 0x17c)) < 0) {
         rt_st32(GP(O + 0x124), 0);
+        GA_T(t2);
+        GA_S(52, "GameAnim::Update: no animation (+0x17c < 0)", t1, t2);
     } else {
+        urf_shown_o = 0;
         if (!*(uint8_t *)GP(O + 0x1c9)) {
             c->x[0] = O;
             c->x[1] = 1;
             c->v[0] = vset_f32(dt);
             nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(c);
         }
+        GA_T(t2);
         c->x[0] = O;
-        nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(c);
+#ifdef MINA_PROBE
+        /* MINA_GA_AB=1: every other call without the skip (55 below: 62), the same run */
+        static int ga_ab = -1;
+        static uint32_t ga_n;
+        if (ga_ab < 0)
+            ga_ab = getenv("MINA_GA_AB") != NULL;
+        const int plain = ga_ab && (ga_n++ & 1);
+        if (plain || !ga_render_again(c, gm_, (uint32_t)O))
+#else
+        if (!ga_render_again(c, gm_, (uint32_t)O))
+#endif
+            nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(c);
+        GA_T(t3);
         if (*(uint8_t *)GP(O + 0x1c9)) {
             c->x[0] = O;
             c->x[1] = 0;
             c->v[0] = vset_f32(dt);
             nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(c);
         }
+        GA_T(t4);
+        GA_S(53, "GameAnim::Update: UpdateFrame", t1, t2);
+#ifdef MINA_PROBE
+        if (plain)
+            GA_S(62, "GameAnim::Update: UpdateRenderFrame (no skip, A/B)", t2, t3);
+        else
+#endif
+            GA_S(54, "GameAnim::Update: UpdateRenderFrame", t2, t3);
+        GA_S(55, "GameAnim::Update: UpdateFrame after (+0x1c9)", t3, t4);
     }
-    if (rt_ld64(GP(O + 0x3d8)) || (rt_ld32(GP(O + 0x1e4)) & (1u << 26)))
+    GA_T(t5);
+    if (rt_ld64(GP(O + 0x3d8)) || (rt_ld32(GP(O + 0x1e4)) & (1u << 26))) {
+        GA_T(t6);
+        GA_S(56, "GameAnim::Update: no transform (+0x3d8 or bit 26)", t5, t6);
+        GA_S(59, "GameAnim::Update (all)", t0, t6);
         return;
+    }
+#ifdef MINA_PROBE
+    const int called = (rt_ld32(GP(O + 0x1e4)) & 0x20) ||
+                       ((rt_ld32(GP(O + 0x1e4)) & 0x10) && rt_ld32(GP(O + 0x1dc)) == 4);
+#endif
     gameanim_xform(c, gm_, O);
+#ifdef MINA_PROBE
+    GA_T(t7);
+    if (called)
+        GA_S(57, "GameAnim::Update: the transform (vtable +0x80)", t5, t7);
+    else
+        GA_S(58, "GameAnim::Update: the transform flags only", t5, t7);
+    GA_S(59, "GameAnim::Update (all)", t0, t7);
+#endif
 }
+#undef GA_T
+#undef GA_S
 void nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(Ctx *c)
 {
     if (gameanim_uq_off < 0)
@@ -6290,6 +7043,255 @@ void nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(Ctx *c)
     gameanim_xform(c, gm_, O);
 }
 
+/* ---- StateMachine::Update(float) ----------------------------------------------------------------
+ * ~400 calls a fixed update in the climb. T: +8 the implementor (vtable +0 InitState, +8 UpdateState,
+ * +0x10 ExitState), +0x10 "entering" byte, +0x14 state, +0x18 previous, +0x1c next, +0x20 "next set"
+ * byte, +0x24 time in state, +0x28 the previous time, +0x2c dt, +0x30 updates in state. The game's
+ * code, its branches and stores in its order: the transitions (exit, then init, until the state
+ * stays), the times, UpdateState, the transitions again. MINA_NO_NATIVES=StateMachine.
+ * MINA_VERIFY_SM=1: each call, from a copy of T (with its entering / next-set bytes and the -1 time
+ * in all 8 combinations, the implementor's calls made to the game's empty StateMachineImplementor
+ * functions or none), this one and the game's code, the copies compared; then this one for real. */
+void f_ad90ec_orig(Ctx *c);
+#ifdef MINA_PROBE
+void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));
+static int sm_prof = -1;
+static uint64_t sm_target;
+static void sm_vcall(Ctx *c) { rt_call(c, sm_target); }
+#define SM_CALL(slot)                                                                         \
+    do {                                                                                      \
+        static const GuestFunc *ic_;                                                          \
+        c->x[0] = impl;                                                                       \
+        if (sm_prof > 0) {                                                                    \
+            sm_target = rt_ld64(GP(lp(impl) + (slot)));                                       \
+            pr_probe(c, 49, "StateMachine: the implementor's calls", sm_vcall);               \
+        } else                                                                                \
+            RT_CALL_IC(c, rt_ld64(GP(lp(impl) + (slot))), ic_);                               \
+    } while (0)
+#else
+#define SM_CALL(slot)                                                                         \
+    do {                                                                                      \
+        static const GuestFunc *ic_;                                                          \
+        c->x[0] = impl;                                                                       \
+        RT_CALL_IC(c, rt_ld64(GP(lp(impl) + (slot))), ic_);                                   \
+    } while (0)
+#endif
+/* the next state taken: +0x14 <- +0x1c, +0x18 <- the old +0x14, the times (+0x24, +0x28) from the
+ * game's constant pair, the update count and the next-set byte cleared */
+static inline void sm_take(uint8_t *gm_, uint64_t T, uint64_t K)
+{
+    const uint32_t nx = rt_ld32(GP(T + 0x1c)), cur = rt_ld32(GP(T + 0x14));
+    rt_st32(GP(T + 0x14), nx);
+    rt_st32(GP(T + 0x18), cur);
+    rt_st64(GP(T + 0x24), K);
+    rt_st32(GP(T + 0x30), 0);
+    *(uint8_t *)GP(T + 0x20) = 0;
+}
+/* the game's transition loop: entering set: init; else exit then init; a next state set by either
+ * taken; again until the state is the one of the round before (s) */
+static __attribute__((noinline)) void sm_loop(Ctx *c, uint8_t *gm_, uint64_t T, uint32_t s, uint64_t K)
+{
+    for (;;) {
+        uint64_t impl;
+        if (!*(uint8_t *)GP(T + 0x10)) {
+            impl = lp(T + 8);
+            if (!impl) {
+                *(uint8_t *)GP(T + 0x10) = 0;
+                goto next;
+            }
+            SM_CALL(0x10);
+            if (*(uint8_t *)GP(T + 0x20))
+                sm_take(gm_, T, K);
+        }
+        impl = lp(T + 8);
+        *(uint8_t *)GP(T + 0x10) = 0;
+        if (impl) {
+            SM_CALL(0);
+            if (*(uint8_t *)GP(T + 0x20))
+                sm_take(gm_, T, K);
+        }
+    next: {
+        const uint32_t now = rt_ld32(GP(T + 0x14));
+        if (now == s)
+            return;
+        s = now;
+    }
+    }
+}
+static void sm_update(Ctx *c)
+{
+    GM_BEGIN;
+    const uint64_t T = c->x[0];
+    const float dt = c->v[0].f[0];
+    const uint64_t K = rt_ld64(G(0x1d4e2f8));     /* (the game's constant at 0x100d4e2f8) */
+    stfp(T + 0x2c, dt);
+    if (!*(uint8_t *)GP(T + 0x10)) {
+        /* TransitionNextStateNow */
+        if (*(uint8_t *)GP(T + 0x20)) {
+            const uint32_t s = rt_ld32(GP(T + 0x1c));
+            sm_take(gm_, T, K);
+            sm_loop(c, gm_, T, s, K);
+            stfp(T + 0x28, ldfp(T + 0x24));
+        }
+    } else {
+        rt_st32(GP(T + 0x18), 0xffffffffu);
+        if (*(uint8_t *)GP(T + 0x20)) {
+            const uint32_t s = rt_ld32(GP(T + 0x1c));
+            sm_take(gm_, T, K);
+            sm_loop(c, gm_, T, s, K);
+        } else if (ldfp(T + 0x28) == -1.0f) {
+            sm_loop(c, gm_, T, rt_ld32(GP(T + 0x14)), K);
+        }
+        *(uint8_t *)GP(T + 0x10) = 0;
+    }
+    const float was = ldfp(T + 0x24);
+    stfp(T + 0x28, was);
+    stfp(T + 0x24, was + dt);
+    rt_st32(GP(T + 0x30), rt_ld32(GP(T + 0x30)) + 1);
+    const uint64_t impl = lp(T + 8);
+    if (impl)
+        SM_CALL(8);
+    if (*(uint8_t *)GP(T + 0x20)) {
+        const uint32_t s = rt_ld32(GP(T + 0x1c));
+        sm_take(gm_, T, K);
+        sm_loop(c, gm_, T, s, K);
+    } else if (ldfp(T + 0x28) == -1.0f) {
+        sm_loop(c, gm_, T, rt_ld32(GP(T + 0x14)), K);
+    }
+}
+#undef SM_CALL
+static void sm_verify(Ctx *c)
+{
+    static uint32_t scr, checked, bad;
+    if (!scr) {
+        scr = gmalloc(0x200);
+        /* the implementor at scr + 0x100, its vtable at + 0x140: the game's empty functions */
+        rt_st64(G(scr + 0x100), scr + 0x140);
+        rt_st64(G(scr + 0x140), 0x012769c8u);     /* StateMachineImplementor::InitState */
+        rt_st64(G(scr + 0x148), 0x012769ccu);     /* StateMachineImplementor::UpdateState */
+        rt_st64(G(scr + 0x150), 0x011f17e8u);     /* StateMachineImplementor::ExitState */
+    }
+    const uint64_t T = c->x[0];
+    uint8_t t0[0x38], a[0x38];
+    memcpy(t0, G(T), sizeof t0);
+    for (int k = 0; k < 16; k++) {
+        uint8_t s[0x38];
+        memcpy(s, t0, sizeof s);
+        if (k & 1)
+            s[0x10] ^= 1;
+        if (k & 2)
+            s[0x20] ^= 1;
+        if (k & 4) {
+            const float m1 = -1.0f;
+            memcpy(s + 0x28, &m1, 4);
+        }
+        const uint64_t impl = (k & 8) ? 0 : scr + 0x100;
+        memcpy(s + 8, &impl, 8);
+        Ctx run = *c;
+        memcpy(G(scr), s, sizeof s);
+        run.x[0] = scr;
+        sm_update(&run);
+        memcpy(a, G(scr), sizeof a);
+        memcpy(G(scr), s, sizeof s);
+        run = *c;
+        run.x[0] = scr;
+        f_ad90ec_orig(&run);
+        if (memcmp(a, G(scr), sizeof a) != 0 && bad++ < 10) {
+            int i = 0;
+            while (a[i] == ((uint8_t *)G(scr))[i])
+                i++;
+            rt_log("[verify] StateMachine::Update differs at %#x (case %d)\n", i, k);
+        }
+        checked++;
+    }
+    if ((checked & 0x3fff) == 0)
+        rt_log("[verify] StateMachine::Update: %u cases checked, %u differ\n", checked, bad);
+    sm_update(c);
+}
+#ifdef MINA_PROBE
+/* MINA_SM_IC=1 (probe builds, Vita3K-icount): each call, from a copy of T with the implementor's
+ * calls made to the game's empty functions, this one and the game's code counted (same state,
+ * same run: the dispatcher's own cost), the copies compared; then the call as usual */
+static void sm_ic(Ctx *c)
+{
+    static uint32_t scr, n, bad;
+    static uint64_t mine, game;
+    if (!scr) {
+        scr = gmalloc(0x200);
+        rt_st64(G(scr + 0x100), scr + 0x140);
+        rt_st64(G(scr + 0x140), 0x012769c8u);
+        rt_st64(G(scr + 0x148), 0x012769ccu);
+        rt_st64(G(scr + 0x150), 0x011f17e8u);
+    }
+    uint8_t s[0x38], a[0x38];
+    memcpy(s, G(c->x[0]), sizeof s);
+    if (rt_ld64(G(c->x[0] + 8))) {
+        const uint64_t impl = scr + 0x100;
+        memcpy(s + 8, &impl, 8);
+    }
+    const int sp0 = sm_prof;
+    sm_prof = 0;
+    Ctx run = *c;
+    memcpy(G(scr), s, sizeof s);
+    run.x[0] = scr;
+    uint64_t i0 = v3k_icount();
+    sm_update(&run);
+    mine += v3k_icount() - i0 - 18;
+    memcpy(a, G(scr), sizeof a);
+    memcpy(G(scr), s, sizeof s);
+    run = *c;
+    run.x[0] = scr;
+    i0 = v3k_icount();
+    f_ad90ec_orig(&run);
+    game += v3k_icount() - i0 - 18;
+    sm_prof = sp0;
+    if (memcmp(a, G(scr), sizeof a))
+        bad++;
+    if (++n % 20000 == 0)
+        rt_log("[sm_ic] StateMachine::Update on the same state, the implementor's calls empty: %u calls, this one %.1f, the game's %.1f instructions a call; %u differ\n",
+               n, (double)mine / n, (double)game / n, bad);
+}
+#endif
+void nat__ZN12StateMachine6UpdateEf(Ctx *c)
+{
+    static int off = -1, verify = -1;
+    if (off < 0) {
+        off = rt_native_off("StateMachine");
+        verify = getenv("MINA_VERIFY_SM") != NULL;
+    }
+    if (off) {
+        f_ad90ec_orig(c);
+        return;
+    }
+    if (verify) {
+        sm_verify(c);
+        return;
+    }
+#ifdef MINA_PROBE
+    /* MINA_PROBE=1: this one's own instructions (its implementor's calls apart, 49);
+     * MINA_SM_AB=1 also every other call the game's code (50), both inclusive, in the same run */
+    if (sm_prof < 0)
+        sm_prof = getenv("MINA_PROBE") && v3k_icount_on();
+    if (sm_prof > 0) {
+        static int ic = -1;
+        if (ic < 0)
+            ic = getenv("MINA_SM_IC") != NULL;
+        if (ic)
+            sm_ic(c);
+        static int ab = -1;
+        static uint32_t n;
+        if (ab < 0)
+            ab = getenv("MINA_SM_AB") != NULL;
+        if (ab && (n++ & 1))
+            pr_probe(c, 50, "StateMachine::Update (the game's)", f_ad90ec_orig);
+        else
+            pr_probe(c, 10, "StateMachine::Update", sm_update);
+        return;
+    }
+#endif
+    sm_update(c);
+}
+
 /* ---- CombatCore::Update (ycUpdateQueueContext), ~240 a world update: the timers (+0x268..0x288
  * counted down while positive; the list at +0x108, count +0x1c8, entries dropped when done), then
  * its defense (+0xd8) and attack (+0xd0) shapes' UpdateShapes (natives first: a "nothing changed"
@@ -6299,6 +7301,115 @@ void f_981fc4_orig(Ctx *c);
 void f_982398(Ctx *c);          /* CombatCore::UpdateCoreDefenseData */
 void f_98245c(Ctx *c);          /* CombatCore::UpdateCoreAttackData */
 void f_982588(Ctx *c);          /* CombatCore::UpdateDamageDesc */
+/* CombatCore::UpdateDamageDesc (0x100982588) natively: the damage's direction (+0x1d8, +0x1dc of
+ * the core's +0xd0) turned to the side the owner (+0xf8) faces (its owner's +0x144 / +0x148, or
+ * its own +0x280 / +0x284 with flag 0x10 of +0x1e7 or no owner at +0x248) when +0x24e asks for
+ * it; then its position (+0x218..+0x220) = the entity's (+0xb0 +0x10 +0xdc, z +0xe4 plus +0x22c)
+ * or the owner's (+0x25c, z +0x22c + 0) plus the offset (+0x224). The game's compares (NaN) and
+ * order. MINA_NO_NATIVES=DamageDesc. MINA_VERIFY_DAMAGEDESC=1: each call checked against the
+ * game's (the 0x58 bytes from +0x1d8). */
+static inline uint64_t dd_facing(uint8_t *gm_, uint64_t F, uint32_t own_off, uint32_t self_off)
+{
+    const uint64_t q = rt_ld64(GP(F + 0x248));
+    if (q && !(LB8(F + 0x1e7) & 0x10))
+        return (uint32_t)q + own_off;
+    return F + self_off;
+}
+static void damage_desc(uint8_t *gm_, uint64_t O)
+{
+    uint64_t D = rt_ld64(GP(O + 0xd0));
+    if (!D)
+        return;
+    D = (uint32_t)D;
+    const uint64_t F0 = rt_ld64(GP(O + 0xf8));
+    if (F0 && LB8(O + 0x24e)) {
+        const uint64_t F = (uint32_t)F0;
+        const float x = ldfp(D + 0x1d8);
+        int neg = 0;
+        if (x < 0.0f && ldfp(dd_facing(gm_, F, 0x144, 0x280)) > 0.0f)
+            neg = 1;
+        else if (x > 0.0f && ldfp(dd_facing(gm_, F, 0x144, 0x280)) < 0.0f)
+            neg = 1;
+        int doy = 1;
+        if (neg) {
+            stfp(D + 0x1d8, -x);
+            doy = LB8(O + 0x24e) != 0;
+        }
+        if (doy) {
+            const uint64_t D2 = lp(O + 0xd0);
+            const float y = ldfp(D2 + 0x1dc);
+            const uint64_t F2 = lp(O + 0xf8);
+            if ((y < 0.0f && ldfp(dd_facing(gm_, F2, 0x148, 0x284)) > 0.0f) ||
+                (y > 0.0f && ldfp(dd_facing(gm_, F2, 0x148, 0x284)) < 0.0f))
+                stfp(D2 + 0x1dc, -y);
+        }
+    }
+    uint64_t p9, p10, Dp;
+    float s0;
+    const uint64_t X = rt_ld64(GP(O + 0xb0));
+    if (X) {
+        Dp = lp(O + 0xd0);
+        const uint64_t T = lp((uint32_t)X + 0x10);
+        p9 = T + 0xdc;
+        p10 = T + 0xe4;
+        s0 = ldfp(Dp + 0x22c);
+    } else {
+        const uint64_t F = rt_ld64(GP(O + 0xf8));
+        if (!F)
+            return;
+        Dp = lp(O + 0xd0);
+        p9 = (uint32_t)F + 0x25c;
+        p10 = Dp + 0x22c;
+        s0 = 0.0f;
+    }
+    const float ax = ldfp(p9), ay = ldfp(p9 + 4);
+    const float z = ldfp(p10) + s0;
+    const float bx = ldfp(Dp + 0x224), by = ldfp(Dp + 0x228);
+    stfp(Dp + 0x218, ax + bx);
+    stfp(Dp + 0x21c, ay + by);
+    stfp(Dp + 0x220, z);
+}
+static void core_damage_desc(Ctx *c, uint8_t *gm_, uint64_t O)
+{
+    static int off = -1, verify;
+    if (off < 0) {
+        off = rt_native_off("DamageDesc");
+        verify = getenv("MINA_VERIFY_DAMAGEDESC") != NULL;
+    }
+    if (off) {
+        c->x[0] = O;
+        f_982588(c);
+        return;
+    }
+    if (!verify) {
+        damage_desc(gm_, O);
+        c->x[0] = O; /* as the game's leaves it */
+        return;
+    }
+    static uint32_t checked, bad;
+    const uint64_t D = lp(O + 0xd0);
+    uint8_t b0[0x58], b1[0x58];
+    if (D)
+        memcpy(b0, GP(D + 0x1d8), sizeof b0);
+    damage_desc(gm_, O);
+    if (!D) {
+        c->x[0] = O;
+        f_982588(c);
+        return;
+    }
+    memcpy(b1, GP(D + 0x1d8), sizeof b1);
+    memcpy(GP(D + 0x1d8), b0, sizeof b0);
+    c->x[0] = O;
+    f_982588(c);
+    checked++;
+    if (memcmp(b1, GP(D + 0x1d8), sizeof b1) && bad++ < 10) {
+        unsigned i = 0;
+        while (b1[i] == ((uint8_t *)GP(D + 0x1d8))[i]) i++;
+        rt_log("[verify] UpdateDamageDesc differs at +%#x: %02x / %02x\n", 0x1d8 + i, b1[i], ((uint8_t *)GP(D + 0x1d8))[i]);
+    }
+    if ((checked & 0xffff) == 0)
+        rt_log("[verify] UpdateDamageDesc: %u checked, %u differ\n", checked, bad);
+}
 static int core_shape(Ctx *c, uint8_t *gm_, uint64_t O, uint32_t so, uint32_t names, uint32_t n, float dt)
 {
     const uint64_t sh = lp(O + so);
@@ -6452,8 +7563,7 @@ static void core_update(Ctx *c)
         CORE_IC(4);
     } else
         CORE_IC(3);
-    c->x[0] = O;
-    f_982588(c);
+    core_damage_desc(c, gm_, O);
     CORE_IC(5);
     if (g_core_ic)
         core_ic_log();
@@ -6732,6 +7842,10 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
 {
     pin_to_core(0, "game thread");
     {
+        void hle_set_thread(int k);
+        hle_set_thread(1);
+    }
+    {
         extern uint32_t g_game_tid;
         g_game_tid = c->thread_id;
     }
@@ -6762,6 +7876,10 @@ void f_1dfccc_orig(Ctx *c);
 void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
 {
     pin_to_core(1, "renderer");
+    {
+        void hle_set_thread(int k);
+        hle_set_thread(0);
+    }
     f_1dfccc_orig(c);
 }
 void f_d033c_orig(Ctx *c);
@@ -6809,7 +7927,8 @@ static uint64_t cmdlist_alloc(Ctx *c, uint64_t L);
 static int cutter_direct = 1;     /* the draw call made in the command list's entry (0: on the stack, then copied) */
 extern int g_rs_on;
 extern uint64_t g_rsz[16][2];
-#define RSZ(i, stmt) do { if (__builtin_expect(g_rs_on > 0, 0)) { const uint64_t z0_ = v3k_icount(); stmt; \
+/* (zones: MINA_RENDER_STATS=1; =2: the totals only, without the zones' own instructions) */
+#define RSZ(i, stmt) do { if (__builtin_expect(g_rs_on == 1, 0)) { const uint64_t z0_ = v3k_icount(); stmt; \
     g_rsz[i][0]++; g_rsz[i][1] += v3k_icount() - z0_; } else { stmt; } } while (0)
 static void cutter_render_(Ctx *c);
 static void cutter_render(Ctx *c) { RSZ(0, cutter_render_(c)); }
@@ -7101,13 +8220,43 @@ static void cmdlist_draw_call(Ctx *c)
 
 /* MINA_VERIFY_CUTTER: each sprite's draw call made by both, captured at
  * ycRenderCmdList::DrawCall (not drawn), compared (the struct but its constant
- * pointers, and the 0x100 bytes of constants), then the native's is drawn */
+ * pointers, and the 0x100 bytes of constants), then the native's is drawn.
+ * The constants are the next 0x100 bytes of the command list's memory, and
+ * neither writes all of them: 0x68..0x6f and 0x80..0xff never, 0x70..0x77 only
+ * with a second palette (O+0xe8) or a UV rect (O+0x98 < O+0x9c), 0x78..0x7f
+ * only with the rect (the game's code: the stores to x22+112..124 at d5cf8 and
+ * d5d18..d5d40). What is there is what an earlier frame left in that memory,
+ * different for the two runs (each takes its own 0x100 bytes): so before each
+ * run those bytes are filled with the same pattern, and all 0x100 compared
+ * (a run that makes a new block of memory first: not filled, those bytes left
+ * out). Before this, ~20% of sprites differed in 0x78..0x7f (constants byte
+ * 0x7e): the leftovers, not the native. Whether each draws (the list it draws
+ * to, 0: none) is compared too, and only a draw the native made is drawn: the
+ * list was left from the last sprite, and a sprite that draws nothing drew a
+ * zeroed draw call (the renderer then read through its null pointers: the
+ * invalid reads of MINA_VERIFY_CUTTER runs). */
 void f_1df70c_orig(Ctx *c);
 static int cutter_capture;           /* 1, 2: the call that DrawCall records */
 static uint8_t cutter_dc[2][0x220], cutter_k[2][0x100];
 static uint64_t cutter_list[2];
+/* MINA_VERIFY_TILE (TileLevelRenderObject::Render): the original's draw calls recorded, not added */
+static int tile_capture, tile_cap_n;
+static uint8_t tile_cap_dc[2][0x220], tile_cap_k[2][0x100];
+static uint64_t tile_cap_list[2];
 void nat__ZN15ycRenderCmdList8DrawCallEPK16ycRenderDrawCall(Ctx *c)
 {
+    if (tile_capture) {
+        if (tile_cap_n < 2) {
+            const int k = tile_cap_n;
+            memcpy(tile_cap_dc[k], G(c->x[1]), 0x220);
+            uint64_t kp;
+            memcpy(&kp, tile_cap_dc[k] + 0x58, 8);
+            memcpy(tile_cap_k[k], G(kp), 0x100);
+            tile_cap_list[k] = c->x[0];
+        }
+        tile_cap_n++;
+        return;
+    }
     if (cutter_capture) {
         const int k = cutter_capture - 1;
         memcpy(cutter_dc[k], G(c->x[1]), 0x220);
@@ -7119,6 +8268,20 @@ void nat__ZN15ycRenderCmdList8DrawCallEPK16ycRenderDrawCall(Ctx *c)
     }
     cmdlist_draw_call(c);
 }
+/* the constants' 0x100 bytes the next sprite will take, filled with a pattern;
+ * 0 when it will make a new block (as cutter_render decides) */
+static int cutter_prefill(void)
+{
+    GM_BEGIN;
+    const uint64_t cl = lp(0x6039f88), blk = lp(cl + 0x50);
+    if (!blk)
+        return 0;
+    const uint64_t cb = lp(blk + 8);
+    if (!(blk - cb + 0x80000 > 0xff))
+        return 0;
+    memset(GP(cb), 0xa5, 0x100);
+    return 1;
+}
 void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
 {
     static int verify = -1;
@@ -7128,13 +8291,17 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
         cutter_render(c);
         return;
     }
-    static uint32_t checked, bad;
+    static uint32_t checked, bad, unfilled;
     cutter_direct = 0;
     Ctx save = *c;
     memset(cutter_dc, 0, sizeof cutter_dc);
+    memset(cutter_list, 0, sizeof cutter_list);   /* (was left from the last sprite: one that draws
+                                                   * nothing then drew a zeroed draw call) */
+    const int pf0 = cutter_prefill();
     cutter_capture = 1;
     cutter_render(c);
     *c = save;
+    const int pf1 = cutter_prefill();
     cutter_capture = 2;
     f_d589c_orig(c);
     cutter_capture = 0;
@@ -7144,10 +8311,11 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
     memcpy(b, cutter_dc[1], sizeof b);
     memset(a + 0x50, 0, 16);         /* the constants' block and address */
     memset(b + 0x50, 0, 16);
-    memset(cutter_k[0] + 0x68, 0, 8);   /* written by neither (SetOnDrawCall writes 0x60..0x67) */
-    memset(cutter_k[1] + 0x68, 0, 8);
-    memset(cutter_k[0] + 0x80, 0, 0x80);
-    memset(cutter_k[1] + 0x80, 0, 0x80);
+    if (!pf0 || !pf1) {                    /* not filled: the bytes neither writes left out */
+        unfilled++;
+        memset(cutter_k[0] + 0x68, 0, 0x98);
+        memset(cutter_k[1] + 0x68, 0, 0x98);
+    }
     if ((memcmp(a, b, sizeof a) || memcmp(cutter_k[0], cutter_k[1], 0x100) || cutter_list[0] != cutter_list[1]) &&
         bad++ < 10) {
         int i = 0;
@@ -7160,8 +8328,9 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
                i < 0x220 ? a[i] : 0, i < 0x220 ? b[i] : 0, j);
     }
     if ((checked & 0x3ff) == 0)
-        rt_log("[verify] cutter render: %u checked, %u differ\n", checked, bad);
-    if (cutter_dc[0][0] || cutter_list[0]) {     /* the native's draw call, drawn */
+        rt_log("[verify] cutter render: %u checked, %u differ (%u with the constants not filled: 0x68..0xff "
+               "left out)\n", checked, bad, unfilled);
+    if (cutter_list[0]) {     /* the native's draw call, drawn (if it made one) */
         memcpy(G(save.sp - 0x2b0 + 0x40), cutter_dc[0], 0x220);
         c->x[0] = cutter_list[0];
         c->x[1] = save.sp - 0x2b0 + 0x40;
@@ -7334,8 +8503,9 @@ void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c)
     rt_st32(GP(D + 0x1bc), 0x80000100u);
     uint32_t w = rt_ld32(GP(P + 0x30));
     const uint64_t tab = lp(0x60210c0);
+    uint64_t g = 0;
     if (!(w & 0x80000000u) && tab) {
-        const uint64_t g = pal_group_tex(gm_, tab, w);
+        g = pal_group_tex(gm_, tab, w);
         rt_st32(GP(D + 0x118), 0x200);
         memcpy(GP(D + 0x120), &g, 8);
         rt_st32(GP(D + 0x1c0), 0x80000100u);
@@ -7344,7 +8514,11 @@ void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c)
     stfp(out, 1.0f / (float)rt_ld32(GP(t + 8)));
     if ((w & 0x80000000u) || !tab)
         return;
-    stfp(out + 4, 1.0f / (float)rt_ld32(GP(pal_group_tex(gm_, tab, w) + 8)));
+    /* (the game looks the group's texture up again: the same entry, w read again, the table
+     * and the entry not written in between: the draw call and the constants are elsewhere) */
+    if (w != rt_ld32(GP(P + 0x30)) || !g)
+        g = pal_group_tex(gm_, tab, w);
+    stfp(out + 4, 1.0f / (float)rt_ld32(GP(g + 8)));
 }
 
 /* ---- AnimTile::UpdateLayerProps ----------------------------------------------------------------
@@ -8015,6 +9189,10 @@ done:
 static void phys_overlap(Ctx *c, int dry) { phys_overlap_v(c, dry, 1); }
 static void phys_overlap_v0(Ctx *c, int dry) { phys_overlap_v(c, dry, 0); }
 
+#ifdef MINA_PROBE
+static void phys_overlap0(Ctx *c) { phys_overlap(c, 0); }
+void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));    /* (MINA_PROBE) */
+#endif
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
     if (phys_rec_on < 0)
@@ -8029,7 +9207,11 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         phys_ic(c, phys_overlap, phys_overlap_v0, 0);
         return;
     }
+#ifdef MINA_PROBE
+    pr_probe(c, 40, "PhysicsManager::Overlap", phys_overlap0);
+#else
     phys_overlap(c, 0);
+#endif
 }
 
 /* ---- PhysicsManager::Sweep ---------------------------------------------------------------------
@@ -8490,6 +9672,9 @@ static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), co
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, calls[w], bad[w]);
 }
 
+#ifdef MINA_PROBE
+static void phys_sweep0(Ctx *c) { phys_sweep(c, 0); }
+#endif
 void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQueryListenerj(Ctx *c)
 {
     if (phys_rec_on < 0)
@@ -8502,7 +9687,11 @@ void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQ
         if (phys_ic_on > 0)
             phys_ic(c, phys_sweep, phys_sweep_v0, 1);
         else
+#ifdef MINA_PROBE
+            pr_probe(c, 41, "PhysicsManager::Sweep", phys_sweep0);
+#else
             phys_sweep(c, 0);
+#endif
     }
 }
 
@@ -10754,6 +11943,46 @@ static void uqi_init(void)
     rt_log("[uqi] ycUpdateQueue::Update in guest instructions; one counter read: %llu instructions\n",
            (unsigned long long)k);
 }
+/* by callback (its address): calls and instructions, the queue runs inside it apart (uqi_child:
+ * the instructions of the queue runs nested in the call under way) */
+typedef struct { uint32_t fn, n; uint64_t ins, nest; } UqiFn;
+static UqiFn uqi_fn[1024];
+static uint64_t uqi_child;
+static void uqi_fn_note(uint32_t fn, uint64_t ins)
+{
+    uint32_t h = (fn >> 2) * 0x9e3779b1u >> 22;
+    while (uqi_fn[h].fn && uqi_fn[h].fn != fn)
+        h = (h + 1) & 1023;
+    UqiFn *e = &uqi_fn[h];
+    e->fn = fn;
+    e->n++;
+    e->ins += ins - uqi_child;
+    e->nest += uqi_child;
+}
+static int uqi_fn_cmp(const void *a, const void *b)
+{
+    const UqiFn *x = a, *y = b;
+    return x->ins < y->ins ? 1 : x->ins > y->ins ? -1 : 0;
+}
+static void uqi_fn_report(uint32_t fx)
+{
+    static UqiFn t[1024];
+    int n = 0;
+    uint64_t all = 0;
+    for (int i = 0; i < 1024; i++)
+        if (uqi_fn[i].fn) {
+            t[n++] = uqi_fn[i];
+            all += uqi_fn[i].ins;
+        }
+    qsort(t, n, sizeof *t, uqi_fn_cmp);
+    rt_log("[uqi] callbacks by their own instructions (queue runs inside apart), %d kinds, %.0f a fixed update in all\n", n,
+           (double)all / fx);
+    for (int i = 0; i < n && i < 30; i++)
+        rt_log("[uqi]   fn %#010x (game %#llx) %7.1f calls %9.0f instr a fixed update (%.0f a call)%s%.0f\n", t[i].fn,
+               (unsigned long long)t[i].fn + 0xff000000ull, (double)t[i].n / fx, (double)t[i].ins / fx,
+               (double)t[i].ins / t[i].n, t[i].nest ? ", queues inside " : "", t[i].nest ? (double)t[i].nest / fx : 0.0);
+    memset(uqi_fn, 0, sizeof uqi_fn);
+}
 static void uqi_report(void)
 {
     const uint32_t fx = g_fixed_mono - uqi_fixed0;
@@ -10776,6 +12005,7 @@ static void uqi_report(void)
     memset(uqi_seg, 0, sizeof uqi_seg);
     memset(uqi_n, 0, sizeof uqi_n);
     memset(uqi_cb, 0, sizeof uqi_cb);
+    uqi_fn_report(fx);
     uqi_runs = uqi_pages = uqi_icmiss = 0;
     uqi_fixed0 = g_fixed_mono;
     uqi_frame0 = g_frames_mono;
@@ -10787,6 +12017,7 @@ static void uqi_report(void)
             const uint64_t n_ = v3k_icount();               \
             uqi_seg[k] += n_ - ilast - uqi_k;               \
             ilast = n_;                                     \
+            uqi_child = 0;                                  \
         }                                                   \
     } while (0)
 #define UQI_CB(k)                                           \
@@ -10794,6 +12025,7 @@ static void uqi_report(void)
         if (iq) {                                           \
             const uint64_t n_ = v3k_icount();               \
             uqi_cb[k] += n_ - ilast - uqi_k;                \
+            uqi_fn_note((uint32_t)fn, n_ - ilast - uqi_k);  \
             ilast = n_;                                     \
         }                                                   \
     } while (0)
@@ -11105,6 +12337,7 @@ static void uq_update(Ctx *c)
     const int iq = uqi_on && !on;
     uint64_t ilast = iq ? v3k_icount() : 0;
     int icat = UQI_SETUP;
+    const uint64_t irun0 = ilast, ich0 = uqi_child;
     if (iq && g_frames_mono - uqi_frame0 >= 100)
         uqi_report();
     if (iq)
@@ -11364,6 +12597,8 @@ static void uq_update(Ctx *c)
     f_1e5e34(c);
     c->sp = saved_sp;
     UQI_MARK(icat);
+    if (iq)
+        uqi_child = ich0 + (ilast - irun0) + uqi_k;     /* (this run, for the call it is in) */
     if (bdt) {
         const uint64_t t = bd_now();
         bq->tail_us += t - ttail;
@@ -11511,7 +12746,7 @@ void nat__ZN4Game6RenderEv(Ctx *c)
     extern int g_rs_on;
     if (__builtin_expect(g_rs_on != 0, 0)) {
         if (g_rs_on < 0)
-            g_rs_on = getenv("MINA_RENDER_STATS") != NULL;
+            g_rs_on = !getenv("MINA_RENDER_STATS") ? 0 : strcmp(getenv("MINA_RENDER_STATS"), "2") ? 1 : 2;
         if (g_rs_on > 0) {
             void rs_frame(uint64_t ins);
             extern uint64_t g_rs_start, g_rs_last;
@@ -11552,9 +12787,14 @@ void f_1b5b10(Ctx *c);
 void f_1df70c(Ctx *c);
 void f_701d88_orig(Ctx *c);
 static inline uint32_t rol32(uint32_t v, int r) { return v << r | v >> (32 - r); }
-void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
+/* MINA_RENDER_STATS: the parts of a call between marks (zones 11..15) */
+#define TZ_MARK(i) do { if (__builtin_expect(g_rs_on == 1, 0)) { const uint64_t u_ = v3k_icount(); g_rsz[i][0]++; \
+    g_rsz[i][1] += u_ - tz_; tz_ = v3k_icount(); } } while (0)
+#define TZ_SKIP() do { if (__builtin_expect(g_rs_on == 1, 0)) tz_ = v3k_icount(); } while (0)
+static void tile_render_old(Ctx *c)
 {
     GM_BEGIN;
+    uint64_t tz_ = g_rs_on == 1 ? v3k_icount() : 0;
     const uint64_t O = c->x[0], T = c->x[1] + 0xb0;
     if (!L8(O + 0xb4))
         return;
@@ -11565,7 +12805,9 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     }
     const uint64_t list = L64(c->x[1] + 0x10);
     const uint64_t saved_sp = c->sp, D = saved_sp - 0x270;
+    TZ_MARK(11);
     RSZ(8, copy_dc(GP(D), GP(T)));             /* NEON (memcpy: the library's, a call and a loop) */
+    TZ_SKIP();
     /* the pipeline */
     {
         const uint64_t pal = L64(O + 0x98);
@@ -11609,6 +12851,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         const uint64_t pipe = L64(0x5ea1670 + 8 * (uint64_t)pi);
         memcpy(GP(D), &pipe, 8);
     }
+    TZ_MARK(12);
     /* 256 bytes of constants */
     uint64_t al = L64(0x6039f88), blk = L64(al + 0x50), cur;
     if (blk && (blk - L64(blk + 8)) + 0x80000 > 0xff) {
@@ -11641,6 +12884,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         memcpy(GP(D + 0x58), &cur, 8);
         memcpy(GP(D + 0x60), GP(0x1d4e160), 8);
     }
+    TZ_MARK(13);
     {
         float *k = GP(cur);
         memcpy(k, GP(L64(O + 8)), 64);
@@ -11659,11 +12903,13 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
             k[31] = c8 > cc ? c8 : cc;
         }
     }
+    TZ_MARK(14);
     c->x[0] = L64(O + 0x98);
     c->x[1] = D;
     c->x[2] = cur + 0x60;
     c->sp = D;
     RSZ(9, f_1b5b10(c));
+    TZ_SKIP();
     uint8_t *d = GP(D);
     d[0x1e9] = 0;
     {
@@ -11707,9 +12953,292 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         c->x[0] = list;
         c->x[1] = D;
         c->sp = D;
+        TZ_MARK(15);
         RSZ(10, f_1df70c(c));
+        TZ_SKIP();
     }
+    TZ_MARK(15);
     c->sp = saved_sp;
+}
+
+/* The same in fewer instructions (MINA_NO_TILE_FAST=1: tile_render_old above). The draw call is
+ * made in the command list's entry (cmdlist_alloc, as ycRenderCmdList::DrawCall makes it, at the
+ * point the game's DrawCall would: after the constants' memory) instead of on the stack and then
+ * copied. An object with a second index range (+0xe0: none in the climb nor in 21 levels of warp
+ * tours, MINA_VERIFY_TILE's count) goes to tile_render_old, the native verified before. The pipeline's
+ * hash of the key (a function of the key alone, 32 keys) from a table; the probing as the game's.
+ * The matrix copied with NEON. The snap's floorf inline (exact: |x| < 2^23 by truncation and a step down, else the library's;
+ * a zero as it is), the colours' / 255 from a table of (float)i / 255.0f. SetOnDrawCall native
+ * directly. MINA_VERIFY_TILE=1: each call made by both (this one, then the original with its
+ * draw calls recorded at DrawCall, not added), the draw calls (but their constants' block and
+ * address) and the constants compared; the native's stay in the list. */
+static uint32_t tile_hash[32];
+static float tile_inv255[256];
+static int tile_tabs;
+static inline float floor_exact(float x)
+{
+    if (!(fabsf(x) < 8388608.0f) || x == 0.0f)
+        return floorf(x);
+    float t = (float)(int32_t)x;
+    if (t > x)
+        t -= 1.0f;
+    return t;
+}
+void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c);
+static int tile_render_fast(Ctx *c, uint64_t ent[2])
+{
+    GM_BEGIN;
+    uint64_t tz_ = g_rs_on == 1 ? v3k_icount() : 0;
+    const uint64_t O = c->x[0], T = c->x[1] + 0xb0;
+    if (!L8(O + 0xb4))
+        return 0;
+    {
+        const uint64_t s = L64(O + 0x28);
+        if (ldfp(s + 0xc) < 0.0f || ldfp(s + 0x10) < 0.0f || ldfp(s + 0x14) < 0.0f)
+            return 0;
+    }
+    if (*(uint16_t *)GP(O + 0xd8) && *(uint16_t *)GP(O + 0xe8)) {    /* two index ranges (nothing written yet) */
+        tile_render_old(c);
+        return -1;
+    }
+    if (__builtin_expect(!tile_tabs, 0)) {
+        for (uint32_t key = 0; key < 32; key++) {
+            uint32_t a = 0xdeadc42cu, b = 0x8ef4c855u;
+            uint32_t w11 = ((key + a) ^ b) + 0x59bd5389u;
+            uint32_t w9 = w11 ^ a;
+            uint32_t w12 = w9 - rol32(w11, 25);
+            uint32_t w10 = (w12 ^ b) - rol32(w12, 16);
+            w11 = (w10 ^ w11) - rol32(w10, 4);
+            w12 = w11 ^ w12;
+            w11 = w12 - rol32(w11, 14);
+            tile_hash[key] = (w11 ^ w10) - (w11 >> 8);
+        }
+        for (int i = 0; i < 256; i++)
+            tile_inv255[i] = (float)i / 255.0f;
+        tile_tabs = 1;
+    }
+    const uint64_t list = L64(c->x[1] + 0x10);
+    const uint64_t saved_sp = c->sp, D0 = saved_sp - 0x270;
+    TZ_MARK(11);
+    /* the pipeline (reads only: before anything is written) */
+    uint64_t pipe;
+    {
+        const uint64_t pal = L64(O + 0x98);
+        const int lt = L64(0x60210c0) == 0 || (int32_t)L32(pal + 0x30) < 0;
+        uint32_t key = lt ? 8 : 0x18;
+        if (!(L32(O + 0xb0) == 0xffffffffu))
+            key |= 1;
+        if (ldfp(O + 0xc0) < ldfp(O + 0xc4))
+            key |= ldfp(O + 0xc8) > ldfp(O + 0xcc) ? 4 : 2;
+        const uint64_t tab = L64(0x60204b0);
+        uint32_t h = tile_hash[key];
+        int probes = 0;
+        while (L32(tab + (uint64_t)(h & 0xff) * 8) != key) {
+            h++;
+            if (++probes >= 256) {
+                c->x[0] = O;
+                c->x[1] = T - 0xb0;
+                tile_render_old(c);    /* (it logs the key and runs the original) */
+                return 0;
+            }
+        }
+        pipe = L64(0x5ea1670 + 8 * (uint64_t)L32(tab + (uint64_t)(h & 0xff) * 8 + 4));
+    }
+    TZ_MARK(12);
+    /* 256 bytes of constants */
+    uint64_t al = L64(0x6039f88), blk = L64(al + 0x50), cur;
+    if (blk && (blk - L64(blk + 8)) + 0x80000 > 0xff) {
+        cur = L64(blk + 8);
+    } else {
+        const uint64_t heap = L64(0x6039f60);
+        c->x[0] = heap;
+        c->x[1] = 0x80000;
+        c->x[2] = 0x100;
+        c->x[3] = 0;
+        c->x[4] = 0;
+        c->x[5] = 0;
+        c->sp = D0;
+        rt_call(c, L64(L64(heap)));
+        blk = c->x[0];
+        const uint64_t z = 0, end = blk + 0x100;
+        memcpy(GP(blk), &z, 8);
+        memcpy(GP(blk + 8), &end, 8);
+        memcpy(GP(blk + 0x10), &z, 8);
+        const uint64_t tail = L64(al + 0x50);
+        memcpy(GP(tail ? tail : al + 0x48), &blk, 8);
+        memcpy(GP(al + 0x50), &blk, 8);
+        cur = L64(blk + 8);
+        al = L64(0x6039f88);
+    }
+    const uint64_t nx = cur + 0x100, blk2 = L64(al + 0x50);
+    memcpy(GP(blk + 8), &nx, 8);
+    /* the draw call's place: the list's entry when there is a draw */
+    const uint16_t cnt0 = *(uint16_t *)GP(O + 0xd8);
+    uint64_t D = D0, e = 0;
+    c->sp = D0;
+    if (cnt0) {
+        e = cmdlist_alloc(c, list);
+        memcpy(GP(e), GP(0x1d4e3b8), 8);
+        D = e + 8;
+    }
+    TZ_MARK(13);
+    RSZ(8, copy_dc(GP(D), GP(T)));
+    TZ_SKIP();
+    uint8_t *d = GP(D);
+    memcpy(d, &pipe, 8);
+    memcpy(d + 0x50, &blk2, 8);
+    memcpy(d + 0x58, &cur, 8);
+    memcpy(d + 0x60, GP(0x1d4e160), 8);
+    {
+        float *k = GP(cur);
+        put_mat(k, GP(L64(O + 8)));      /* (NEON, the bytes as they are; memcpy: a word loop) */
+        const float s0 = ldfp(0x6039f5c), s1 = ldfp(0x6039f58);
+        k[12] = floor_exact(k[12] * s0 + 0.5f) * s1;
+        k[13] = floor_exact(k[13] * s0 + 0.5f) * s1;
+        const uint8_t *col = GP(O + 0xb0);
+        for (int i = 0; i < 4; i++)
+            k[16 + i] = tile_inv255[col[i]];
+        memset(&k[20], 0, 16);
+        const float c0 = ldfp(O + 0xc0), c4 = ldfp(O + 0xc4);
+        if (c0 < c4) {
+            k[28] = c0;
+            k[29] = c4;
+            const float c8 = ldfp(O + 0xc8), cc = ldfp(O + 0xcc);
+            k[30] = c8 < cc ? c8 : cc;
+            k[31] = c8 > cc ? c8 : cc;
+        }
+    }
+    TZ_MARK(14);
+    c->x[0] = L64(O + 0x98);
+    c->x[1] = D;
+    c->x[2] = cur + 0x60;
+    c->sp = D0;
+    RSZ(9, nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(c));
+    TZ_SKIP();
+    d = GP(D);
+    d[0x1e9] = 0;
+    {
+        const uint64_t z = 0, a8 = L64(0x603a548), a9 = L64(O + 0xa8), a28 = L64(0x604dc38);
+        memcpy(d + 0x18, &z, 8);
+        memcpy(d + 0x20, &a8, 8);
+        memcpy(d + 0x8, &a9, 8);
+        memcpy(d + 0x10, &z, 8);
+        memcpy(d + 0x28, &a28, 8);
+    }
+    const uint8_t stencil = L8(O + 0xbc);
+    if (stencil) {
+        const uint16_t two = 2, ff = 0xffff;
+        d[0x206] = 1;
+        memcpy(d + 0x1fe, &two, 2);
+        memcpy(d + 0x202, &two, 2);
+        memcpy(d + 0x1f9, &ff, 2);
+        d[0x1fb] = stencil;
+    }
+    int n = 0;
+    {   /* the first index range (the second's count is 0 here: no more draws) */
+        const uint64_t base = O + 0xd0;
+        const uint32_t cnt = *(uint16_t *)GP(base + 8);
+        if (!cnt)
+            goto done;
+        d = GP(D);
+        const uint32_t w200 = 0x200, one = 1, first = *(uint16_t *)GP(base + 0xa);
+        const uint64_t idxbuf = L64(base);
+        const uint16_t h1 = 1;
+        memcpy(d + 0xf8, &w200, 4);
+        memcpy(d + 0x100, &idxbuf, 8);
+        d[0x1b8] = L8(O + 0xbd) ^ 1;
+        memcpy(d + 0x1b9, &h1, 2);
+        d[0x1bb] = 0x80;
+        memcpy(d + 0x210, &first, 4);
+        memcpy(d + 0x214, &cnt, 4);
+        memcpy(d + 0x218, &one, 4);
+        uint32_t fl;
+        memcpy(&fl, d + 0x21c, 4);
+        fl |= 1;
+        memcpy(d + 0x21c, &fl, 4);
+        if (ent)
+            ent[n] = e;
+        n++;
+    }
+done:
+    TZ_MARK(15);
+    c->sp = saved_sp;
+    return n;
+}
+void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
+{
+    static int mode = -1;
+    if (__builtin_expect(mode < 0, 0)) {
+        mode = getenv("MINA_NO_TILE_FAST") ? 0 : getenv("MINA_VERIFY_TILE") ? 2 : 1;
+        rt_log("[tile] TileLevelRenderObject::Render: %s\n", mode == 0 ? "as before" : mode == 2 ? "in the list's entries (verified)" : "in the list's entries");
+    }
+    if (mode == 1) {
+        tile_render_fast(c, NULL);
+        return;
+    }
+    if (mode == 0) {
+        tile_render_old(c);
+        return;
+    }
+    GM_BEGIN;
+    static uint32_t checked, draws, bad;
+    const Ctx save = *c;
+    const uint64_t list = L64(c->x[1] + 0x10), O = c->x[0];
+    uint64_t ent[2] = { 0, 0 };
+    static uint32_t fell;
+    const int n = tile_render_fast(c, ent);
+    if (n < 0) {      /* (two index ranges: the previous native ran) */
+        if (!fell++)
+            rt_log("[verify] tile render: an object with two index ranges (%#llx): the previous native\n", (unsigned long long)O);
+        return;
+    }
+    uint8_t mine[2][0x220], mk[2][0x100];
+    for (int i = 0; i < n && i < 2; i++) {
+        memcpy(mine[i], GP(ent[i] + 8), 0x220);
+        uint64_t kp;
+        memcpy(&kp, mine[i] + 0x58, 8);
+        memcpy(mk[i], GP(kp), 0x100);
+    }
+    const Ctx after = *c;
+    *c = save;
+    tile_capture = 1;
+    tile_cap_n = 0;
+    f_701d88_orig(c);
+    tile_capture = 0;
+    *c = after;
+    checked++;
+    draws += (uint32_t)n;
+    int differ = n != tile_cap_n;
+    const int krange = ldfp(O + 0xc0) < ldfp(O + 0xc4);
+    for (int i = 0; i < n && i < 2 && !differ; i++) {
+        uint8_t *a = mine[i], *b = tile_cap_dc[i], *ka = mk[i], *kb = tile_cap_k[i];
+        memset(a + 0x50, 0, 16);     /* the constants' block and address */
+        memset(b + 0x50, 0, 16);
+        memset(ka + 0x68, 0, 8);     /* written by neither */
+        memset(kb + 0x68, 0, 8);
+        if (!krange) {
+            memset(ka + 0x70, 0, 16);
+            memset(kb + 0x70, 0, 16);
+        }
+        memset(ka + 0x80, 0, 0x80);
+        memset(kb + 0x80, 0, 0x80);
+        if (memcmp(a, b, 0x220) || memcmp(ka, kb, 0x100) || tile_cap_list[i] != list) {
+            differ = 1;
+            int j = 0, m = 0;
+            while (j < 0x220 && a[j] == b[j])
+                j++;
+            while (m < 0x100 && ka[m] == kb[m])
+                m++;
+            if (bad < 10)
+                rt_log("[verify] tile render differs: object %#llx draw %d: draw call byte %#x (%#x/%#x), constants byte %#x\n",
+                       (unsigned long long)O, i, j, j < 0x220 ? a[j] : 0, j < 0x220 ? b[j] : 0, m);
+        }
+    }
+    if (differ && n != tile_cap_n && bad < 10)
+        rt_log("[verify] tile render differs: object %#llx: %d draw calls / %d\n", (unsigned long long)O, n, tile_cap_n);
+    bad += differ;
+    if ((checked & 0xfff) == 0)
+        rt_log("[verify] tile render: %u checked (%u draw calls; %u with two index ranges, by the previous native), %u differ\n", checked, draws, fell, bad);
 }
 
 /* ---- ycSysAllocator::Alloc / Free ------------------------------------------------------------
@@ -13838,3 +15367,301 @@ static void uq_remove_item(Ctx *c)
     }
     rt_st64(GP(P + 0x10), cnt - 1);
 }
+
+#ifdef MINA_PROBE  /* (cmake -DMINA_PROBE=ON: runtime/natives_probe.txt) */
+/* ---- MINA_ENEMY_STATS=1 (Vita3K-icount.app): EnemyComponent::Update(float) in guest instructions
+ * by enemy (the component's vtable) and by the state it runs (its Update: the state machine's state
+ * at +0x2c0, vtable +8, at the call), logged every 100 fixed updates. The game's code runs. */
+void f_866828_orig(Ctx *c);
+typedef struct { uint32_t vt, st, n; uint64_t ins; } EcEnt;
+static EcEnt ec_t[512];
+static uint32_t ec_fixed0;
+static int ec_cmp(const void *a, const void *b)
+{
+    const EcEnt *x = a, *y = b;
+    return x->ins < y->ins ? 1 : x->ins > y->ins ? -1 : 0;
+}
+void nat__ZN14EnemyComponent6UpdateEf(Ctx *c)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_ENEMY_STATS") && v3k_icount_on();
+    if (!on) {
+        f_866828_orig(c);
+        return;
+    }
+    GM_BEGIN;
+    const uint64_t O = c->x[0];
+    const uint32_t vt = (uint32_t)lp(O), S = (uint32_t)lp(O + 0x2c0);
+    const uint32_t st = S ? (uint32_t)lp(lp(S) + 8) : 0;
+    const uint64_t i0 = v3k_icount();
+    f_866828_orig(c);
+    const uint64_t d = v3k_icount() - i0;
+    uint32_t h = (vt * 0x9e3779b1u ^ st * 0x85ebca6bu) >> 23;
+    while (ec_t[h].n && (ec_t[h].vt != vt || ec_t[h].st != st))
+        h = (h + 1) & 511;
+    ec_t[h].vt = vt;
+    ec_t[h].st = st;
+    ec_t[h].n++;
+    ec_t[h].ins += d;
+    const uint32_t fx = g_fixed_mono - ec_fixed0;
+    if (fx >= 100) {
+        static EcEnt t[512];
+        int n = 0;
+        uint64_t all = 0, calls = 0;
+        for (int i = 0; i < 512; i++)
+            if (ec_t[i].n) {
+                t[n++] = ec_t[i];
+                all += ec_t[i].ins;
+                calls += ec_t[i].n;
+            }
+        qsort(t, n, sizeof *t, ec_cmp);
+        rt_log("[enemy] EnemyComponent::Update: %.1f calls, %.0f instructions a fixed update (%u fixed updates)\n",
+               (double)calls / fx, (double)all / fx, fx);
+        for (int i = 0; i < n && i < 16; i++)
+            rt_log("[enemy]   vtable game %#llx state Update game %#llx: %.2f calls %.0f instr a fixed update (%.0f a call)\n",
+                   (unsigned long long)t[i].vt + 0xff000000ull, (unsigned long long)t[i].st + 0xff000000ull,
+                   (double)t[i].n / fx, (double)t[i].ins / fx, (double)t[i].ins / t[i].n);
+        memset(ec_t, 0, sizeof ec_t);
+        ec_fixed0 = g_fixed_mono;
+    }
+}
+
+/* ---- MINA_PROBE=1 (Vita3K-icount.app): a few of the game's functions passed through with their
+ * guest instructions counted: calls, inclusive and own (the probed functions they call taken off),
+ * by fixed update, logged every 100 fixed updates. The game's code runs. */
+typedef struct { const char *name; uint64_t n, ins, own; } Probe;
+enum { PR_MAX = 64 };
+static Probe pr_t[PR_MAX];
+static uint64_t pr_child;
+static int pr_on = -1;
+static uint32_t pr_fixed0;
+static int pr_cmp(const void *a, const void *b)
+{
+    const Probe *x = a, *y = b;
+    return x->own < y->own ? 1 : x->own > y->own ? -1 : 0;
+}
+static void pq_report(uint32_t fx);
+static void pr_report(void)
+{
+    const uint32_t fx = g_fixed_mono - pr_fixed0;
+    static Probe t[PR_MAX];
+    int n = 0;
+    for (int i = 0; i < PR_MAX; i++)
+        if (pr_t[i].n)
+            t[n++] = pr_t[i];
+    qsort(t, n, sizeof *t, pr_cmp);
+    rt_log("[probe] %u fixed updates (own instructions: the probed calls inside taken off)\n", fx);
+    for (int i = 0; i < n; i++)
+        rt_log("[probe]   %-44s %8.2f calls, %9.0f instr incl, %9.0f own a fixed update (%.0f / %.0f a call)\n", t[i].name,
+               (double)t[i].n / fx, (double)t[i].ins / fx, (double)t[i].own / fx, (double)t[i].ins / t[i].n,
+               (double)t[i].own / t[i].n);
+    pq_report(fx);
+    for (int i = 0; i < PR_MAX; i++)
+        pr_t[i].n = pr_t[i].ins = pr_t[i].own = 0;
+    pr_fixed0 = g_fixed_mono;
+}
+/* Overlap (40) and Sweep (41) under MINA_PROBE: each query's inputs hashed (the call's registers,
+ * its shapes and the boxes they point at, the segment, the listener's first 32 bytes); a query
+ * whose inputs were already seen in the same fixed update is a repeat. By the probed function
+ * that asked (the innermost one running): queries, repeats, their instructions. */
+static int pr_cur = -1;
+typedef struct { uint64_t n, rep, ins, rep_ins; } PqEnt;
+static PqEnt pq_t[2][PR_MAX + 1];
+static uint64_t pq_seen[512];
+static uint32_t pq_seen_n, pq_fixed;
+static uint64_t pq_mix(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static uint64_t pq_key(Ctx *c, int sweep)
+{
+    GM_BEGIN;
+    uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)sweep;
+    const uint64_t regs[6] = { c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5] };
+    h = pq_mix(h, regs, sizeof regs);
+    if (sweep)
+        h = pq_mix(h, &c->x[6], 8);
+    else
+        for (int i = 0; i < 3; i++)
+            h = pq_mix(h, &c->v[i], 4);
+    const uint32_t shapes = (uint32_t)c->x[2], n = (uint32_t)c->x[3];
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        const uint32_t e = shapes + 40 * i;
+        h = pq_mix(h, GP(e), 40);
+    }
+    if (sweep)
+        h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
+    const uint32_t lis = (uint32_t)(sweep ? c->x[5] : c->x[4]);
+    if (lis)
+        h = pq_mix(h, GP(lis), 32);
+    return h;
+}
+static uint64_t pq_loose(Ctx *c, int sweep)
+{
+    GM_BEGIN;
+    uint64_t h = 0x84222325cbf29ce4ull ^ (uint64_t)sweep;
+    const uint32_t r[4] = { (uint32_t)c->x[1], (uint32_t)c->x[3], (uint32_t)(sweep ? c->x[6] : c->x[5]), 0 };
+    h = pq_mix(h, r, sizeof r);
+    if (sweep)
+        h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
+    else
+        for (int i = 0; i < 3; i++)
+            h = pq_mix(h, &c->v[i], 4);
+    return h;
+}
+static uint64_t pq_lseen[512];
+static uint32_t pq_lseen_n;
+static uint64_t pq_lrep[2][PR_MAX + 1];
+static void pq_note_loose(int sweep, int par, uint64_t key)
+{
+    if (pq_fixed != g_fixed_mono)
+        pq_lseen_n = 0;
+    for (uint32_t i = 0; i < pq_lseen_n; i++)
+        if (pq_lseen[i] == key) {
+            pq_lrep[sweep][par < 0 ? PR_MAX : par]++;
+            return;
+        }
+    if (pq_lseen_n < 512)
+        pq_lseen[pq_lseen_n++] = key;
+}
+static void pq_note(int sweep, int par, uint64_t key, uint64_t ins)
+{
+    if (pq_fixed != g_fixed_mono) {
+        pq_fixed = g_fixed_mono;
+        pq_seen_n = 0;
+    }
+    int rep = 0;
+    for (uint32_t i = 0; i < pq_seen_n; i++)
+        if (pq_seen[i] == key) {
+            rep = 1;
+            break;
+        }
+    if (!rep && pq_seen_n < 512)
+        pq_seen[pq_seen_n++] = key;
+    PqEnt *e = &pq_t[sweep][par < 0 ? PR_MAX : par];
+    e->n++;
+    e->ins += ins;
+    if (rep) {
+        e->rep++;
+        e->rep_ins += ins;
+    }
+}
+static void pq_report(uint32_t fx)
+{
+    for (int s = 0; s < 2; s++)
+        for (int k = 0; k <= PR_MAX; k++) {
+            PqEnt *e = &pq_t[s][k];
+            if (!e->n)
+                continue;
+            rt_log("[probe]   %s asked by %-36s %6.2f a fixed update (%.0f instr), repeats %.2f (%.0f instr), same mask/count/position %.2f\n",
+                   s ? "Sweep  " : "Overlap", k < PR_MAX && pr_t[k].name ? pr_t[k].name : "(no probe)",
+                   (double)e->n / fx, (double)e->ins / fx, (double)e->rep / fx, (double)e->rep_ins / fx,
+                   (double)pq_lrep[s][k] / fx);
+            memset(e, 0, sizeof *e);
+            pq_lrep[s][k] = 0;
+        }
+}
+static inline void pr_run(Ctx *c, int k, const char *name, void (*orig)(Ctx *))
+{
+    if (pr_on < 0) {
+        pr_on = getenv("MINA_PROBE") && v3k_icount_on();
+        pr_fixed0 = g_fixed_mono;
+    }
+    if (!pr_on) {
+        orig(c);
+        return;
+    }
+    const uint64_t ch0 = pr_child;
+    pr_child = 0;
+    const int par = pr_cur;
+    const uint64_t key = k == 40 || k == 41 ? pq_key(c, k == 41) : 0;
+    if (k == 40 || k == 41)
+        pq_note_loose(k == 41, par, pq_loose(c, k == 41));
+    pr_cur = k;
+    const uint64_t i0 = v3k_icount();
+    orig(c);
+    const uint64_t d = v3k_icount() - i0;
+    pr_cur = par;
+    if (k == 40 || k == 41)
+        pq_note(k == 41, par, key, d);
+    Probe *p = &pr_t[k];
+    p->name = name;
+    p->n++;
+    p->ins += d;
+    p->own += d - pr_child;
+    pr_child = ch0 + d;
+    if (g_fixed_mono - pr_fixed0 >= 100)
+        pr_report();
+}
+void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *))
+{
+    pr_run(c, k, name, fn);
+}
+int pr_live(void)
+{
+    if (pr_on < 0) {
+        pr_on = getenv("MINA_PROBE") && v3k_icount_on();
+        pr_fixed0 = g_fixed_mono;
+    }
+    return pr_on;
+}
+/* a part of a native counted as a probe of its own (not nested: the probes' own counts unchanged) */
+void pr_seg(int k, const char *name, uint64_t d)
+{
+    Probe *p = &pr_t[k];
+    p->name = name;
+    p->n++;
+    p->ins += d;
+    p->own += d;
+}
+#define PROBE(k, sym, addr, name)                                  \
+    void f_##addr##_orig(Ctx *c);                                  \
+    void nat_##sym(Ctx *c) { pr_run(c, k, name, f_##addr##_orig); }
+PROBE(0, _ZN19CombatTargetTracker9SearchDirEP13SearchDirInfo, 7dff94, "CombatTargetTracker::SearchDir")
+PROBE(1, _ZN19CombatTargetTracker10FindTargetEb, 7dd2b0, "CombatTargetTracker::FindTarget")
+PROBE(2, _ZN19CombatTargetTracker11FindClosestE6ycVec3, 7ddcb0, "CombatTargetTracker::FindClosest")
+PROBE(3, _ZN19CombatTargetTracker14GetDirToTargetERK6ycVec3S2_S2_, 7df590, "CombatTargetTracker::GetDirToTarget")
+PROBE(4, _ZN11PhysicsUtil14IsGroundAroundEP16PhysicsComponentRK6ycAABByy6ycVec3S5_RS5_Pjbj22CollisionLayerPriorityybbb, 97b8c4, "PhysicsUtil::IsGroundAround")
+PROBE(5, _ZN14EnemyComponent11UpdateStateEv, 8613dc, "EnemyComponent::UpdateState")
+PROBE(6, _ZN13GameComponent12UpdateFacingEv, 9aca34, "GameComponent::UpdateFacing")
+PROBE(7, _ZN16FurryWalkerEnemy11UpdateStateEv, 506250, "FurryWalkerEnemy::UpdateState")
+PROBE(8, _ZN13MandrakeEnemy11UpdateStateEv, 8b4940, "MandrakeEnemy::UpdateState")
+PROBE(9, _ZN19CombatTargetTracker16IsTargetInGroundEf, 7dfbec, "CombatTargetTracker::IsTargetInGround")
+PROBE(11, _ZN19CombatTargetTracker18IsTargetDetectableEv, 7dd84c, "CombatTargetTracker::IsTargetDetectable")
+PROBE(12, _ZN19CombatTargetTracker19GetDistanceToTargetEbRK6ycVec3, 7dda4c, "CombatTargetTracker::GetDistanceToTarget")
+PROBE(13, _ZN11PhysicsUtil11IsWallSweepEP16PhysicsComponenty6ycVec3S2_PS2_PfbP6ycAABBP20PhysicsQueryListener, 979c10, "PhysicsUtil::IsWallSweep")
+PROBE(14, _ZN6Player16UpdateLocomotionEf, a2bb0c, "Player::UpdateLocomotion")
+PROBE(15, _ZN12_GLOBAL__N_116IsGroundInternalERN11PhysicsUtil15IsGroundOptionsE, 97aac8, "IsGroundInternal")
+PROBE(16, _ZNK6Player8IsInWallERNS_13IsInWallParamE, a1d404, "Player::IsInWall")
+PROBE(17, _ZN6Player18UpdateInteractableEP17InteractComponent, a2f138, "Player::UpdateInteractable")
+PROBE(18, _ZN11LongNoseNPC16IsInLongNoseDropEP5World6ycVec3, 333fe8, "LongNoseNPC::IsInLongNoseDrop")
+PROBE(19, _ZNK16PhysicsComponent7GetAABBEbj, 96b63c, "PhysicsComponent::GetAABB")
+PROBE(20, _ZN10AnimNumber12UpdateDigitsEb, 564c18, "AnimNumber::UpdateDigits")
+PROBE(21, _ZN9HealthBar6UpdateEf, 2c2004, "HealthBar::Update")
+PROBE(22, _ZN9PlayerHUD11UpdateMoneyEb, a45e3c, "PlayerHUD::UpdateMoney")
+PROBE(23, _ZN9PlayerHUD16UpdateTwoSidearmEb, a467a8, "PlayerHUD::UpdateTwoSidearm")
+PROBE(24, _ZN16PlayerHUDLevelUp13UpdateLevelUpEb, 60a160, "PlayerHUDLevelUp::UpdateLevelUp")
+PROBE(25, _ZN8HUDTimer10UpdateTimeEv, 2f82d8, "HUDTimer::UpdateTime")
+PROBE(26, _ZN13EquipmentSlot15UpdateItemShakeEf, 22da2c, "EquipmentSlot::UpdateItemShake")
+PROBE(27, _ZN13EquipmentSlot15UpdateItemCountEb, 22cdf4, "EquipmentSlot::UpdateItemCount")
+PROBE(28, _ZN13EquipmentSlot14UpdateItemTypeEb, 22bf74, "EquipmentSlot::UpdateItemType")
+PROBE(29, _ZN9PlayerHUD18UpdateEquipmentPosEv, a460dc, "PlayerHUD::UpdateEquipmentPos")
+PROBE(30, _ZN15ycTextComponent8SetTextFEPKcz, 1c0f74, "ycTextComponent::SetTextF")
+PROBE(31, _ZN18ycTextRenderObject7SetTextEPKcij, 1c6604, "ycTextRenderObject::SetText")
+PROBE(32, _ZN9PlayerHUD6UpdateEP20ycUpdateQueueContext, a41cf0, "PlayerHUD::Update")
+PROBE(33, _ZN9PlayerHUD12UpdateWeaponEb, a47dac, "PlayerHUD::UpdateWeapon")
+PROBE(34, _ZN9PlayerHUD11UpdateBeastEb, a46a8c, "PlayerHUD::UpdateBeast")
+PROBE(35, _ZN6Player7CanJumpEb, a1dc44, "Player::CanJump")
+PROBE(36, _ZN19CombatTargetTracker6UpdateEP20ycUpdateQueueContext, 7dc9a8, "CombatTargetTracker::Update")
+PROBE(42, _ZN6Player15UpdateTowerMoveEv, a2f94c, "Player::UpdateTowerMove")
+PROBE(43, _ZN6Player20ProcessBurrowWallHitEv, a3000c, "Player::ProcessBurrowWallHit")
+PROBE(44, _ZNK6Player11GetInputDirEbRK6ycVec3, a08c18, "Player::GetInputDir")
+PROBE(45, _ZN6Player18UpdateMoveTurnLerpE6ycVec3fffffbf, a1039c, "Player::UpdateMoveTurnLerp")
+PROBE(46, _ZN19CombatTargetTracker15IsTargetInRangeERKNS_9AggroInfoEibb, 7dd074, "CombatTargetTracker::IsTargetInRange")
+PROBE(47, _ZN19CombatTargetTracker15SetupAggroBoxesEP10SpawnPointPNS_9AggroInfoEPKcPb, 7dcb4c, "CombatTargetTracker::SetupAggroBoxes")
+PROBE(48, _ZN9HealthBar12UpdateHealthEv, 2c079c, "HealthBar::UpdateHealth")
+#endif

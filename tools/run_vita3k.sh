@@ -7,7 +7,7 @@
 # on a Vita 1000 (scale 37), and the guest sampling profiler.
 #
 # usage: tools/run_vita3k.sh [seconds]     (default 120; then this Vita3K is closed)
-# env:   VITA3K   Vita3K binary (default the local source build)
+# env:   VITA3K   Vita3K binary (default the slot's Vita3K-vblank.app, else its Vita3K.app)
 #        MHZ      emulated CPU clock (default 444; 0 = full host speed, no speed mode)
 #        GPU_SCALE  GPU model scale (default 37; 0 = off)
 #        GPU_LOG  1 = GPU model per 60 frames, 2 = also each scene of a frame
@@ -21,7 +21,14 @@ SECS=${1:-120}
 BUILD=${BUILD:-$ROOT/build-vita}
 # MINA_VITA3K: this port's own Vita3K tree (Vita3K.app, config.yml, fs/ with the firmware)
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
-VITA3K=${VITA3K:-$V3/Vita3K.app/Contents/MacOS/Vita3K}
+# Vita3K-vblank.app when the slot has it (the fork + tools/vita/vita3k-icount.patch +
+# tools/vita/vita3k-vblank.patch: no boot stuck on a lost vblank wakeup), else Vita3K.app.
+# VITA3K=<slot>/Vita3K-icount.app/... is taken as the vblank one too (it counts instructions as well).
+VB=$V3/Vita3K-vblank.app/Contents/MacOS/Vita3K
+case "${VITA3K:-}" in
+    "" | */Vita3K-icount.app/Contents/MacOS/Vita3K)
+        if [ -x "$VB" ]; then VITA3K=$VB; else VITA3K=${VITA3K:-$V3/Vita3K.app/Contents/MacOS/Vita3K}; fi;;
+esac
 UX0="$V3/fs/ux0"
 APP="$UX0/app/MINA00001"
 DATA="$UX0/data/mina"
@@ -37,23 +44,33 @@ if [ ! -e "$DATA/Contents" ]; then
 fi
 rm -f "$DATA/mina.log"
 
-pkill -9 -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" 2>/dev/null
+"$ROOT/tools/vita/stop.sh"
 rm -f "${PROFILE:-$BUILD/vita3k-profile.txt}"
 # this run's Vita FS, whatever Vita3K's config.yml points at (other ports share the emulator)
 # SDL_MAC_BACKGROUND_APP: the emulator never takes the focus from the user's desktop
-(SDL_MAC_BACKGROUND_APP=${VITA3K_BG:-1} VITA3K_PREF_PATH="$(dirname "$UX0")/" VITA3K_CPU_MHZ=${MHZ:-444} VITA3K_GPU_SCALE=${GPU_SCALE:-37} VITA3K_GPU_LOG=${GPU_LOG:-1} VITA3K_GPU_MEDIAN=${GPU_MEDIAN:-31} \
- VITA3K_PROFILE="${PROFILE:-$BUILD/vita3k-profile.txt}" "$VITA3K" -c "$V3/config.yml" -r MINA00001 > "$BUILD/vita3k.log" 2>&1 &)
+# Started as this script's own child and watched by its pid: a watcher that looked for "a Vita3K of
+# this slot" outlived its run (stop.sh closes the emulator, not this script) and, at the next
+# run's start, found none for a moment and closed the slot's Vita3K: the next run's.
+SDL_MAC_BACKGROUND_APP=${VITA3K_BG:-1} VITA3K_PREF_PATH="$(dirname "$UX0")/" VITA3K_CPU_MHZ=${MHZ:-444} VITA3K_GPU_SCALE=${GPU_SCALE:-37} VITA3K_GPU_LOG=${GPU_LOG:-1} VITA3K_GPU_MEDIAN=${GPU_MEDIAN:-31} \
+ VITA3K_PROFILE="${PROFILE:-$BUILD/vita3k-profile.txt}" "$VITA3K" -c "$V3/config.yml" -r MINA00001 > "$BUILD/vita3k.log" 2>&1 &
+vpid=$!
 echo "Vita3K started (log: $BUILD/vita3k.log, game log: ux0:data/mina/mina.log)"
 
 waited=0
 while [ $waited -lt "$SECS" ]; do
     sleep 5
     waited=$((waited + 5))
-    if ! pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" > /dev/null; then
-        echo "Vita3K exited after ${waited}s"
+    if ! kill -0 "$vpid" 2> /dev/null; then
+        wait "$vpid"
+        echo "Vita3K exited after ${waited}s (status $?)"
+        break
+    fi
+    # the game ended (a fatal ends the process: rt_fatal) and Vita3K went back to its app list
+    if grep -aq "Game closed:" "$BUILD/vita3k.log" 2> /dev/null; then
+        echo "the game ended after ${waited}s (Vita3K closed)"
         break
     fi
 done
-pkill -9 -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" 2>/dev/null
+kill -9 "$vpid" 2> /dev/null
 echo "---- mina.log (tail) ----"
 tail -40 "$DATA/mina.log" 2>/dev/null

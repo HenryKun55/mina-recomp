@@ -6,7 +6,7 @@
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$1; shift
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
-pid=$(pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" | head -1)
+pid=$("$ROOT/tools/vita/v3k_pid.sh" | head -1)
 [ -n "$pid" ] || { echo "no Vita3K running" >&2; exit 1; }
 if [ -z "${VKEY_FOCUS:-}" ]; then
     # Keys through the game itself (runtime: ux0:data/mina/input.txt): the

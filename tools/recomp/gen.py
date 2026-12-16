@@ -39,6 +39,9 @@ RET_X = [0, 1]
 RET_V = [0, 1, 2, 3]
 
 
+JTAB_INDEX = False    # --jtab: jump tables switched on the target's index (i_br)
+
+
 def rel(a):
     return a - ORIG_BASE + IMAGE_BASE
 
@@ -1379,6 +1382,21 @@ class Lower:
     def i_br(self, ins):
         targets = self.fn.jtables.get(ins.addr)
         r = self.X(ins.rn, 1)
+        if targets and JTAB_INDEX:
+            # (--jtab) the same targets by their index from the lowest: a switch over small dense
+            # 32-bit values (a table for GCC) instead of 64-bit addresses (a tree of compares);
+            # any other value goes to rt_bad_jump as before
+            ts = sorted(set(targets))
+            base = ts[0]
+            span = ts[-1] - base
+            self.emit("{ const uint64_t d_ = %s - 0x%xull;" % (r, rel(base)))
+            self.emit("if (d_ <= 0x%xull && !(d_ & 3)) switch ((uint32_t)(d_ >> 2)) {" % span)
+            for t in ts:
+                assert (t - base) % 4 == 0
+                self.emit("case %du: goto %s;" % ((t - base) >> 2, label(t)))
+            self.emit("}")
+            self.emit("rt_bad_jump(c, 0x%xu, %s); }" % (rel(ins.addr), r))
+            return
         if targets:
             self.emit("switch (%s) {" % r)
             for t in sorted(set(targets)):
@@ -2372,12 +2390,17 @@ def main():
     ap.add_argument("exe")
     ap.add_argument("out")
     ap.add_argument("--only", help="comma-separated function addresses (debug)")
-    ap.add_argument("--natives", help="file listing guest functions replaced by natives")
+    ap.add_argument("--natives", action="append", default=[],
+                    help="file listing guest functions replaced by natives (may be given more than once)")
     ap.add_argument("--timed", help="file listing guest functions timed on the device (MINA_FPS)")
     ap.add_argument("--profile", action="store_true", help="functions record their index for the sampling profiler")
+    ap.add_argument("--jtab", action="store_true", help="jump tables switched on the target's index (a table, not compares)")
     ap.add_argument("--memtrace", help="file of 'kind substring' lines: calls traced as segments (runtime/src/memtrace.c)")
     ap.add_argument("--hot", help="file listing the functions that run (tools/vita/hot_list.py); the others are compiled for size")
     args = ap.parse_args()
+    global JTAB_INDEX
+    if args.jtab:
+        JTAB_INDEX = True
     prog = Program(args.exe)
     # every address in gen.py's patches, runtime/natives.txt and runtime/src is this build's
     import hashlib
@@ -2400,12 +2423,13 @@ def main():
                 if len(line) == 2:
                     MEMTRACE.append((line[1], int(line[0])))
     natives = set()
-    if args.natives:
-        with open(args.natives) as f:
+    for path in args.natives:
+        with open(path) as f:
             for line in f:
                 line = line.split("#", 1)[0].strip()
                 if line:
                     natives.add(line)
+    if args.natives:
         known = set(prog.names.values())
         for n in sorted(natives - known):
             print("warning: native %s matches no function" % n, file=sys.stderr)
