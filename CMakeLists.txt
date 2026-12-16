@@ -129,10 +129,15 @@ endif()
 file(GLOB RUNTIME_SOURCES runtime/src/*.c)
 # the game's hot code ported to C (runtime/src/game.c): worth the bigger build
 set_source_files_properties(runtime/src/game.c PROPERTIES COMPILE_OPTIONS "-O3")
+# PhysicsManager::Update: the recompiled function's copy (as the generated code is compiled)
+set_source_files_properties(runtime/src/physupd.c PROPERTIES COMPILE_OPTIONS
+  "-O3;-g0;-fno-var-tracking;-fno-var-tracking-assignments;-Wno-unused-label;-Wno-unused-variable;-Wno-unused-but-set-variable")
 set_source_files_properties(runtime/src/tower.c PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(runtime/src/anim.c PROPERTIES COMPILE_OPTIONS "-O3")
 if(MINA_MEMTRACE AND VITA)
   # the traced accesses' branches: Thumb's conditional branches no longer reach in the biggest functions
   target_compile_options(mina_gen PRIVATE -marm)
+  set_property(SOURCE runtime/src/physupd.c APPEND PROPERTY COMPILE_OPTIONS -marm)
 endif()
 add_executable(mina ${RUNTIME_SOURCES} ${GEN_DIR}/shaders.c $<TARGET_OBJECTS:mina_gen>)
 target_include_directories(mina PRIVATE runtime/include ${GEN_DIR})
@@ -162,6 +167,10 @@ if(VITA)
   # room after the code for vita-elf-create's SCE data (4 KiB+): without it the link fails when
   # the code happens to end just short of a 64 KiB boundary ("segment 1 overlaps")
   target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000)
+  # MINA_SCENELOG (runtime/src/scenelog.c): the GXM scenes our GL calls make
+  target_link_options(mina PRIVATE -Wl,--wrap=glBindFramebuffer -Wl,--wrap=glViewport -Wl,--wrap=vglRestartScene
+    -Wl,--wrap=glDrawArrays -Wl,--wrap=glDrawElements -Wl,--wrap=glDrawArraysInstanced
+    -Wl,--wrap=glDrawElementsInstanced -Wl,--wrap=glClear)
   if(MINA_LTO)
     target_link_options(mina PRIVATE -flto=auto ${MINA_ARCH_FLAGS} -ffp-contract=off -fno-strict-aliasing)
   endif()
