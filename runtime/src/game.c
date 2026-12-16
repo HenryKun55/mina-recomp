@@ -7731,6 +7731,10 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
 {
     pin_to_core(0, "game thread");
     {
+        void hle_set_thread(int k);
+        hle_set_thread(1);
+    }
+    {
         extern uint32_t g_game_tid;
         g_game_tid = c->thread_id;
     }
@@ -7761,6 +7765,10 @@ void f_1dfccc_orig(Ctx *c);
 void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
 {
     pin_to_core(1, "renderer");
+    {
+        void hle_set_thread(int k);
+        hle_set_thread(0);
+    }
     f_1dfccc_orig(c);
 }
 void f_d033c_orig(Ctx *c);
