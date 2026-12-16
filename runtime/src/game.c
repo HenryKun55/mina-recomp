@@ -13185,6 +13185,19 @@ void f_1e4b5c_orig(Ctx *c);
 #define SCRATCH_POOL 16
 static uint32_t scratch_known[SCRATCH_POOL], scratch_free[SCRATCH_POOL];
 static int nscratch_known, nscratch_free;
+/* (Free, every call, any size: scratch_known only grows, an entry written before the count that
+ * shows it (release store, acquire load): an address not among the known ones is the game's
+ * Free's without the lock; a known one is taken back under it as before. A scratch block is
+ * known before Alloc hands it out, so a Free of it never races its own entry. MINA_LK_AB bit 4:
+ * the lock every time) */
+static int scratch_is_known(uint32_t a)
+{
+    const int n = __atomic_load_n(&nscratch_known, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (scratch_known[i] == a)
+            return 1;
+    return 0;
+}
 static pthread_mutex_t scratch_lock = PTHREAD_MUTEX_INITIALIZER;
 void nat__ZN14ycSysAllocator5AllocEyy11ycAllocInfoPKcjy(Ctx *c)
 {
@@ -13210,15 +13223,36 @@ void nat__ZN14ycSysAllocator5AllocEyy11ycAllocInfoPKcjy(Ctx *c)
     f_1e4b08_orig(c);
     if (scratch && c->x[0]) {
         pthread_mutex_lock(&scratch_lock);
-        if (nscratch_known < SCRATCH_POOL)
-            scratch_known[nscratch_known++] = (uint32_t)c->x[0];
+        if (nscratch_known < SCRATCH_POOL) {
+            scratch_known[nscratch_known] = (uint32_t)c->x[0];
+            __atomic_store_n(&nscratch_known, nscratch_known + 1, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&scratch_lock);
     }
 }
+static void ycsys_free(Ctx *c);
 void nat__ZN14ycSysAllocator4FreeEPvy(Ctx *c)
 {
+    extern int g_lk_ab;
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        void lk_meas(int m, uint64_t i0);
+        const uint64_t i0 = v3k_icount();
+        ycsys_free(c);
+        lk_meas(2, i0);
+        return;
+    }
+    ycsys_free(c);
+}
+static void ycsys_free(Ctx *c)
+{
     const uint32_t a = (uint32_t)c->x[1];
-    if (a) {
+    extern int g_lk_old;
+    if (a && ((g_lk_old & 4) || scratch_is_known(a))) {
+        extern int g_lk_ab;
+        if (g_lk_ab) {
+            void lk_cnt(int k);
+            lk_cnt(3);
+        }
         pthread_mutex_lock(&scratch_lock);
         for (int i = 0; i < nscratch_known; i++)
             if (scratch_known[i] == a) {
