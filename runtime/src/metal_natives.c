@@ -226,6 +226,145 @@ static struct { uint8_t raw[16]; uint64_t h; int valid; } ds_memo[64];
 
 void f_1e8cd0_orig(Ctx *c);
 
+/* ---- the samplers of a draw: the 12 slots' descriptors (P+0x1c0, 4 bytes each), the default
+ * sampler's flag and the 24 hash words of the samplers last sent (vertex, fragment). The loop sends
+ * a slot's sampler only when its word is not the slot's hash, and then writes the word: right after
+ * it every word is its slot's hash, so a draw whose descriptors, flag and words are those it left
+ * (samp_memo: compared in memory each time, whoever wrote them since) would send nothing and write
+ * nothing: it is skipped. MINA_NO_SAMP_MEMO=1: the loop always. MINA_VERIFY_SAMP=1: the loop run
+ * on every skip too, the sends it makes counted (0 when the skip is right). MINA_SAMP_AB=1: the
+ * memo on and off by turns of 32 presented frames. */
+static uint32_t samp_acts;            /* sends of the loop (MINA_VERIFY_SAMP) */
+static struct { uint32_t d[12], h[24]; uint8_t def; int valid; } samp_memo;
+static __attribute__((noinline)) int samp_same(uint8_t *gm_, uint64_t P)
+{
+    if (!samp_memo.valid || L8(G_DEFAULT_SAMPLER_HASH) != samp_memo.def)
+        return 0;
+    const uint8_t *d = GP(P + 0x1c0), *h = GP(G_VERT_SAMPLER_HASH);
+    uint32_t x = 0;
+    for (int i = 0; i < 12; i++)
+        x |= rt_ld32(d + 4 * i) ^ samp_memo.d[i];
+    for (int i = 0; i < 24; i++)
+        x |= rt_ld32(h + 4 * i) ^ samp_memo.h[i];
+    return x == 0;
+}
+static void samp_keep(uint8_t *gm_, uint64_t P)
+{
+    const uint8_t *d = GP(P + 0x1c0), *h = GP(G_VERT_SAMPLER_HASH);
+    for (int i = 0; i < 12; i++)
+        samp_memo.d[i] = rt_ld32(d + 4 * i);
+    for (int i = 0; i < 24; i++)
+        samp_memo.h[i] = rt_ld32(h + 4 * i);
+    samp_memo.def = L8(G_DEFAULT_SAMPLER_HASH);
+    samp_memo.valid = 1;
+}
+static __attribute__((noinline)) void samp_loop(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
+{
+    for (int i = 0; i < 12; i++) {
+        const uint64_t vh = G_VERT_SAMPLER_HASH + i * 4, fh = G_FRAG_SAMPLER_HASH + i * 4;
+        const uint8_t b3 = L8(P + 0x1c3 + i * 4);
+        if (!(b3 & 0x80)) {          /* the default sampler */
+            const uint32_t want = L8(G_DEFAULT_SAMPLER_HASH) ? 0x4effffffu : 0;
+            if (L32(vh) != want) {
+                samp_acts++, SEND("setVertexSamplerState:atIndex:", pass, L64(G_DEFAULT_SAMPLER), (uint64_t)i);
+                S32(vh, want);
+            }
+            if (L32(fh) != want) {
+                samp_acts++, SEND("setFragmentSamplerState:atIndex:", pass, L64(G_DEFAULT_SAMPLER), (uint64_t)i);
+                S32(fh, want);
+            }
+            continue;
+        }
+        const uint8_t filter = L8(P + 0x1c0 + i * 4), wrap = L8(P + 0x1c1 + i * 4), cmp = b3 & 0x7f;
+        const uint32_t hm = (cmp | (uint32_t)filter << 24 | (uint32_t)wrap << 16) * 0x9E3779B1u;
+        const uint32_t key = ~hm;
+        if (L32(fh) == key && L32(vh) == key)
+            continue;
+        uint64_t s = sampler_find(gm_, key, hm);
+        if (!s) {                    /* a new sampler state, kept in s_samplers */
+            static Class *sd_cls;
+            if (!sd_cls)
+                sd_cls = objc_class_named("MTLSamplerDescriptor");
+            const uint64_t sd = objc_new_object(sd_cls);
+            const uint8_t aniso = L8(P + 0x1c2 + i * 4);
+            if (filter == 0) {
+                md_set(sd, K("magFilter"), 0);
+                md_set(sd, K("minFilter"), 0);
+                md_set(sd, K("mipFilter"), 1);
+                md_set(sd, K("maxAnisotropy"), aniso > 1 ? aniso : 1);
+            } else if (filter == 2) {
+                md_set(sd, K("magFilter"), 1);
+                md_set(sd, K("minFilter"), 1);
+                md_set(sd, K("mipFilter"), 1);
+                md_set(sd, K("maxAnisotropy"), 1);
+            } else {
+                md_set(sd, K("magFilter"), 1);
+                md_set(sd, K("minFilter"), 1);
+                md_set(sd, K("mipFilter"), 2);
+                md_set(sd, K("maxAnisotropy"), aniso > 1 ? aniso : 1);
+            }
+            const uint64_t am = wrap ? 0 : 2;
+            md_set(sd, K("rAddressMode"), am);
+            md_set(sd, K("sAddressMode"), am);
+            md_set(sd, K("tAddressMode"), am);
+            md_set(sd, K("compareFunction"), cmp_of(cmp));
+            s = SEND("newSamplerStateWithDescriptor:", dev, sd);
+            if (!L64(G_SAMPLER_CAP)) {
+                c->x[0] = 0x100;
+                rt_call(c, F_SAMPLERS_RESERVE);
+            }
+            const uint64_t count = L64(G_SAMPLER_COUNT);
+            if (count) {
+                const uint64_t cap = L64(G_SAMPLER_CAP);
+                if (!(cap * 14 > count * 16)) {
+                    c->x[0] = cap << 1;
+                    rt_call(c, F_SAMPLERS_RESERVE);
+                }
+            }
+            c->x[0] = key;
+            rt_call(c, F_SAMPLERS_INSERT);
+            S64(c->x[0], s);
+            objc_release_obj(sd);
+        }
+        if (L32(vh) != key) {
+            samp_acts++, SEND("setVertexSamplerState:atIndex:", pass, s, (uint64_t)i);
+            S32(vh, key);
+        }
+        if (L32(fh) != key) {
+            samp_acts++, SEND("setFragmentSamplerState:atIndex:", pass, s, (uint64_t)i);
+            S32(fh, key);
+        }
+    }
+}
+static void samplers(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
+{
+    static int mode = -1;             /* 0 off, 1 on, 2 verify, 3 a/b */
+    if (mode < 0) {
+        mode = getenv("MINA_NO_SAMP_MEMO") ? 0 : getenv("MINA_VERIFY_SAMP") ? 2 : getenv("MINA_SAMP_AB") ? 3 : 1;
+        rt_log("[samplers] the draws' samplers memo: %s\n", (const char *[]){ "off", "on", "on, verified", "a/b" }[mode]);
+    }
+    extern int g_present_frames;
+    if (mode == 0 || (mode == 3 && ((g_present_frames >> 5) & 1))) {
+        samp_loop(c, gm_, P, pass, dev);
+        return;
+    }
+    if (samp_same(gm_, P)) {
+        if (mode == 2) {
+            static uint32_t checked, bad;
+            const uint32_t before = samp_acts;
+            samp_loop(c, gm_, P, pass, dev);
+            checked++;
+            if (samp_acts != before && bad++ < 10)
+                rt_log("[verify] samplers: a skipped draw sent %u\n", samp_acts - before);
+            if ((checked & 0xffff) == 0)
+                rt_log("[verify] samplers: %u skips checked, %u differ\n", checked, bad);
+        }
+        return;
+    }
+    samp_loop(c, gm_, P, pass, dev);
+    samp_keep(gm_, P);
+}
+
 void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
 {
     GM_BEGIN;
@@ -447,81 +586,7 @@ pipeline_set:
                 SEND("setFragmentTexture:atIndex:", pass, tex, (uint64_t)i);
         }
         /* ---- samplers ---- */
-        for (int i = 0; i < 12; i++) {
-            const uint64_t vh = G_VERT_SAMPLER_HASH + i * 4, fh = G_FRAG_SAMPLER_HASH + i * 4;
-            const uint8_t b3 = L8(P + 0x1c3 + i * 4);
-            if (!(b3 & 0x80)) {          /* the default sampler */
-                const uint32_t want = L8(G_DEFAULT_SAMPLER_HASH) ? 0x4effffffu : 0;
-                if (L32(vh) != want) {
-                    SEND("setVertexSamplerState:atIndex:", pass, L64(G_DEFAULT_SAMPLER), (uint64_t)i);
-                    S32(vh, want);
-                }
-                if (L32(fh) != want) {
-                    SEND("setFragmentSamplerState:atIndex:", pass, L64(G_DEFAULT_SAMPLER), (uint64_t)i);
-                    S32(fh, want);
-                }
-                continue;
-            }
-            const uint8_t filter = L8(P + 0x1c0 + i * 4), wrap = L8(P + 0x1c1 + i * 4), cmp = b3 & 0x7f;
-            const uint32_t hm = (cmp | (uint32_t)filter << 24 | (uint32_t)wrap << 16) * 0x9E3779B1u;
-            const uint32_t key = ~hm;
-            if (L32(fh) == key && L32(vh) == key)
-                continue;
-            uint64_t s = sampler_find(gm_, key, hm);
-            if (!s) {                    /* a new sampler state, kept in s_samplers */
-                static Class *sd_cls;
-                if (!sd_cls)
-                    sd_cls = objc_class_named("MTLSamplerDescriptor");
-                const uint64_t sd = objc_new_object(sd_cls);
-                const uint8_t aniso = L8(P + 0x1c2 + i * 4);
-                if (filter == 0) {
-                    md_set(sd, K("magFilter"), 0);
-                    md_set(sd, K("minFilter"), 0);
-                    md_set(sd, K("mipFilter"), 1);
-                    md_set(sd, K("maxAnisotropy"), aniso > 1 ? aniso : 1);
-                } else if (filter == 2) {
-                    md_set(sd, K("magFilter"), 1);
-                    md_set(sd, K("minFilter"), 1);
-                    md_set(sd, K("mipFilter"), 1);
-                    md_set(sd, K("maxAnisotropy"), 1);
-                } else {
-                    md_set(sd, K("magFilter"), 1);
-                    md_set(sd, K("minFilter"), 1);
-                    md_set(sd, K("mipFilter"), 2);
-                    md_set(sd, K("maxAnisotropy"), aniso > 1 ? aniso : 1);
-                }
-                const uint64_t am = wrap ? 0 : 2;
-                md_set(sd, K("rAddressMode"), am);
-                md_set(sd, K("sAddressMode"), am);
-                md_set(sd, K("tAddressMode"), am);
-                md_set(sd, K("compareFunction"), cmp_of(cmp));
-                s = SEND("newSamplerStateWithDescriptor:", dev, sd);
-                if (!L64(G_SAMPLER_CAP)) {
-                    c->x[0] = 0x100;
-                    rt_call(c, F_SAMPLERS_RESERVE);
-                }
-                const uint64_t count = L64(G_SAMPLER_COUNT);
-                if (count) {
-                    const uint64_t cap = L64(G_SAMPLER_CAP);
-                    if (!(cap * 14 > count * 16)) {
-                        c->x[0] = cap << 1;
-                        rt_call(c, F_SAMPLERS_RESERVE);
-                    }
-                }
-                c->x[0] = key;
-                rt_call(c, F_SAMPLERS_INSERT);
-                S64(c->x[0], s);
-                objc_release_obj(sd);
-            }
-            if (L32(vh) != key) {
-                SEND("setVertexSamplerState:atIndex:", pass, s, (uint64_t)i);
-                S32(vh, key);
-            }
-            if (L32(fh) != key) {
-                SEND("setFragmentSamplerState:atIndex:", pass, s, (uint64_t)i);
-                S32(fh, key);
-            }
-        }
+        samplers(c, gm_, P, pass, dev);
     }
 
     /* ---- depth and stencil: a descriptor for the draw, a state when its hash changes ---- */
