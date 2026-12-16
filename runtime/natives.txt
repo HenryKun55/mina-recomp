@@ -173,3 +173,6 @@ __ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrolli
 __ZN16ycPaletteTexture3SetEPKc
 __ZN18ycPaletteComponent3SetEP17ycPaletteResource
 __ZN18ycPaletteComponent10SetDefaultEv
+
+# The cutter anims (runtime/src/anim.c)
+__ZN17ycCutterAnimFrame9InitVertsEv
