@@ -11,10 +11,11 @@
  *     L_9735fc:  fa = (x23 & x27);  if (fa != 0) goto L_9735ec;      (x28 offset, x23 bit)
  * replaced by the skips below ("PU:").
  * MINA_VERIFY_PHYSUPD=1 (a MINA_MEMTRACE build, run with MINA_NO_NATIVES=1
- * MINA_KEEP_NATIVES=PhysicsManager6Update so that every write is seen): each call runs this one
- * with its writes (its callees' too) logged with the bytes before, takes them back, runs the game's
- * code the same way and compares: every byte either wrote, after both, and the registers. The
- * game's outcome stays. */
+ * MINA_KEEP_NATIVES=4Game,LoadEvents,ycOggRead,PhysicsManager6Update so that every write is seen):
+ * each call runs this one with its writes (its callees' too) logged with the bytes before, takes
+ * them back, runs the game's code the same way and compares: every byte either wrote, after both,
+ * and the registers. The game's outcome stays. A call that allocates or frees (the heap's state is
+ * not in the log) keeps this one's outcome and counts as skipped. */
 #include "funcs.h"
 #include "runtime.h"
 #include <stdlib.h>
@@ -4572,8 +4573,10 @@ L_9741a8:
 void mt_ulog_begin(void);
 const uint8_t *mt_ulog_end(size_t *len);
 
-/* sets of byte addresses: a bitmap per 4 KB page, the pages in an open-addressed table */
-enum { PU_HBITS = 14, PU_HSIZE = 1 << PU_HBITS };
+/* sets of byte addresses: a bitmap per 4 KB page, the pages in an open-addressed table (up to 512
+ * pages, 0.5 MiB of bitmaps a set: on the Vita the host heap is the guest's; more pages: the call
+ * is skipped) */
+enum { PU_HBITS = 10, PU_HSIZE = 1 << PU_HBITS };
 typedef struct {
     uint32_t key[PU_HSIZE];     /* page + 1 */
     uint8_t (*bits)[512];
@@ -4608,7 +4611,13 @@ static uint32_t pu_index(const uint8_t *log, size_t len, size_t **offs, size_t *
         memcpy(&n, log + o + 4, 4);
         if (k == *cap) {
             *cap = *cap ? *cap * 2 : 4096;
-            *offs = realloc(*offs, *cap * sizeof **offs);
+            size_t *const no = realloc(*offs, *cap * sizeof **offs);
+            if (!no) {
+                free(*offs);
+                *offs = NULL;
+                return 0;
+            }
+            *offs = no;
         }
         (*offs)[k++] = o;
         o += 8 + n;
@@ -4628,24 +4637,50 @@ static void pu_verify(Ctx *c)
         w2->bits = malloc((size_t)PU_HSIZE * 512);
         s1->bits = malloc((size_t)PU_HSIZE * 512);
     }
+    if (!w2->bits || !s1->bits) {
+        static int told;
+        if (!told++)
+            rt_log("[verify] PhysicsManager::Update: no memory for the checks: not checked\n");
+        phys_update(c);
+        return;
+    }
+    extern uint32_t g_heap_ops;
     const Ctx save = *c;
+    const uint32_t h0 = g_heap_ops;
     /* this one, logged */
     mt_ulog_begin();
     phys_update(c);
     size_t n2;
     const uint8_t *lg = mt_ulog_end(&n2);
-    if (!lg) {
+    /* a call that went to the heap (a pool's new page, a freed one) cannot be taken back (the
+       heap's own state is not in the log): its outcome stays, unchecked */
+    if (!lg || g_heap_ops != h0) {
         skipped++;
         return;
     }
     const Ctx mine = *c;
     if (n2 > l2cap) {
+        free(l2);
+        free(after2);
         l2cap = n2 * 2;
-        l2 = realloc(l2, l2cap);
-        after2 = realloc(after2, l2cap);
+        l2 = malloc(l2cap);
+        after2 = malloc(l2cap);
+        if (!l2 || !after2) {   /* no room to check this call: its outcome stays */
+            free(l2);
+            free(after2);
+            l2 = after2 = NULL;
+            l2cap = 0;
+            skipped++;
+            return;
+        }
     }
     memcpy(l2, lg, n2);
     const uint32_t k2 = pu_index(l2, n2, &offs, &offcap);
+    if (!offs) {
+        offcap = 0;
+        skipped++;
+        return;
+    }
     /* its outcome, then taken back */
     pu_set_clear(w2);
     int toomany = 0;
