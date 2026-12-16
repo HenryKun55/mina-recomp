@@ -3301,6 +3301,7 @@ static void watchdog_start(void) {}
 
 #endif
 
+int g_present_frames;
 void metal_present(uint64_t drawable)
 {
     GL_DIRTY();
@@ -3318,6 +3319,12 @@ void metal_present(uint64_t drawable)
         }
         frames++;
         g_framelog = every > 0 && frames % every == 0 ? frames : 0;
+        extern int g_present_frames;
+        g_present_frames = frames;
+#if defined(__vita__)
+        void scenelog_frame(int frame);
+        scenelog_frame(frames);
+#endif
         extern int g_pass_index;
         g_pass_index = 0;
     }
@@ -3333,8 +3340,11 @@ void metal_present(uint64_t drawable)
         /* the drawable's content: drawn on the screen already, or a texture
          * a blit only aliased (see be_copyTexture), or the drawable itself */
         MTexture *src = g_show_tex ? g_show_tex : t->alias ? t->alias : t;
-        if (g_show_tex || !t->on_display || !direct_display())
+        if (g_show_tex || !t->on_display || !direct_display()) {
+            void metal_standin_guard(void);
+            metal_standin_guard();
             vita_copy_quad(src, 0, 0, (float)src->width, (float)src->height, 0, 0, 0, 960, 544, 1);
+        }
         t->on_display = 0;
         t->alias = NULL;
         static int keep_show = -1;
@@ -3502,6 +3512,10 @@ void metal_present(uint64_t drawable)
                                g_key_why[1] / frames, g_key_why[2] / frames, g_key_why[3] / frames, g_key_why[4] / frames,
                                g_key_why[5] / frames, g_key_why[7] / frames, g_key_why[6] / frames);
                     memset(g_key_why, 0, sizeof g_key_why);
+                    extern uint32_t g_empty_passes[2];
+                    rt_log("[fps]   empty passes: %u skipped, %u drawn (their clears) per frame\n",
+                           g_empty_passes[0] / frames, g_empty_passes[1] / frames);
+                    memset(g_empty_passes, 0, sizeof g_empty_passes);
                     memset(g_batch_why, 0, sizeof g_batch_why);
                     g_batched_draws = g_batches = 0;
                 }

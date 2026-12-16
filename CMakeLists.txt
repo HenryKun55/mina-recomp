@@ -162,6 +162,10 @@ if(VITA)
   # room after the code for vita-elf-create's SCE data (4 KiB+): without it the link fails when
   # the code happens to end just short of a 64 KiB boundary ("segment 1 overlaps")
   target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000)
+  # MINA_SCENELOG (runtime/src/scenelog.c): the GXM scenes our GL calls make
+  target_link_options(mina PRIVATE -Wl,--wrap=glBindFramebuffer -Wl,--wrap=glViewport -Wl,--wrap=vglRestartScene
+    -Wl,--wrap=glDrawArrays -Wl,--wrap=glDrawElements -Wl,--wrap=glDrawArraysInstanced
+    -Wl,--wrap=glDrawElementsInstanced -Wl,--wrap=glClear)
   if(MINA_LTO)
     target_link_options(mina PRIVATE -flto=auto ${MINA_ARCH_FLAGS} -ffp-contract=off -fno-strict-aliasing)
   endif()
