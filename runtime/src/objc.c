@@ -887,7 +887,7 @@ void objc_refsites_report(void)
     for (int i = 0; i < 64 && refsites[i].ra; i++)
         rt_log("[refsites] %s at %p: +%d -%d\n", refsites_cls, (void *)refsites[i].ra, refsites[i].plus, refsites[i].minus);
 }
-uint64_t objc_retain_obj(uint64_t a)
+static inline __attribute__((always_inline)) uint64_t retain_body(uint64_t a)
 {
     Obj *o = obj_tagged(a);              /* (a host object: the common case, inline) */
     if (!o)
@@ -901,6 +901,14 @@ uint64_t objc_retain_obj(uint64_t a)
             objc_trace_ref(o, "retain");
     }
     return a;
+}
+uint64_t objc_retain_obj(uint64_t a) { return retain_body(a); }
+/* the same, a symbol of its own: what an a/b's turn retains, told apart in the profile */
+uint64_t objc_retain_obj_ab(uint64_t a)
+{
+    const uint64_t r = retain_body(a);
+    __asm__ volatile("" ::: "memory");
+    return r;
 }
 
 /* ---- weak references -------------------------------------------------------------
@@ -1001,7 +1009,9 @@ static void destroy(Ctx *c, uint64_t a)
     objc_send(c, a, "dealloc", 0);
 }
 
-void objc_release_obj(uint64_t a)
+/* debug: called with an object whose references reached 0 (MINA_VERIFY_BORROW) */
+void (*g_objc_zero_hook)(uint64_t);
+static inline __attribute__((always_inline)) void release_body(uint64_t a)
 {
     Obj *o = a ? obj_tagged(a) : NULL;
     if (!o)
@@ -1014,12 +1024,20 @@ void objc_release_obj(uint64_t a)
     if (o->traced)
         objc_trace_ref(o, "release");
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_SEQ_CST) == 0) {
+        if (__builtin_expect(g_objc_zero_hook != NULL, 0))
+            g_objc_zero_hook(a);
         if (o->cls->gpu_lifetime && gpu_hold(o))
             return;
         if (o->weak)
             weak_clear(o);
         destroy(thread_ctx(), a);
     }
+}
+void objc_release_obj(uint64_t a) { release_body(a); }
+void objc_release_obj_ab(uint64_t a)
+{
+    release_body(a);
+    __asm__ volatile("" ::: "memory");
 }
 
 /* NSObject -dealloc: host destructors along the chain, then the memory. */

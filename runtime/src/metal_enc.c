@@ -2,6 +2,7 @@
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
+#include <pthread.h>
 #include <stddef.h>
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
@@ -146,6 +147,7 @@ static void bind_release(Binding *b)
     memset(b, 0, sizeof *b);
 }
 
+static void enc_drop(REnc *e, uint64_t o);
 static void renc_dealloc(void *h)
 {
     REnc *e = h;
@@ -153,18 +155,21 @@ static void renc_dealloc(void *h)
         bind_release(&e->vb[i]);
         bind_release(&e->fb[i]);
     }
+    /* (nil slots, most of them: no call) */
     for (int i = 0; i < 16; i++) {
-        objc_release_obj(e->vtex[i]);
-        objc_release_obj(e->ftex[i]);
-        objc_release_obj(e->vsamp[i]);
-        objc_release_obj(e->fsamp[i]);
+        enc_drop(e, e->vtex[i]);
+        enc_drop(e, e->ftex[i]);
+        enc_drop(e, e->vsamp[i]);
+        enc_drop(e, e->fsamp[i]);
     }
     for (int i = 0; i < MAX_COLOR; i++) {
-        objc_release_obj(e->color_obj[i]);
-        objc_release_obj(e->resolve_obj[i]);
+        if (e->color_obj[i])
+            objc_release_obj(e->color_obj[i]);
+        if (e->resolve_obj[i])
+            objc_release_obj(e->resolve_obj[i]);
     }
-    objc_release_obj(e->pipeline);
-    objc_release_obj(e->ds);
+    enc_drop(e, e->pipeline);
+    enc_drop(e, e->ds);
 }
 
 Class cls_RenderEnc;
@@ -1054,21 +1059,46 @@ static void re_setFragmentBytes(Ctx *c) { set_bytes(&((REnc *)objc_host(SELF))->
 /* bumped by every change to the state a batch is keyed on (batch_key):
  * while it holds, a draw's key is the batch's */
 static uint32_t g_kgen;
-static void set_obj(uint64_t *slot, uint64_t v)
+static void set_obj(REnc *e, uint64_t *slot, uint64_t v)
 {
     if (*slot == v)
         return;
     g_kgen++;
-    objc_retain_obj(v);
-    objc_release_obj(*slot);
+    if (v)
+        objc_retain_obj(v);
+    enc_drop(e, *slot);
     *slot = v;
 }
-static void re_setVertexTexture(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->vtex[MARG(1) & 15], MARG(0)); }
-static void re_setFragmentTexture(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->ftex[MARG(1) & 15], MARG(0)); }
-static void re_setVertexSampler(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->vsamp[MARG(1) & 15], MARG(0)); }
-static void re_setFragmentSampler(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->fsamp[MARG(1) & 15], MARG(0)); }
-static void re_setPipeline(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->pipeline, MARG(0)); }
-static void re_setDepthStencil(Ctx *c) { set_obj(&((REnc *)objc_host(SELF))->ds, MARG(0)); }
+static void re_setVertexTexture(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->vtex[MARG(1) & 15], MARG(0));
+}
+static void re_setFragmentTexture(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->ftex[MARG(1) & 15], MARG(0));
+}
+static void re_setVertexSampler(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->vsamp[MARG(1) & 15], MARG(0));
+}
+static void re_setFragmentSampler(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->fsamp[MARG(1) & 15], MARG(0));
+}
+static void re_setPipeline(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->pipeline, MARG(0));
+}
+static void re_setDepthStencil(Ctx *c)
+{
+    REnc *e = objc_host(SELF);
+    set_obj(e, &e->ds, MARG(0));
+}
 static void re_setStencilRef(Ctx *c) { g_kgen++; ((REnc *)objc_host(SELF))->stencil_ref = (uint32_t)MARG(0); }
 static void re_setCull(Ctx *c) { g_kgen++; ((REnc *)objc_host(SELF))->cull = (uint32_t)MARG(0); }
 static void re_setWinding(Ctx *c) { g_kgen++; ((REnc *)objc_host(SELF))->winding = (uint32_t)MARG(0); }
@@ -2071,40 +2101,33 @@ static struct {
     uint32_t ni, icap;
     uint64_t held[34];           /* objects kept alive while held (a texture released between draws) */
     int nheld;
-    /* the flush before a new batch: the held objects the encoder holds too (its pipeline,
-     * depth/stencil state, the textures and samplers the new batch would hold: keep[]) are not
-     * released (pend) but handed to the new batch, which would retain them again; any left are
-     * released after it (none of them is a last reference: the encoder's stays) */
-    int keep, nkeep, npend;
-    uint64_t kept[18], pend[34];
+    /* borrowed: the batch's objects are all its encoder's (its pipeline, depth/stencil state,
+     * textures and samplers, as batch_key takes them), so instead of a reference of its own
+     * for each, the encoder's references are kept: one the encoder lets go of (enc_drop: a slot
+     * set to another object, or the encoder freed) while the batch holds that object is released
+     * at the flush (def), as the batch's own would have been. Otherwise (MINA_NO_BORROW) each
+     * held object retained and released at the flush */
+    int borrowed, ndef;
+    uint64_t def[64];
 } B;
-/* MINA_HOLD_AB=1: the batch's references reused and not by turns of 32 presented frames; their
- * retains and releases through these (not tail calls: the profile's caller of objc_retain_obj and
- * objc_release_obj tells the turns apart) */
+/* MINA_HOLD_AB=1: the batch's objects borrowed and not by turns of 32 presented frames (as a
+ * batch begins); its own retains and releases through these (not tail calls: the profile's caller
+ * of objc_retain_obj and objc_release_obj tells them apart) */
 static int g_hold_ab;
-static __attribute__((noinline)) uint64_t hold_retain_on(uint64_t o)
-{
-    const uint64_t r = objc_retain_obj(o);
-    __asm__ volatile("" ::: "memory");
-    return r;
-}
 static volatile uint32_t hold_off_calls;   /* (keeps the linker from folding on and off) */
 static __attribute__((noinline)) uint64_t hold_retain_off(uint64_t o)
 {
+    extern uint64_t objc_retain_obj_ab(uint64_t);
     hold_off_calls++;
-    const uint64_t r = objc_retain_obj(o);
+    const uint64_t r = objc_retain_obj_ab(o);
     __asm__ volatile("" ::: "memory");
     return r;
 }
-static __attribute__((noinline)) void hold_release_on(uint64_t o)
-{
-    objc_release_obj(o);
-    __asm__ volatile("" ::: "memory");
-}
 static __attribute__((noinline)) void hold_release_off(uint64_t o)
 {
+    extern void objc_release_obj_ab(uint64_t);
     hold_off_calls += 2;
-    objc_release_obj(o);
+    objc_release_obj_ab(o);
     __asm__ volatile("" ::: "memory");
 }
 static int hold_turn_off(void)
@@ -2115,42 +2138,108 @@ static int hold_turn_off(void)
 static inline uint64_t hold_retain(uint64_t o)
 {
     if (__builtin_expect(g_hold_ab, 0))
-        return hold_turn_off() ? hold_retain_off(o) : hold_retain_on(o);
+        return hold_retain_off(o);
     return objc_retain_obj(o);
 }
 static inline void hold_release(uint64_t o)
 {
     if (__builtin_expect(g_hold_ab, 0)) {
-        if (hold_turn_off())
-            hold_release_off(o);
-        else
-            hold_release_on(o);
+        hold_release_off(o);
         return;
     }
     objc_release_obj(o);
 }
-static int is_kept(uint64_t o)
+static int g_no_borrow;              /* MINA_NO_BORROW=1: the batch retains what it holds */
+static int g_verify_borrow;          /* MINA_VERIFY_BORROW=1: no borrowed object at its last reference */
+static uint32_t borrow_bad, borrow_checked, borrow_deferred, borrow_last;
+static int g_borrow_nodefer;         /* MINA_VERIFY_BORROW=2: no release deferred (the check's own test: it must see some) */
+static int batch_held(uint64_t o)
 {
-    for (int i = 0; i < B.nkeep; i++)
-        if (B.kept[i] == o)
+    for (int i = 0; i < B.nheld; i++)
+        if (B.held[i] == o)
             return 1;
     return 0;
 }
-/* a reference for the new batch: one left by the flush, or a new one */
-static uint64_t hold_obj(uint64_t o)
+static void batch_flush(void);
+/* an object the batch holds: the encoder's reference (borrowed) or its own */
+static inline uint64_t hold_obj(uint64_t o) { return B.borrowed ? o : hold_retain(o); }
+/* the encoder e lets go of its reference to o */
+static pthread_t borrow_thread;      /* (verify: the batch's thread) */
+static void enc_drop(REnc *e, uint64_t o)
 {
-    for (int i = 0; i < B.npend; i++)
-        if (B.pend[i] == o) {
-            B.pend[i] = B.pend[--B.npend];
-            return o;
+    if (!o)
+        return;
+    if (__builtin_expect(g_verify_borrow, 0) && !pthread_equal(pthread_self(), borrow_thread) && borrow_bad++ < 10)
+        rt_log("[verify] batch borrow: an encoder's reference let go of on another thread than the batch's\n");
+    if (B.n && B.borrowed && B.key.e == e && batch_held(o) && (++borrow_deferred, !g_borrow_nodefer)) {
+        if (__builtin_expect(g_verify_borrow, 0)) {
+            Obj *ob = objc_obj(o);
+            if (ob && ob->refs == 1)
+                borrow_last++;            /* (the encoder's was its last: without the batch, freed now) */
         }
-    return hold_retain(o);
+        if (B.ndef < 64) {
+            B.def[B.ndef++] = o;
+            return;
+        }
+        batch_flush();
+    }
+    objc_release_obj(o);
 }
-static void pend_drop(void)
+/* MINA_VERIFY_BORROW, at a flush: every object held alive (its references reached 0 nowhere:
+ * borrow_zero) */
+static void borrow_check_held(void)
 {
-    for (int i = 0; i < B.npend; i++)
-        hold_release(B.pend[i]);
-    B.npend = 0;
+    for (int i = 0; i < B.nheld; i++) {
+        Obj *o = objc_obj(B.held[i]);
+        if ((!o || o->refs < 1) && borrow_bad++ < 10)
+            rt_log("[verify] batch borrow: %#llx gone at the flush\n", (unsigned long long)B.held[i]);
+    }
+}
+/* MINA_VERIFY_BORROW=3: the check's own test, once, before any batch: a real object (an encoder
+ * object, nothing bound) held by a made-up batch whose encoder lets go of it, the release
+ * deferred and then not; the second must be caught twice (its last reference while held, and
+ * gone at the flush), the first not at all */
+extern Class cls_RenderEnc;
+static void borrow_selftest(Ctx *c)
+{
+    /* (freeing the object sends it -dealloc on this thread's context: the draw's registers kept) */
+    uint64_t x[31];
+    memcpy(x, c->x, sizeof x);
+    static char dummy;
+    uint32_t caught[2];
+    for (int nodefer = 0; nodefer < 2; nodefer++) {
+        const uint64_t o = objc_new_object(&cls_RenderEnc);
+        const uint32_t bad0 = borrow_bad;
+        const int nd0 = g_borrow_nodefer;
+        g_borrow_nodefer = nodefer;
+        B.n = 1;
+        B.borrowed = 1;
+        B.key.e = (REnc *)&dummy;
+        B.nheld = 1;
+        B.held[0] = o;
+        B.ndef = 0;
+        enc_drop((REnc *)&dummy, o);      /* (its only reference: the "encoder's") */
+        borrow_check_held();
+        B.n = 0;
+        B.nheld = 0;
+        for (int i = 0; i < B.ndef; i++)
+            objc_release_obj(B.def[i]);
+        B.ndef = 0;
+        B.borrowed = 0;
+        B.key.e = NULL;
+        g_borrow_nodefer = nd0;
+        caught[nodefer] = borrow_bad - bad0;
+        borrow_bad = bad0;
+    }
+    memcpy(c->x, x, sizeof x);
+    rt_log("[verify] batch borrow self-test: deferred %u caught (want 0), not deferred %u caught (want 2): %s\n", caught[0],
+           caught[1], caught[0] == 0 && caught[1] == 2 ? "ok" : "FAILED");
+}
+/* MINA_VERIFY_BORROW: objc_release_obj's call when an object's references reach 0 */
+static void borrow_zero(uint64_t a)
+{
+    if (B.n && B.borrowed && batch_held(a) && borrow_bad++ < 10)
+        rt_log("[verify] batch borrow: %#llx at its last reference while the batch holds it\n", (unsigned long long)a);
 }
 static int batch_on = -1;
 uint32_t g_batched_draws, g_batches;
@@ -2585,12 +2674,22 @@ static void batch_flush(void)
     B.n = 0;
     B.nv = 0;
     B.ni = 0;
-    for (int i = 0; i < B.nheld; i++) {
-        if (B.keep && is_kept(B.held[i]))
-            B.pend[B.npend++] = B.held[i];        /* (held by the encoder too: not its last) */
-        else
-            hold_release(B.held[i]);
+    if (B.borrowed) {
+        if (__builtin_expect(g_verify_borrow, 0)) {
+            borrow_check_held();
+            if ((++borrow_checked & 0xfff) == 0)
+                rt_log("[verify] batch borrow: %u batches checked, %u differ (%u releases deferred, or with MINA_VERIFY_BORROW=2 not; %u of them the last reference)\n",
+                       borrow_checked, borrow_bad, borrow_deferred, borrow_last);
+        }
+        const int nd = B.ndef;
+        B.ndef = 0;
+        B.nheld = 0;
+        for (int i = 0; i < nd; i++)
+            objc_release_obj(B.def[i]);
+        return;
     }
+    for (int i = 0; i < B.nheld; i++)
+        hold_release(B.held[i]);
     B.nheld = 0;
 }
 
@@ -2604,15 +2703,21 @@ void metal_batch_forget(MPipeline *bp)
 /* drawIndexedPrimitives through the batch: 1 when it was taken (held, or
  * nothing to draw); otherwise what is held is drawn and the caller draws it */
 static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32_t count, uint32_t type);
-static int g_no_hold_reuse;          /* MINA_NO_HOLD_REUSE=1: the flush releases all, the batch retains all */
-static int g_verify_hold;            /* MINA_VERIFY_HOLD=1: the references counted around each */
 static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
 {
     if (batch_on < 0) {
         batch_on = getenv("MINA_NO_BATCH") == NULL;
-        g_no_hold_reuse = getenv("MINA_NO_HOLD_REUSE") != NULL;
-        g_verify_hold = getenv("MINA_VERIFY_HOLD") != NULL;
+        g_no_borrow = getenv("MINA_NO_BORROW") != NULL;
+        g_verify_borrow = getenv("MINA_VERIFY_BORROW") != NULL;
+        g_borrow_nodefer = g_verify_borrow && atoi(getenv("MINA_VERIFY_BORROW")) == 2;
         g_hold_ab = getenv("MINA_HOLD_AB") != NULL;
+        if (g_verify_borrow) {
+            extern void (*g_objc_zero_hook)(uint64_t);
+            borrow_thread = pthread_self();
+            g_objc_zero_hook = borrow_zero;
+            if (atoi(getenv("MINA_VERIFY_BORROW")) == 3)
+                borrow_selftest(c);
+        }
         g_ub_ab = getenv("MINA_UB_AB") != NULL;
         g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
     }
@@ -2655,77 +2760,10 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
     } else if (B.n) {
         g_batch_why[!idx ? 3 : B.key.e != e ? 4 : 5]++;
     }
-    if (!idx || !B.n) {
-        batch_flush();
-        return idx ? batch_begin(c, e, p, idx, count, type) : 0;
-    }
-    /* the objects the new batch would hold (as batch_key takes them): all the encoder's */
-    B.nkeep = 0;
-    B.kept[B.nkeep++] = e->pipeline;
-    if (e->ds)
-        B.kept[B.nkeep++] = e->ds;
-    for (int i = 0; i < p->ntex && i < 8; i++) {
-        const int t = p->texb[i].tex & 15, sm = p->texb[i].samp;
-        const uint64_t tx = p->texb[i].stage ? e->ftex[t] : e->vtex[t];
-        const uint64_t sp = sm < 0 ? 0 : p->texb[i].stage ? e->fsamp[sm & 15] : e->vsamp[sm & 15];
-        if (tx)
-            B.kept[B.nkeep++] = tx;
-        if (sp)
-            B.kept[B.nkeep++] = sp;
-    }
-    B.keep = !g_no_hold_reuse && !(g_hold_ab && hold_turn_off());
-    if (__builtin_expect(g_verify_hold, 0)) {
-        /* every object of the old and new holds: its references after must be those before, less
-         * one for each old hold, plus one for each new hold (what releasing all and retaining all
-         * does); none deferred may be at its last one */
-        uint64_t obj[68];
-        int32_t want[68];
-        int no = 0;
-        for (int i = 0; i < B.nheld; i++) {
-            int k = 0;
-            while (k < no && obj[k] != B.held[i])
-                k++;
-            if (k == no) {
-                obj[no] = B.held[i];
-                Obj *o = objc_obj(B.held[i]);
-                want[no++] = o ? (int32_t)o->refs : -1000000;
-            }
-            want[k]--;
-        }
-        batch_flush();
-        B.keep = 0;
-        static uint32_t checked, bad;
-        for (int i = 0; i < B.npend; i++) {
-            Obj *o = objc_obj(B.pend[i]);
-            if ((!o || o->refs < 2) && bad++ < 10)
-                rt_log("[verify] batch holds: %#llx deferred at its last reference\n", (unsigned long long)B.pend[i]);
-        }
-        const int r = batch_begin(c, e, p, idx, count, type);
-        pend_drop();
-        const int nold = no;              /* (objects only in the new holds: not checked) */
-        for (int i = 0; i < B.nheld; i++) {
-            int k = 0;
-            while (k < nold && obj[k] != B.held[i])
-                k++;
-            if (k < nold)
-                want[k]++;
-        }
-        checked++;
-        for (int k = 0; k < no; k++) {
-            Obj *o = objc_obj(obj[k]);
-            if ((!o || (int32_t)o->refs != want[k]) && bad++ < 10)
-                rt_log("[verify] batch holds: %#llx has %d references, %d expected\n", (unsigned long long)obj[k],
-                       o ? (int)o->refs : -1, (int)want[k]);
-        }
-        if ((checked & 0xfff) == 0)
-            rt_log("[verify] batch holds: %u flushes checked, %u differ\n", checked, bad);
-        return r;
-    }
     batch_flush();
-    B.keep = 0;
-    const int r = batch_begin(c, e, p, idx, count, type);
-    pend_drop();
-    return r;
+    if (!idx)
+        return 0;
+    return batch_begin(c, e, p, idx, count, type);
 }
 static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32_t count, uint32_t type)
 {
@@ -2758,6 +2796,8 @@ static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32
     B.kgen = g_kgen;
     B.n = 1;
     B.nheld = 0;
+    B.ndef = 0;
+    B.borrowed = !g_no_borrow && !(g_hold_ab && hold_turn_off());
     B.held[B.nheld++] = hold_obj(e->pipeline);
     if (e->ds)
         B.held[B.nheld++] = hold_obj(e->ds);
@@ -2772,6 +2812,12 @@ static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32
     return 1;
 }
 #else
+static void enc_drop(REnc *e, uint64_t o)
+{
+    (void)e;
+    if (o)
+        objc_release_obj(o);
+}
 static void batch_flush(void) {}
 static int batch_pending(void) { return 0; }
 #endif
