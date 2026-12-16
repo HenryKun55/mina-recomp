@@ -124,6 +124,7 @@ typedef struct REnc {
     int vp_set, sc_set;
     float depth_bias, depth_slope;       /* setDepthBias:slopeScale:clamp: (applied at each draw) */
     int to_display;                      /* Vita: the drawable's pass draws to the screen */
+    struct MTexture *standin;            /* Vita: the stand-in this pass draws on the screen instead */
     int folded;                          /* Vita: its copy was folded (fold_pass), nothing drawn yet */
     int depth_stale;                     /* Vita: the depth in memory is not the pass's (depth_by_shader) */
     int depth_lost;                      /* Vita: a depth_by_shader draw would have written depth (fs) */
@@ -302,19 +303,23 @@ static void fold_source_changes(MTexture *t)
         }
 }
 
+static void standin_materialize(MTexture *t, const char *why);
 void metal_fold_read(MTexture *t)
 {
     if (t->read_alias)
         fold_draw(t);
     fold_check_stale(t);
+    standin_materialize(t, "a copy or read-back");
 }
 void metal_fold_write(MTexture *t)
 {
     fold_source_changes(t);
     metal_fold_read(t);             /* a partial write keeps the rest */
 }
+void metal_standin_forget(MTexture *t);
 void metal_fold_forget(MTexture *t)
 {
+    metal_standin_forget(t);
     fold_source_changes(t);
     if (t->read_alias)
         fold_drop(t);
@@ -419,6 +424,12 @@ static void fold_pass_targets(REnc *e)
         if (!x)
             continue;
         fold_source_changes(x);
+        if (x->on_screen) {
+            if (e->clear_mask & (1u << i))
+                x->on_screen = 0;
+            else
+                standin_materialize(x, "loaded by a pass");
+        }
         if (x->read_alias) {
             if (e->folded && i == 0) {
                 fold_drop(x);           /* more draws after the folded copy: drawn in the pass (pass_begin) */
@@ -457,6 +468,10 @@ static int fold_draw_reads(REnc *e, MPipeline *p)
             moved = 1;
         }
         fold_check_stale(mt);
+        if (mt->on_screen) {
+            standin_materialize(mt, "sampled");
+            moved = 1;
+        }
     }
     return moved;
 }
@@ -464,6 +479,173 @@ static int fold_draw_reads(REnc *e, MPipeline *p)
 void metal_fold_read(MTexture *t) { (void)t; }
 void metal_fold_write(MTexture *t) { (void)t; }
 void metal_fold_forget(MTexture *t) { (void)t; }
+#endif
+
+/* ---- display stand-ins (Vita) ----------------------------------------------------------
+ * The game draws its frame (960x544) into a texture of its own, then copies it whole into
+ * the drawable; present copied that to the screen: a whole-screen scene for a copy. A
+ * texture copied that way (be_copyTexture, blit) becomes a stand-in: its next pass that
+ * clears it draws straight to the screen (to_display, as the drawable's own passes do),
+ * and the copy into the drawable leaves the screen as it is. Its contents then live in that
+ * display buffer (on_screen): anything reading or loading it first, or the display buffer
+ * being drawn again, puts them back into its memory (standin_materialize: the display
+ * buffer's rows read after the GPU is done). Off unless MINA_STANDIN=1: the bytes are not
+ * proven the same yet (Vita3K keeps the GPU's surfaces out of memory, so the check below
+ * compares nothing there; on the console it does). MINA_VERIFY_STANDIN=1 (implies it):
+ * the pass is also drawn into the texture, and at the copy into the drawable the texture is
+ * read, filled from the screen and read again: both must be the same bytes; a meaningful
+ * run has the screen's rows matching the texture's one way up only. */
+#if defined(__vita__)
+extern void *gxm_color_surfaces_addr[];
+extern unsigned int gxm_back_buffer_index;
+extern int DISPLAY_STRIDE;
+static int standin_mode(void)                /* 0 off, 1 on, 2 on and checked */
+{
+    static int m = -1;
+    if (m < 0)
+        m = getenv("MINA_VERIFY_STANDIN") ? 2 : getenv("MINA_STANDIN") ? 1 : 0;
+    return m;
+}
+static MTexture *standins[4];
+static int nstandins;
+/* display row y holds the texture's row standin_row(y) */
+#define STANDIN_FLIP 0
+static int standin_row(int y, int h) { return STANDIN_FLIP ? h - 1 - y : y; }
+static uint32_t standin_materializations;
+static void standin_materialize(MTexture *t, const char *why)
+{
+    if (!t->on_screen)
+        return;
+    t->on_screen = 0;
+    GL_DIRTY();
+    glFinish();
+    const int w = (int)t->width, h = (int)t->height;
+    uint8_t *px = malloc((size_t)w * h * 4);
+    const uint8_t *scr = t->screen_mem;
+    for (int y = 0; y < h; y++)
+        memcpy(px + (size_t)standin_row(y, h) * w * 4, scr + (size_t)y * DISPLAY_STRIDE * 4, (size_t)w * 4);
+    glBindTexture(GL_TEXTURE_2D, t->gl);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    free(px);
+    standin_materializations++;
+    if (why) {
+        /* a stand-in read some other way than the copy into the drawable: drawn as before from now on */
+        if (t->materialized++ >= 4 && !t->no_standin) {
+            t->no_standin = 1;
+            rt_log("metal: a %ux%u display stand-in is read (%s): drawn into its texture from now on\n", t->width,
+                   t->height, why);
+        }
+    }
+}
+/* a display scene starts in the back buffer: stand-ins whose contents it holds go back first */
+static void standin_guard(void)
+{
+    void *const back = gxm_color_surfaces_addr[gxm_back_buffer_index];
+    for (int i = 0; i < nstandins; i++)
+        if (standins[i]->on_screen && standins[i]->screen_mem == back)
+            standin_materialize(standins[i], "the display buffer drawn again");
+}
+static void standin_add(MTexture *t)
+{
+    for (int i = 0; i < nstandins; i++)
+        if (standins[i] == t)
+            return;
+    if (nstandins < 4)
+        standins[nstandins++] = t;
+    else
+        t->no_standin = 1;
+}
+void metal_standin_guard(void) { standin_guard(); }
+void metal_standin_forget(MTexture *t)
+{
+    for (int i = 0; i < nstandins; i++)
+        if (standins[i] == t) {
+            standins[i] = standins[--nstandins];
+            break;
+        }
+    t->on_screen = 0;
+    t->standin = 0;
+}
+/* the pass's draws go to the texture (on 1) or back to the screen (0): MINA_VERIFY_STANDIN draws them twice */
+static void apply_viewport(REnc *e);
+static int screen_y(REnc *e, int y, int h);
+static void standin_dup(REnc *e, int on)
+{
+    GL_DIRTY();
+    e->to_display = !on;
+    e->fbo = on ? metal_tex_fbo(e->standin, 0) : 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, e->fbo);
+    glViewport(0, 0, (GLsizei)e->tw, (GLsizei)e->th);
+    glDepthRange(-1.0, 1.0);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, (GLsizei)e->tw, (GLsizei)e->th);
+    if (e->vp_set)
+        apply_viewport(e);
+    if (e->sc_set)
+        glScissor(e->sc[0], screen_y(e, e->sc[1], e->sc[3]), e->sc[2], e->sc[3]);
+}
+static void standin_read(MTexture *t, uint8_t *px)
+{
+    GL_DIRTY();
+    glFinish();
+    glBindFramebuffer(GL_FRAMEBUFFER, metal_tex_fbo(t, 0));
+    glReadPixels(0, 0, (GLsizei)t->width, (GLsizei)t->height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+/* MINA_VERIFY_STANDIN: at the copy into the drawable, the texture as drawn (A), the screen's
+ * rows both ways up, then the texture filled from the screen (B): A and B must be the same */
+static void standin_check(MTexture *t)
+{
+    static uint32_t checked, bad, flip_ok, noflip_ok;
+    const int w = (int)t->width, h = (int)t->height;
+    const size_t n = (size_t)w * h * 4;
+    uint8_t *a = malloc(n), *b = malloc(n);
+    standin_read(t, a);
+    const uint8_t *scr = t->screen_mem;
+    int nf = 1, f = 1;
+    for (int y = 0; y < h && (nf || f); y++) {
+        const uint8_t *row = scr + (size_t)y * DISPLAY_STRIDE * 4;
+        if (nf && memcmp(row, a + (size_t)y * w * 4, (size_t)w * 4))
+            nf = 0;
+        if (f && memcmp(row, a + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4))
+            f = 0;
+    }
+    noflip_ok += nf;
+    flip_ok += f;
+    standin_materialize(t, NULL);
+    standin_read(t, b);
+    const int differs = memcmp(a, b, n) != 0;
+    checked++;
+    bad += differs;
+    if (differs || (checked & 63) == 1)
+        rt_log("[verify] standin: %u frames checked, %u differ (the screen's rows matched the texture's as they are %u "
+               "times, upside down %u)\n", checked, bad, noflip_ok, flip_ok);
+    free(a);
+    free(b);
+}
+/* the copy of a whole texture into the drawable: 1 when its contents are on the screen already */
+int metal_standin_copy(MTexture *s, MTexture *d)
+{
+    if (!standin_mode() || !direct_display())
+        return 0;
+    if (s->on_screen && s->screen_mem == gxm_color_surfaces_addr[gxm_back_buffer_index]) {
+        if (standin_mode() == 2)
+            standin_check(s);
+        d->on_display = 1;
+        d->alias = NULL;
+        return 1;
+    }
+    if (!s->no_standin && !s->is_drawable && !s->is_rb && !s->shift && s->mips <= 1 &&
+        (s->format == 80 || s->format == 70)) {
+        s->standin = 1;
+        standin_add(s);
+    }
+    return 0;
+}
+#else
+void metal_standin_guard(void) {}
+void metal_standin_forget(MTexture *t) { (void)t; }
+int metal_standin_copy(MTexture *s, MTexture *d) { (void)s; (void)d; return 0; }
 #endif
 
 /* The pass's framebuffer, clears and recorded viewport/scissor: at its first
@@ -494,8 +676,33 @@ static void pass_begin(REnc *e)
     }
 #endif
 #if defined(__vita__)
+    {
+        MTexture *x = e->color[0];
+        int only = 1;
+        for (int i = 1; i < MAX_COLOR; i++)
+            only &= !e->color[i];
+        if (x && x->standin && !x->no_standin && standin_mode() && direct_display() && only && !e->dtex &&
+            !e->stex && !e->resolve[0] && !e->levels[0] && (e->clear_mask & 1) && x->width == 960 &&
+            x->height == 544) {
+            standin_guard();
+            if (standin_mode() == 2) {          /* the texture too, from the same clear */
+                glBindFramebuffer(GL_FRAMEBUFFER, metal_tex_fbo(x, 0));
+                glDisable(GL_SCISSOR_TEST);
+                glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearBufferfv(GL_COLOR, 0, e->clear_color[0]);
+            }
+            e->standin = x;
+            x->on_screen = 1;
+            x->screen_mem = gxm_color_surfaces_addr[gxm_back_buffer_index];
+        }
+    }
+    if (e->standin) {
+        e->to_display = 1;
+        e->fbo = 0;
+    } else
     /* the drawable is the screen: its passes draw there, no copy at present */
     if (e->color[0] && e->color[0]->is_drawable && !e->dtex && !e->stex && direct_display()) {
+        standin_guard();
         e->to_display = 1;
         e->fbo = 0;
         e->color[0]->on_display = 1;
@@ -2053,7 +2260,11 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
 {
     if (batch_on < 0)
         batch_on = getenv("MINA_NO_BATCH") == NULL;
-    if (!batch_on || g_framelog || !e->pipeline) {
+    if (!batch_on || g_framelog || !e->pipeline
+#if defined(__vita__)
+        || (e->standin && standin_mode() == 2)
+#endif
+    ) {
         batch_flush();
         return 0;
     }
@@ -2187,8 +2398,21 @@ static uint64_t mono_ns(void)
             call;                                                                              \
         }                                                                                      \
     } while (0)
-static void re_drawPrimitives(Ctx *c) { TIMED(g_draw_ns, draw_arrays(c, 1)); }
-static void re_drawPrimitivesInstanced(Ctx *c) { TIMED(g_draw_ns, draw_arrays(c, (uint32_t)MARG(3))); }
+/* MINA_VERIFY_STANDIN: a stand-in pass's draws go to its texture as well */
+static void draw_twice(Ctx *c, void (*fn)(Ctx *, uint32_t), uint32_t instances)
+{
+    fn(c, instances);
+#if defined(__vita__)
+    REnc *e = objc_host(SELF);
+    if (e->standin && e->begun && standin_mode() == 2) {
+        standin_dup(e, 1);
+        fn(c, instances);
+        standin_dup(e, 0);
+    }
+#endif
+}
+static void re_drawPrimitives(Ctx *c) { TIMED(g_draw_ns, draw_twice(c, draw_arrays, 1)); }
+static void re_drawPrimitivesInstanced(Ctx *c) { TIMED(g_draw_ns, draw_twice(c, draw_arrays, (uint32_t)MARG(3))); }
 
 /* drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:[instanceCount:] */
 /* MINA_DRAWPROF: the indexed draws' time by step (setup, vertices, indices, the GL draw), logged with MINA_FPS */
@@ -2266,8 +2490,8 @@ static void draw_indexed(Ctx *c, uint32_t instances)
     DP_MARK(3);
     gl_check("drawElements");
 }
-static void re_drawIndexed(Ctx *c) { TIMED(g_draw_ns, draw_indexed(c, 1)); }
-static void re_drawIndexedInstanced(Ctx *c) { TIMED(g_draw_ns, draw_indexed(c, (uint32_t)MARG(5))); }
+static void re_drawIndexed(Ctx *c) { TIMED(g_draw_ns, draw_twice(c, draw_indexed, 1)); }
+static void re_drawIndexedInstanced(Ctx *c) { TIMED(g_draw_ns, draw_twice(c, draw_indexed, (uint32_t)MARG(5))); }
 static void re_endEncoding_timed(Ctx *c)
 {
     uint64_t t0 = mono_ns();
@@ -2371,6 +2595,16 @@ static void be_copyTextureRegion(Ctx *c)
                    (unsigned long long)MARG(0), (unsigned long long)MARG(5));
         return;
     }
+    {
+        uint64_t so = MARG(3), sz = MARG(4), sp = c->sp;
+        uint64_t dor = rt_ld64(G(sp + 16));
+        if (d->is_drawable && !MARG(2) && !rt_ld64(G(sp + 8)) && !rt_ld64(G(so)) && !rt_ld64(G(so + 8)) && !rt_ld64(G(dor)) && !rt_ld64(G(dor + 8)) &&
+            rt_ld64(G(sz)) == s->width && rt_ld64(G(sz + 8)) == s->height && s->width == d->width &&
+            s->height == d->height && metal_standin_copy(s, d)) {
+            d->clear_valid = 0;
+            return;
+        }
+    }
     metal_fold_read(s);
     metal_fold_write(d);
     d->clear_valid = 0;
@@ -2426,6 +2660,12 @@ static void be_copyTexture(Ctx *c)
                    (unsigned long long)MARG(0), (unsigned long long)MARG(1));
         return;
     }
+#if defined(__vita__)
+    if (d->is_drawable && s->width == d->width && s->height == d->height && metal_standin_copy(s, d)) {
+        d->clear_valid = 0;
+        return;
+    }
+#endif
     metal_fold_read(s);
     metal_fold_write(d);
     d->clear_valid = 0;

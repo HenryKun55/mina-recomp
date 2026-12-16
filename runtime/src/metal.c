@@ -3340,8 +3340,11 @@ void metal_present(uint64_t drawable)
         /* the drawable's content: drawn on the screen already, or a texture
          * a blit only aliased (see be_copyTexture), or the drawable itself */
         MTexture *src = g_show_tex ? g_show_tex : t->alias ? t->alias : t;
-        if (g_show_tex || !t->on_display || !direct_display())
+        if (g_show_tex || !t->on_display || !direct_display()) {
+            void metal_standin_guard(void);
+            metal_standin_guard();
             vita_copy_quad(src, 0, 0, (float)src->width, (float)src->height, 0, 0, 0, 960, 544, 1);
+        }
         t->on_display = 0;
         t->alias = NULL;
         static int keep_show = -1;
