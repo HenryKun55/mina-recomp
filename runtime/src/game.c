@@ -5348,6 +5348,7 @@ typedef struct { uint32_t a, b, c, d; } PhysRec;
 static PhysRec phys_rec_buf[2][512];
 static int phys_rec_n[2], phys_rec_on = -1;   /* [0]: the game's calls, [1]: this one's */
 static uint32_t phys_q, phys_slots, phys_cand, phys_tn[3];
+uint32_t g_phys_q_total;   /* Overlap and Sweep queries so far (MINA_PU_SLOW) */
 static int phys_stats_on = -1;
 static void phys_stats_tick(void)
 {
@@ -5458,7 +5459,7 @@ static void phys_overlap(Ctx *c, int dry)
     if (n == 0)
         goto done;
     if (!dry)
-        phys_q++;
+        phys_q++, g_phys_q_total++;
     /* the shapes' bounds (the game's registers: types it has no case for reuse
        the previous shape's box, the first one the caller's v6/v7) */
     float h6[2] = {c->v[6].f[0], c->v[6].f[1]}, c7[2] = {c->v[7].f[0], c->v[7].f[1]};
@@ -5784,7 +5785,7 @@ static void phys_sweep(Ctx *c, int dry)
     if (n == 0)
         goto done;
     if (!dry)
-        phys_q++;
+        phys_q++, g_phys_q_total++;
     float h4[2] = {c->v[4].f[0], c->v[4].f[1]}, c5[2] = {c->v[5].f[0], c->v[5].f[1]};
     float ac[2] = {0.0f, 0.0f}, ah[2];
     ah[0] = ah[1] = hexf(0xfe7fffffu);
