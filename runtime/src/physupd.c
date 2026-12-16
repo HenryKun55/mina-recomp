@@ -23,6 +23,19 @@
 
 void f_9706d8_orig(Ctx *c);
 
+#if defined(__vita__)
+#include <psp2/kernel/processmgr.h>
+static uint64_t pu_now_us(void) { return sceKernelGetProcessTimeWide(); }
+#else
+#include <time.h>
+static uint64_t pu_now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+#endif
+
 /* the first live (clear) slot after slot p of a word of the free bitmap, 64: none */
 static inline uint32_t pu_next_live(uint64_t freebits, uint32_t p)
 {
@@ -4780,5 +4793,40 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
         return;
     }
 #endif
+    static int ab = -1;
+    if (ab < 0)
+        ab = getenv("MINA_PU_AB") != NULL;
+    if (ab) {   /* timed A/B on the game's clock, call by call: the game's code or this, the side drawn
+                 * at random (one call a fixed update: by turns would give each side one of the two
+                 * fixed updates of a frame). Logged: the mean and the median of each */
+        enum { PU_HB = 8192 };
+        static uint32_t rnd = 0x9e3779b9u, n[2], hist[2][PU_HB + 1];
+        static uint64_t us[2];
+        rnd ^= rnd << 13;
+        rnd ^= rnd >> 17;
+        rnd ^= rnd << 5;
+        const int orig = rnd >> 31;
+        const uint64_t t0 = pu_now_us();
+        if (orig)
+            f_9706d8_orig(c);
+        else
+            phys_update(c);
+        const uint64_t dt = pu_now_us() - t0;
+        us[orig] += dt;
+        hist[orig][dt < PU_HB ? dt : PU_HB]++;
+        if ((++n[orig] & 1023) == 0 && n[!orig] >= 1024) {
+            uint32_t med[2];
+            for (int k = 0; k < 2; k++) {
+                uint32_t acc = 0, b = 0;
+                while (b < PU_HB && (acc += hist[k][b]) * 2 < n[k])
+                    b++;
+                med[k] = b;
+            }
+            rt_log("[pu] PhysicsManager::Update, %u / %u calls: the game's code mean %.1f us, median %u; "
+                   "this mean %.1f us, median %u\n", n[1], n[0], us[1] / (double)n[1], med[1],
+                   us[0] / (double)n[0], med[0]);
+        }
+        return;
+    }
     phys_update(c);
 }
