@@ -2760,6 +2760,7 @@ static void par_start(Ctx *c)
     (void)c;
 #endif
 }
+volatile int g_par_active;     /* par_run with the worker (MINA_VERIFY_URF=2's log) */
 static void par_run(Ctx *c, ParFn fn, int n)
 {
     static uint32_t job;
@@ -2780,6 +2781,7 @@ static void par_run(Ctx *c, ParFn fn, int n)
     __atomic_store_n(&par_ndone, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&par_claim, job << 22 | (uint32_t)n << 11, __ATOMIC_RELEASE);
 #if defined(__vita__)
+    g_par_active = 1;
     sceKernelSignalSema(par_sem, 1);
 #endif
     int i, mine = 0;
@@ -2793,6 +2795,7 @@ static void par_run(Ctx *c, ParFn fn, int n)
     __atomic_fetch_add(&par_ndone, (uint32_t)mine, __ATOMIC_RELEASE);
     while (__atomic_load_n(&par_ndone, __ATOMIC_ACQUIRE) < (uint32_t)n)
         __asm__ volatile("yield");
+    g_par_active = 0;
 }
 
 static void rpu_par_unit(Ctx *c, int i, int thr)
