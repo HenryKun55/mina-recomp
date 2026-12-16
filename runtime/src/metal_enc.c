@@ -920,9 +920,9 @@ static void batch_flush(void);
 static int batch_pending(void);
 static void re_endEncoding(Ctx *c)
 {
+    REnc *e = objc_host(SELF);           /* (before the flush: see destroy in objc.c) */
     batch_flush();
     GL_DIRTY();
-    REnc *e = objc_host(SELF);
     if (e->ended)
         return;
     e->ended = 1;
@@ -2242,6 +2242,11 @@ static void borrow_zero(uint64_t a)
         rt_log("[verify] batch borrow: %#llx at its last reference while the batch holds it\n", (unsigned long long)a);
 }
 static int batch_on = -1;
+/* MINA_FORCE_DEALLOC=1: every flush frees an object (made for it: an encoder, nothing bound), its
+ * -dealloc on the draw's context, as a held texture's last reference let go of there would */
+static int g_force_dealloc;
+extern Class cls_RenderEnc;
+static void force_dealloc(void) { objc_release_obj(objc_new_object(&cls_RenderEnc)); }
 uint32_t g_batched_draws, g_batches;
 uint32_t g_batch_why[8];     /* a held batch not joined: key, constants, vertices, no index data, encoder, pipeline */
 
@@ -2671,6 +2676,8 @@ static void batch_flush(void)
     gl_check("batch");
     g_batches++;
     g_batched_draws += (uint32_t)B.n;
+    if (__builtin_expect(g_force_dealloc, 0))
+        force_dealloc();
     B.n = 0;
     B.nv = 0;
     B.ni = 0;
@@ -2708,6 +2715,7 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
     if (batch_on < 0) {
         batch_on = getenv("MINA_NO_BATCH") == NULL;
         g_no_borrow = getenv("MINA_NO_BORROW") != NULL;
+        g_force_dealloc = getenv("MINA_FORCE_DEALLOC") != NULL;
         g_verify_borrow = getenv("MINA_VERIFY_BORROW") != NULL;
         g_borrow_nodefer = g_verify_borrow && atoi(getenv("MINA_VERIFY_BORROW")) == 2;
         g_hold_ab = getenv("MINA_HOLD_AB") != NULL;
@@ -2875,9 +2883,14 @@ static uint64_t mono_ns(void)
 /* MINA_VERIFY_STANDIN: a stand-in pass's draws go to its texture as well */
 static void draw_twice(Ctx *c, void (*fn)(Ctx *, uint32_t), uint32_t instances)
 {
+#if defined(__vita__)
+    REnc *e = objc_host(SELF);           /* (before the draw, which may flush: see destroy in objc.c) */
+#endif
     fn(c, instances);
 #if defined(__vita__)
-    REnc *e = objc_host(SELF);
+    extern int g_no_dealloc_guard;
+    if (__builtin_expect(g_no_dealloc_guard > 0, 0))
+        e = objc_host(SELF);             /* (MINA_NO_DEALLOC_GUARD: as it was) */
     if (e->standin && e->begun && standin_mode() == 2) {
         standin_dup(e, 1);
         fn(c, instances);
