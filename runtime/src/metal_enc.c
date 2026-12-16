@@ -592,7 +592,9 @@ static void pass_begin(REnc *e)
 
 static int skipping(void);
 
-/* An empty pass: its clears only matter if the targets do not already hold them. */
+/* An empty pass: its clears only matter if the targets do not already hold them.
+ * MINA_FPS: empty passes skipped and drawn (their clears) */
+uint32_t g_empty_passes[2];
 static void pass_end_empty(REnc *e)
 {
     int needed = 0;
@@ -610,8 +612,13 @@ static void pass_end_empty(REnc *e)
                    d->clear_value[1] == (float)e->stencil_value))
             needed = 1;
     }
-    if (!needed && skipping())
+    if (!needed && skipping()) {
+        g_empty_passes[0]++;
         return;
+    }
+    g_empty_passes[1]++;
+    if (g_framelog)
+        rt_log("[frame %d]   (empty pass: its clears drawn)\n", g_framelog);
     pass_begin(e);
     for (int i = 0; i < MAX_COLOR; i++)
         if (e->color[i] && (e->clear_mask & (1u << i))) {
@@ -1805,6 +1812,20 @@ static void key_why(const BKey *a, const BKey *b)
     g_key_why[5] += tex;
     g_key_why[6] += samp;
     g_key_why[7] += later;
+    /* MINA_KEYLOG=K: each texture change of every K-th frame (the one after a MINA_FRAMELOG one) */
+    static int keylog = -1;
+    if (keylog < 0) {
+        const char *v = getenv("MINA_KEYLOG");
+        keylog = v ? atoi(v) : 0;
+    }
+    extern int g_present_frames;
+    if (keylog > 0 && g_present_frames % keylog == 1) {
+        for (int i = 0; i < 8; i++)
+            if (a->tex[i] != b->tex[i])
+                rt_log("[key] frame %d slot %d: %#llx (host %p) -> %#llx (host %p)\n", g_present_frames, i,
+                       (unsigned long long)b->tex[i], b->tex[i] ? objc_host(b->tex[i]) : NULL,
+                       (unsigned long long)a->tex[i], a->tex[i] ? objc_host(a->tex[i]) : NULL);
+    }
 }
 static int key_same(const BKey *a, const BKey *b)
 {
