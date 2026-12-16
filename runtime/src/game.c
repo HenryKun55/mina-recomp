@@ -50,11 +50,79 @@ static inline void put_mat(void *dst, const float *m)
     vst1q_f32(d + 8, c);
     vst1q_f32(d + 12, e);
 }
-/* a draw call (0x220 bytes) with NEON: memcpy goes to sceClibMemcpy */
+/* a draw call (0x220 bytes) with NEON: memcpy goes to sceClibMemcpy. On the Vita 32 bytes a
+ * load and a store (vld1/vst1 of four d registers, any alignment, the address advanced by the
+ * instruction), two sets in turn so a store does not wait on the load just before it: 34
+ * instructions where GCC's code from the intrinsics took 8 per 32 bytes (~136; Game::Render
+ * makes ~1650 of these a frame in the spark tower). MINA_NO_ASM_COPY=1: the intrinsics. */
+#if defined(__arm__)
+int g_no_asm_copy = -1;
+static inline void copy_dc_asm(void *dst, const void *src)
+{
+    uint8_t *d = dst;
+    const uint8_t *q = src;
+    /* written out (not .rept: GCC sizes an asm by its lines, and a branch over a shorter
+     * estimate went out of range) */
+    __asm__ volatile("vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!"
+                     : "+r"(d), "+r"(q)
+                     :
+                     : "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "memory");
+}
+#endif
 static inline void copy_dc(void *dst, const void *src)
 {
     uint8_t *d = dst;
     const uint8_t *q = src;
+#if defined(__arm__)
+    if (__builtin_expect(g_no_asm_copy < 0, 0))
+        g_no_asm_copy = getenv("MINA_NO_ASM_COPY") ? 1 : getenv("MINA_VERIFY_COPY") ? 2 : 0;
+    if (!g_no_asm_copy) {
+        copy_dc_asm(d, q);
+        return;
+    }
+    if (g_no_asm_copy == 2) {      /* MINA_VERIFY_COPY=1: each copy compared with its source */
+        static uint32_t n, bad;
+        copy_dc_asm(d, q);
+        if (memcmp(d, q, 0x220))
+            bad++;
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] draw call copies: %u, %u differ\n", n, bad);
+        return;
+    }
+#endif
     for (int i = 0; i < 0x220; i += 32) {
         const uint8x16_t a = vld1q_u8(q + i), b = vld1q_u8(q + i + 16);
         vst1q_u8(d + i, a);
@@ -5985,7 +6053,13 @@ void f_1df70c(Ctx *c);     /* ycRenderCmdList::DrawCall */
 static inline uint32_t rotr32_(uint32_t v, int n) { return v >> n | v << (32 - n); }
 static uint64_t cmdlist_alloc(Ctx *c, uint64_t L);
 static int cutter_direct = 1;     /* the draw call made in the command list's entry (0: on the stack, then copied) */
-static void cutter_render(Ctx *c)
+extern int g_rs_on;
+extern uint64_t g_rsz[16][2];
+#define RSZ(i, stmt) do { if (__builtin_expect(g_rs_on > 0, 0)) { const uint64_t z0_ = v3k_icount(); stmt; \
+    g_rsz[i][0]++; g_rsz[i][1] += v3k_icount() - z0_; } else { stmt; } } while (0)
+static void cutter_render_(Ctx *c);
+static void cutter_render(Ctx *c) { RSZ(0, cutter_render_(c)); }
+static void cutter_render_(Ctx *c)
 {
     GM_BEGIN;
     const uint64_t O = c->x[0], CTX = c->x[1];
@@ -6002,12 +6076,12 @@ static void cutter_render(Ctx *c)
     c->sp = fr;
     const uint64_t cmdlist = lp(CTX + 0x10);
     uint64_t entry = 0, D = fr + 0x40;
-    if (cutter_direct) {
-        entry = cmdlist_alloc(c, cmdlist);
+    if (cutter_direct)
+        RSZ(2, entry = cmdlist_alloc(c, cmdlist));
+    if (entry)
         D = entry + 8;
-    }
     uint8_t *d = GP(D);
-    copy_dc(d, GP(CTX + 0xb0));
+    RSZ(3, copy_dc(d, GP(CTX + 0xb0)));
     if (ob[0xfe])
         rt_st32(d + 0x208, 0x01010101u);
     /* white and opaque, no added colour: 0 (the code reuses the register for
@@ -6104,10 +6178,11 @@ static void cutter_render(Ctx *c)
         c->x[1] = mtx;
         c->x[2] = lp(CTX + 8);
         c->x[3] = ob[0xe0];
-        f_1b6a48(c);
+        RSZ(4, f_1b6a48(c));
         mtx = c->x[0];
     }
     float *k = GP(cb);
+    const uint64_t z6 = g_rs_on > 0 ? v3k_icount() : 0;
     put_mat(k, GP(mtx));
     {   /* the offset snapped to whole pixels */
         const float s1 = ldfp(0x6039f5c), s0 = ldfp(0x6039f58);
@@ -6138,11 +6213,15 @@ static void cutter_render(Ctx *c)
         k[16 + i] = (float)ob[0xdc + i] / 255.0f;
         k[20 + i] = (float)ob[0xd8 + i] / 255.0f;
     }
+    if (g_rs_on > 0) {
+        g_rsz[6][0]++;
+        g_rsz[6][1] += v3k_icount() - z6;
+    }
     if (pal) {
         c->x[0] = pal;
         c->x[1] = D;
         c->x[2] = cb + 0x60;
-        f_1b5b10(c);
+        RSZ(5, f_1b5b10(c));
         d = GP(D);
         k = GP(cb);
     }
@@ -10100,6 +10179,21 @@ ZONE_NATIVE(nat__ZN9HUDCamera6UpdateEv, f_9b30f0_orig, 4)
 void f_9a0b2c_orig(Ctx *c);
 void nat__ZN4Game6RenderEv(Ctx *c)
 {
+    extern int g_rs_on;
+    if (__builtin_expect(g_rs_on != 0, 0)) {
+        if (g_rs_on < 0)
+            g_rs_on = getenv("MINA_RENDER_STATS") != NULL;
+        if (g_rs_on > 0) {
+            void rs_frame(uint64_t ins);
+            extern uint64_t g_rs_start, g_rs_last;
+            const uint64_t i0 = v3k_icount();
+            g_rs_start = i0;
+            g_rs_last = 0;
+            f_9a0b2c_orig(c);
+            rs_frame(v3k_icount() - i0);
+            return;
+        }
+    }
     if (!zones_on() && bd_init() <= 0) {
         f_9a0b2c_orig(c);
         return;
@@ -10139,7 +10233,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     }
     const uint64_t list = L64(c->x[1] + 0x10);
     const uint64_t saved_sp = c->sp, D = saved_sp - 0x270;
-    copy_dc(GP(D), GP(T));             /* NEON (memcpy: the library's, a call and a loop) */
+    RSZ(8, copy_dc(GP(D), GP(T)));             /* NEON (memcpy: the library's, a call and a loop) */
     /* the pipeline */
     {
         const uint64_t pal = L64(O + 0x98);
@@ -10237,7 +10331,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     c->x[1] = D;
     c->x[2] = cur + 0x60;
     c->sp = D;
-    f_1b5b10(c);
+    RSZ(9, f_1b5b10(c));
     uint8_t *d = GP(D);
     d[0x1e9] = 0;
     {
@@ -10281,7 +10375,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         c->x[0] = list;
         c->x[1] = D;
         c->sp = D;
-        f_1df70c(c);
+        RSZ(10, f_1df70c(c));
     }
     c->sp = saved_sp;
 }
