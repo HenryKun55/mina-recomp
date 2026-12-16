@@ -3378,6 +3378,14 @@ void metal_present(uint64_t drawable)
         g_rdbg.stage = 20;
         vglSwapBuffers(GL_FALSE);
         g_rdbg.presents++;
+#ifdef MINA_GXD
+        {
+            extern uint32_t g_gxd_frame;
+            g_gxd_frame++;
+            void gxd_turn_tag(void);
+            gxd_turn_tag();
+        }
+#endif
         watchdog_start();
         /* MINA_BREAKDOWN: the presenting thread's (the renderer's) frame: its instructions (the
          * icount app), its time blocked in the game's waits and in the GPU lock */
@@ -3391,6 +3399,20 @@ void metal_present(uint64_t drawable)
                 const uint64_t ic = v3k_icount(), wt = g_spk_wait_us[spk_tid()], lk = g_spk_lock_us[spk_tid()];
                 if (r_ic0) {
                     r_ic += ic - r_ic0;
+#ifdef MINA_GXD
+                    {
+                        /* MINA_GXD_AB: the frame's instructions by its turn (gxd.c) */
+                        extern uint32_t g_gxd_frame;
+                        extern uint64_t g_gxd_ic[2], g_gxd_frames[2], g_gxd_other_us[2];
+                        int gxd_turn_of(uint32_t frame);
+                        const int k = gxd_turn_of(g_gxd_frame - 1);
+                        g_gxd_ic[k] += ic - r_ic0;
+                        g_gxd_frames[k]++;
+                        /* the frame's time that is not its instructions, waits, lock or swap */
+                        if (last)
+                            g_gxd_other_us[k] += (t1 - last) - (wt - r_wt0) - (lk - r_lk0) - (t1 - t0);
+                    }
+#endif
                     r_wt += wt - r_wt0;
                     r_lk += lk - r_lk0;
                 }
@@ -3405,6 +3427,13 @@ void metal_present(uint64_t drawable)
                 window = t1;
             frames++;
             if (t1 - window >= 2000000) {
+                /* MINA_TEST_FATAL=n: rt_fatal at the n-th [fps] line (the way out of a fatal
+                 * with every other thread running, for tests) */
+                static int test_fatal = -1;
+                if (test_fatal < 0)
+                    test_fatal = getenv("MINA_TEST_FATAL") ? atoi(getenv("MINA_TEST_FATAL")) : 0;
+                if (test_fatal > 0 && --test_fatal == 0)
+                    rt_fatal("MINA_TEST_FATAL");
                 extern uint32_t g_fixed_updates, g_updates;
                 extern uint64_t g_fixed_us, g_update_us;
                 rt_log("[fps] %.1f fps, %.1f ms/frame (worst %.1f), %.1f ms of it waiting in swap; "
@@ -3421,6 +3450,22 @@ void metal_present(uint64_t drawable)
                                (t1 - window) / 1000.0 / frames, r_ic / 1e6 / frames, r_ic / 240000.0 / frames,
                                r_wt / 1000.0 / frames, r_lk / 1000.0 / frames, swap_us / 1000.0 / frames,
                                ((double)(t1 - window) - r_ic / 240.0 - (double)r_wt - (double)r_lk - (double)swap_us) / 1000.0 / frames);
+                        {
+                            void hle_report(int frames);
+                            hle_report(frames);
+#ifdef MINA_GXD
+                            extern uint32_t g_gxd_skipped;
+                            static uint32_t gxd_prev;
+                            extern uint64_t g_gxd_ic[2], g_gxd_frames[2], g_gxd_other_us[2];
+                            const double f0 = g_gxd_frames[0] ? (double)g_gxd_frames[0] : 1, f1 = g_gxd_frames[1] ? (double)g_gxd_frames[1] : 1;
+                            rt_log("[gxd] sceGxm calls left out per presented frame: %.1f; the renderer a frame so far by turns of "
+                                   "frames (with MINA_GXD_AB: made, left out): %.4f M instructions and %.2f ms besides them, waits "
+                                   "and swap (%llu frames); %.4f M and %.2f ms (%llu)\n", (g_gxd_skipped - gxd_prev) / (double)frames,
+                                   g_gxd_ic[0] / 1e6 / f0, (g_gxd_other_us[0] - g_gxd_ic[0] / 240.0) / 1000.0 / f0, (unsigned long long)g_gxd_frames[0],
+                                   g_gxd_ic[1] / 1e6 / f1, (g_gxd_other_us[1] - g_gxd_ic[1] / 240.0) / 1000.0 / f1, (unsigned long long)g_gxd_frames[1]);
+                            gxd_prev = g_gxd_skipped;
+#endif
+                        }
                         extern uint64_t g_sb_n[6], g_sb_bytes, g_ba_n, g_ba_v, g_ba_i, g_ba_20;
                         rt_log("[bd]   set_bytes per frame: %.0f calls (DrawCall's not copied %.0f, copied: <=128 %.0f, <=256 %.0f, <=512 %.0f, <=1024 %.0f, "
                                "more %.0f), %.1f KiB; batch_append: %.0f calls (%.0f of 20-byte vertices), %.0f vertices, "

@@ -163,7 +163,8 @@ static void bind_release(Binding *b)
             bind_last(b->obj, "encoder freed");
         objc_release_obj(b->obj);
     }
-    free(b->bytes);
+    if (b->bytes)                               /* (free(NULL) asks the C library for this thread's */
+        free(b->bytes);                         /* state: an import call; 62 an encoder) */
     memset(b, 0, sizeof *b);
 }
 
@@ -2895,13 +2896,21 @@ static uint64_t mono_ns(void)
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 #endif
 }
-/* one draw in 8 is timed (the clock is an import): its time counts 8 times */
+/* with MINA_FPS, one draw in 64 is timed (the clock is an import, two calls): its time counts
+ * 64 times */
+static int draw_timing(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_FPS") != NULL;
+    return on;
+}
 #define TIMED(acc, call)                                                                       \
     do {                                                                                       \
-        if ((g_draw_calls++ & 7) == 0) {                                                       \
+        if ((g_draw_calls++ & 63) == 0 && draw_timing()) {                                     \
             const uint64_t t0_ = mono_ns();                                                    \
             call;                                                                              \
-            acc += (mono_ns() - t0_) * 8;                                                      \
+            acc += (mono_ns() - t0_) * 64;                                                     \
         } else {                                                                               \
             call;                                                                              \
         }                                                                                      \
