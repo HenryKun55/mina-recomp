@@ -49,6 +49,8 @@
 static int gxd_mode = -1;                       /* 0 every call, 1 left out, 2 by turns, 3 verify */
 static uint32_t gxd_turn = 32;
 uint32_t g_gxd_frame;                           /* the renderer's presents (metal.c) */
+static int turn_bit;                            /* g_gxd_frame's A/B turn (0, 1), set after each present */
+int g_gxd_count;                                /* MINA_VGLCOUNT on (scenelog.c): gxd counts the streams */
 uint32_t g_gxd_skipped;
 uint64_t g_gxd_ic[2], g_gxd_frames[2], g_gxd_other_us[2];
 static void init(void)
@@ -67,7 +69,7 @@ static inline int on(void)
 {
     if (gxd_mode < 0)
         init();
-    return gxd_mode == 1 || (gxd_mode == 2 && (g_gxd_frame / gxd_turn & 1));
+    return gxd_mode == 1 || (gxd_mode == 2 && turn_bit);
 }
 int gxd_frame_leaves_out(void)
 {
@@ -85,6 +87,9 @@ int gxd_turn_of(uint32_t frame)
  * turn before and after it is of that turn's frames). Called by metal.c after each present. */
 void gxd_turn_tag(void)
 {
+    if (gxd_mode < 0)
+        init();
+    turn_bit = (int)(g_gxd_frame / gxd_turn & 1);
     static int tag = -1;
     if (tag < 0)
         tag = getenv("MINA_GXD_TAG") != NULL;
@@ -146,20 +151,26 @@ static inline void same_ctx(SceGxmContext *c)
         memset(R.ok, 0, sizeof R.ok);
     }
 }
-static inline int holds(const State *s, int slot, const uint32_t *a, int n)
+static inline __attribute__((always_inline)) int holds(const State *s, int slot, const uint32_t *a, int n)
 {
-    return s->ok[slot] && !memcmp(s->v[slot], a, (size_t)n * 4);
+    if (!s->ok[slot])
+        return 0;
+    for (int k = 0; k < n; k++)
+        if (s->v[slot][k] != a[k])
+            return 0;
+    return 1;
 }
-static inline void put(State *s, int slot, const uint32_t *a, int n, int good)
+static inline __attribute__((always_inline)) void put(State *s, int slot, const uint32_t *a, int n, int good)
 {
     if (good) {
-        memcpy(s->v[slot], a, (size_t)n * 4);
+        for (int k = 0; k < n; k++)
+            s->v[slot][k] = a[k];
         s->ok[slot] = 1;
     } else
         s->ok[slot] = 0;
 }
 /* before a setter: 1 to leave it out */
-static int left_out(int slot, const uint32_t *a, int n, int *would)
+static inline __attribute__((always_inline)) int left_out(int slot, const uint32_t *a, int n, int *would)
 {
     *would = holds(&K, slot, a, n);
     if (*would && on()) {
@@ -169,7 +180,7 @@ static int left_out(int slot, const uint32_t *a, int n, int *would)
     return 0;
 }
 /* after a setter made (good: it succeeded) */
-static void after_made(int slot, const uint32_t *a, int n, int good, int would)
+static inline __attribute__((always_inline)) void after_made(int slot, const uint32_t *a, int n, int good, int would)
 {
     if (verifying()) {
         if (!would)
@@ -196,11 +207,12 @@ int gxd_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p)
     same_ctx(c);
     if (i < SCE_GXM_MAX_VERTEX_STREAMS)
         pk_stream[i] = p;
-    g_gxd_streams[gxd_turn_of(g_gxd_frame)]++;
+    if (g_gxd_count)
+        g_gxd_streams[turn_bit]++;
     if (i >= SCE_GXM_MAX_VERTEX_STREAMS)
         return sceGxmSetVertexStream(c, i, p);
     int r, good_;
-    SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0, g_gxd_streams[2 + gxd_turn_of(g_gxd_frame)]++), 0, (uint32_t)p);
+    SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0, g_gxd_count ? (void)g_gxd_streams[2 + turn_bit]++ : (void)0), 0, (uint32_t)p);
     return r;
 }
 static inline void tex_words(uint32_t *w, const SceGxmTexture *t)
@@ -309,13 +321,14 @@ int mina_pack_mode(void)
                mina_pack_verify ? "; checked (MINA_VERIFY_PACK)" : "");
     }
     if (pack_mode_ && g_pack_ab)
-        return (int)(g_gxd_frame / gxd_turn & 1);
+        return turn_bit;
     return pack_mode_;
 }
 /* the vertex programs' layouts, by address */
 enum { PL = 512 };
 typedef struct {
     const SceGxmVertexProgram *p;
+    SceGxmShaderPatcherId id;
     uint8_t na, ns;
     SceGxmVertexAttribute at[16];
     SceGxmVertexStream st[16];
@@ -380,6 +393,10 @@ static void pack_check(void)
                (unsigned long long)pk_checked, (unsigned long long)pk_attrs, (unsigned long long)g_pack_one,
                (unsigned long long)pk_bad, (unsigned long long)pk_unknown);
 }
+/* The vertex programs: sceGxmShaderPatcherCreateVertexProgram's calls (vitaGL's table missed),
+ * the programs it gave (by address: [0] several streams, [1] one), those past the table (PL) */
+uint32_t g_vp_creates, g_vp_programs[2], g_vp_untracked;
+
 /* a program made or unregistered: another can now have a known one's address */
 static void forget_programs(void)
 {
@@ -393,10 +410,16 @@ int gxd_ShaderPatcherCreateVertexProgram(SceGxmShaderPatcher *sp, SceGxmShaderPa
     if (pack_mode_ < 0)
         (void)mina_pack_mode();
     const int r = sceGxmShaderPatcherCreateVertexProgram(sp, id, at, na, st, ns, out);
-    if (mina_pack_verify && r == 0 && out && *out && na <= 16 && ns <= 16) {
+    g_vp_creates++;
+    if (r == 0 && out && *out && na <= 16 && ns <= 16) {
         Layout *l = pl_find(*out, 1);
-        if (l) {
+        if (!l)
+            g_vp_untracked++;
+        else {
+            if (l->p != *out)
+                g_vp_programs[ns == 1]++;
             l->p = *out;
+            l->id = id;
             l->na = (uint8_t)na;
             l->ns = (uint8_t)ns;
             memcpy(l->at, at, na * sizeof *at);

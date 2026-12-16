@@ -63,7 +63,10 @@ int gxd_turn_of(uint32_t frame);
 static inline int vglc_on(void)
 {
     if (vglc < 0)
-        vglc = getenv("MINA_VGLCOUNT") != NULL && v3k_icount_on();
+    {
+        extern int g_gxd_count;
+        vglc = g_gxd_count = getenv("MINA_VGLCOUNT") != NULL && v3k_icount_on();
+    }
     return vglc;
 }
 #define VGL_COUNTED(call)                                                                          \
@@ -78,9 +81,60 @@ static inline int vglc_on(void)
             call;                                                                                  \
     } while (0)
 
+/* MINA_VGLMARKS=1 (with MINA_VGLCOUNT): the instructions between the marks in vitaGL's
+ * _glDrawElements_CustomShadersIMPL (runtime/vitagl/vglcount-marks.patch), summed by the later
+ * mark (1 textures and fragment program, 2 the attributes' layout, 3 the highest index, 4 the
+ * attributes' data, 5 index sources, 6 the vertex program, 7 uniforms, 8 streams), by A/B turn.
+ * Each mark is an import and some instructions: an empty stretch (MINA_VGLMARKS=2 marks twice at
+ * 8, the second's count in 9) is what a mark adds */
+int mina_vgl_marks;
+static uint64_t mk_ic[2][10], mk_n[2], mk_last;
+void mina_vgl_mark(int k)
+{
+    const uint64_t t = v3k_icount();
+    const int turn = gxd_turn_of(g_gxd_frame);
+    if (k == 0)
+        mk_n[turn]++;
+    else
+        mk_ic[turn][k] += t - mk_last;
+    mk_last = t;
+    if (k == 8 && mina_vgl_marks == 2) {
+        const uint64_t t2 = v3k_icount();
+        mk_ic[turn][9] += t2 - mk_last;
+        mk_last = t2;
+    }
+}
+
+/* MINA_VGLMARKS: the default uniform buffers glDrawElements uploads ([0] vertex, [1] fragment), and
+ * those whose bytes the buffer bound before (the last upload's) already holds */
+static uint64_t un_up[2], un_same[2];
+void mina_unif_seen(int k, const void *bound, const void *bytes, uint32_t size)
+{
+    un_up[k]++;
+    if (bound && !memcmp(bound, bytes, size))
+        un_same[k]++;
+}
+
 /* metal_present: a frame ends */
 void scenelog_frame(int frame)
 {
+    if (vglc < 0 && frame == 1) {
+        (void)vglc_on();
+        const char *m = getenv("MINA_VGLMARKS");
+        mina_vgl_marks = vglc > 0 && m ? atoi(m) : 0;
+    }
+    if (vglc > 0 && mina_vgl_marks && frame % 300 == 0) {
+        for (int t = 0; t < 2; t++) {
+            const double n = mk_n[t] ? (double)mk_n[t] : 1;
+            rt_log("[vgl] turn %d, glDrawElements' stages a draw (%llu draws): textures %.0f, layout %.0f, top index %.0f, "
+                   "data %.0f, index sources %.0f, vertex program %.0f, uniforms %.0f, streams %.0f; a mark %.0f\n", t,
+                   (unsigned long long)mk_n[t], mk_ic[t][1] / n, mk_ic[t][2] / n, mk_ic[t][3] / n, mk_ic[t][4] / n,
+                   mk_ic[t][5] / n, mk_ic[t][6] / n, mk_ic[t][7] / n, mk_ic[t][8] / n, mk_ic[t][9] / n);
+        }
+        rt_log("[vgl] default uniform buffers uploaded: vertex %llu (%llu with the bytes the bound one holds), fragment %llu (%llu)\n",
+               (unsigned long long)un_up[0], (unsigned long long)un_same[0], (unsigned long long)un_up[1],
+               (unsigned long long)un_same[1]);
+    }
     if (vglc > 0 && frame % 300 == 0) {
         double d[2];
         for (int k = 0; k < 2; k++)
@@ -88,6 +142,9 @@ void scenelog_frame(int frame)
         rt_log("[vgl] glDraw* so far, by turns (0, 1): %.0f, %.0f instructions a draw; %.2f, %.2f vertex streams asked, %.2f, %.2f made "
                "a draw (%llu, %llu draws)\n", vgl_ic[0] / d[0], vgl_ic[1] / d[1], g_gxd_streams[0] / d[0],
                g_gxd_streams[1] / d[1], g_gxd_streams[2] / d[0], g_gxd_streams[3] / d[1], (unsigned long long)vgl_n[0], (unsigned long long)vgl_n[1]);
+        extern uint32_t g_vp_creates, g_vp_programs[2], g_vp_untracked;
+        rt_log("[vgl] vertex programs: %u asked of the shader patcher, %u programs (%u with one stream, %u past the table)\n",
+               g_vp_creates, g_vp_programs[0] + g_vp_programs[1], g_vp_programs[1], g_vp_untracked);
     }
     if (every < 0) {
         const char *v = getenv("MINA_SCENELOG");
