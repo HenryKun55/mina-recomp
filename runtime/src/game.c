@@ -92,6 +92,7 @@ static inline void put_box(void *dst, const float *b)
 /* MINA_FPS: fixed updates (Game::FixedUpdate) and updates per presented frame,
  * and the time spent in them */
 uint32_t g_fixed_updates, g_updates;
+static uint32_t g_frames_mono, g_fixed_mono;   /* the same, never reset (MINA_FPS's lines reset those) */
 /* Memory asked for ahead of its use (PLD): the Vita's Cortex-A9 runs with its data prefetcher
  * off, every line of the objects walked each step is a wait of its own. Only hints: the same
  * results (the console: 3-11% less a step in 44 of 46 comparisons; Vita3K, without caches, shows
@@ -410,6 +411,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     uint64_t t0 = now_us();
     uint32_t before = recalcs_total;
     g_fixed_updates++;
+    g_fixed_mono++;
     g_in_fixed = 1;
     g_game_stage = 2;
     f_99f430_orig(c);
@@ -439,6 +441,7 @@ void nat__ZN4Game6UpdateEf(Ctx *c)
     if (spk_)
         spk_take(c, &spk);
     g_updates++;
+    g_frames_mono++;
     g_game_stage = 1;
     f_9a0638_orig(c);
     g_game_stage = 0;
@@ -1254,9 +1257,145 @@ static void rwt_replay(uint8_t *gm_, uint64_t O, const RwtEnt *e)
         put_box(GP(p), e->box);
     }
 }
+const char *guest_func_at_host(const void *pc);
+/* ---- MINA_RWT_REPEAT=1: who recalculates which object how often in a frame ----------------------
+ * Each recalculation is counted under its origin: the guest function that called
+ * ycEntity::RefreshWorldTransform (for the components it recalculates) or
+ * GameAnim::RecalcWorldTransform, or a native's tag (natives' return addresses are no guest
+ * function's). An object recalculated again in the same frame (Game::Update to the next) is a
+ * repeat: its memory (the object, its matrices, hook floats and boxes) is photographed before and
+ * after that run; the same bytes after is a no-op (the call changed nothing). Logged every 300
+ * frames: calls, objects and repeats a frame, by origin, and the pairs (the earlier call's origin ->
+ * the repeat's). Counts are the game thread's: run with MINA_NO_PU_PAR=1 (else the worker's
+ * recalculations are not counted). */
+const char *g_rwt_tag;            /* set around a native's call of RefreshWorldTransform */
+static int rwt_rep_on = -1;
+static const void *rwt_org_ra;    /* the origin of the recalculations under way */
+static const char *rwt_org_tag;
+static int rwt_in_refresh;
+enum { RWT_ORGS = 64, RWT_SEEN = 8192 };
+typedef struct { const void *ra; const char *tag; uint32_t calls, rep, noop; } RwtOrg;
+static RwtOrg rwt_org[RWT_ORGS];
+static int rwt_norg;
+static uint32_t rwt_pair[RWT_ORGS][RWT_ORGS], rwt_pair_noop[RWT_ORGS][RWT_ORGS];
+typedef struct { uint32_t O, stamp; uint8_t org, n; } RwtSeen;
+static RwtSeen rwt_seen[RWT_SEEN];
+static uint32_t rwt_frame0, rwt_fixed0, rwt_n, rwt_objs, rwt_rep, rwt_noop, rwt_max;
+static int rwt_org_of(const void *ra, const char *tag)
+{
+    for (int i = 0; i < rwt_norg; i++)
+        if (rwt_org[i].ra == ra && rwt_org[i].tag == tag)
+            return i;
+    if (rwt_norg == RWT_ORGS)
+        return RWT_ORGS - 1;
+    rwt_org[rwt_norg].ra = ra;
+    rwt_org[rwt_norg].tag = tag;
+    return rwt_norg++;
+}
+static const char *rwt_org_name(int i)
+{
+    if (rwt_org[i].tag)
+        return rwt_org[i].tag;
+    if (!rwt_org[i].ra)
+        return "(none)";
+    return guest_func_at_host(rwt_org[i].ra);
+}
+static void rwt_rep_log(void)
+{
+    const uint32_t fr = g_frames_mono - rwt_frame0, fx = g_fixed_mono - rwt_fixed0;
+    rt_log("[rwt-rep] %u frames (%u fixed updates): %.1f recalculations a frame, %.1f objects, %.1f repeats "
+           "(%.1f of them no-ops), at most %u of one object in a frame\n",
+           fr, fx, (double)rwt_n / fr, (double)rwt_objs / fr, (double)rwt_rep / fr, (double)rwt_noop / fr, rwt_max);
+    for (int k = 0; k < 12; k++) {
+        int best = -1;
+        for (int i = 0; i < rwt_norg; i++)
+            if (rwt_org[i].calls && (best < 0 || rwt_org[i].calls > rwt_org[best].calls))
+                best = i;
+        if (best < 0)
+            break;
+        rt_log("[rwt-rep]   %7.1f a frame, repeats %6.1f (no-ops %6.1f): %s\n", (double)rwt_org[best].calls / fr,
+               (double)rwt_org[best].rep / fr, (double)rwt_org[best].noop / fr, rwt_org_name(best));
+        rwt_org[best].calls = rwt_org[best].rep = rwt_org[best].noop = 0;
+    }
+    for (int k = 0; k < 10; k++) {
+        int bi = -1, bj = -1;
+        for (int i = 0; i < rwt_norg; i++)
+            for (int j = 0; j < rwt_norg; j++)
+                if (rwt_pair[i][j] && (bi < 0 || rwt_pair[i][j] > rwt_pair[bi][bj])) {
+                    bi = i;
+                    bj = j;
+                }
+        if (bi < 0)
+            break;
+        rt_log("[rwt-rep]   pair %6.1f a frame (no-ops %6.1f): %s -> %s\n", (double)rwt_pair[bi][bj] / fr,
+               (double)rwt_pair_noop[bi][bj] / fr, rwt_org_name(bi), rwt_org_name(bj));
+        rwt_pair[bi][bj] = rwt_pair_noop[bi][bj] = 0;
+    }
+    memset(rwt_pair, 0, sizeof rwt_pair);
+    memset(rwt_pair_noop, 0, sizeof rwt_pair_noop);
+    rwt_n = rwt_objs = rwt_rep = rwt_noop = rwt_max = 0;
+    rwt_frame0 = g_frames_mono;
+    rwt_fixed0 = g_fixed_mono;
+}
+static void rwt_run_counted(Ctx *c)
+{
+    const uint32_t O = (uint32_t)c->x[0], stamp = g_frames_mono + 1;   /* (0: an empty slot) */
+    if (g_frames_mono - rwt_frame0 >= 300 && rwt_n)
+        rwt_rep_log();
+    const int org = rwt_org_of(rwt_org_ra, rwt_org_tag);
+    rwt_n++;
+    rwt_org[org].calls++;
+    uint32_t h = (O >> 4) * 2654435761u >> 19;
+    RwtSeen *e;
+    for (;; h = (h + 1) & (RWT_SEEN - 1)) {
+        e = &rwt_seen[h];
+        if (e->stamp != stamp || e->O == O)
+            break;
+    }
+    if (e->stamp != stamp || e->O != O) {
+        e->O = O;
+        e->stamp = stamp;
+        e->org = (uint8_t)org;
+        e->n = 1;
+        rwt_objs++;
+        rwt_run(c);
+        return;
+    }
+    static RwtSnap before, after;
+    memset(&before, 0, sizeof before);
+    memset(&after, 0, sizeof after);
+    rwt_take(O, &before);
+    rwt_run(c);
+    rwt_take(O, &after);
+    const int noop = memcmp(&before, &after, sizeof before) == 0;
+    rwt_rep++;
+    rwt_noop += noop;
+    rwt_org[org].rep++;
+    rwt_org[org].noop += noop;
+    rwt_pair[e->org][org]++;
+    rwt_pair_noop[e->org][org] += noop;
+    e->org = (uint8_t)org;
+    if (e->n < 255)
+        e->n++;
+    if (e->n > rwt_max)
+        rwt_max = e->n;
+}
+static inline int rwt_rep_enabled(void)
+{
+    if (__builtin_expect(rwt_rep_on < 0, 0)) {
+        rwt_rep_on = getenv("MINA_RWT_REPEAT") != NULL;
+        if (rwt_rep_on)
+            rt_log("[rwt-rep] counting the recalculations (MINA_RWT_REPEAT)\n");
+    }
+    return rwt_rep_on;
+}
 static void recalc_world_transform(Ctx *c)
 {
     CALLS(0);
+    if (__builtin_expect(rwt_rep_enabled(), 0) && c != g_par_wc) {
+        rwt_run_counted(c);
+        return;
+    }
     static int on = -1, ver;
     if (__builtin_expect(on < 0, 0)) {
         ver = getenv("MINA_VERIFY_RWT_MEMO") != NULL;
@@ -1362,7 +1501,22 @@ stats:
                rwt_hooked, rwt_hits, rwt_tower, rwt_tower_hits);
 }
 static int arm_defer(Ctx *c);
+static void nat_recalc(Ctx *c);
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
+{
+    if (__builtin_expect(rwt_rep_on > 0, 0) && !rwt_in_refresh && c != g_par_wc) {
+        const void *ra = rwt_org_ra;
+        const char *tag = rwt_org_tag;
+        rwt_org_ra = __builtin_return_address(0);
+        rwt_org_tag = NULL;
+        nat_recalc(c);
+        rwt_org_ra = ra;
+        rwt_org_tag = tag;
+        return;
+    }
+    nat_recalc(c);
+}
+static void nat_recalc(Ctx *c)
 {
     recalcs_total++;
     if (arm_defer(c))
@@ -1555,6 +1709,19 @@ void nat__ZN8ycEntity21RefreshWorldTransformEb(Ctx *c)
         rm_trace_rwt((uint32_t)c->x[0]);
     static CallerHist h = { "ycEntity::RefreshWorldTransform" };
     caller_count(&h, __builtin_return_address(0));
+    if (__builtin_expect(rwt_rep_on > 0, 0) && c != g_par_wc) {
+        const void *ra = rwt_org_ra;
+        const char *tag = rwt_org_tag;
+        const int in = rwt_in_refresh;
+        rwt_org_ra = g_rwt_tag ? NULL : __builtin_return_address(0);
+        rwt_org_tag = g_rwt_tag;
+        rwt_in_refresh = 1;
+        refresh_world_transform(c);
+        rwt_org_ra = ra;
+        rwt_org_tag = tag;
+        rwt_in_refresh = in;
+        return;
+    }
     static int depth;
     if (depth || !zones_on()) {
         refresh_world_transform(c);
@@ -3931,6 +4098,10 @@ static void arm_flush(Ctx *c)
     const uint64_t active = arm_active;
     arm_active = 0;                  /* these run */
     arm_npending = 0;
+    const void *org_ra = rwt_org_ra;
+    const char *org_tag = rwt_org_tag;
+    rwt_org_ra = NULL;
+    rwt_org_tag = "arm segments (deferred, run at GetFrameBound)";
     for (int i = 0; i < n; i++) {
         const int k = order[i];
         arm_pend[k].seq = 0;
@@ -3955,6 +4126,8 @@ static void arm_flush(Ctx *c)
         }
     }
     arm_active = active;
+    rwt_org_ra = org_ra;
+    rwt_org_tag = org_tag;
     c->x[0] = x0;
     c->x[1] = x1;
     c->x[2] = x2;
@@ -3976,7 +4149,13 @@ static void arm_flush_one(Ctx *c, int k)
     c->x[0] = arm_seg[k];
     c->x[1] = arm_pend[k].a1;
     c->x[2] = arm_pend[k].a2;
+    const void *org_ra = rwt_org_ra;
+    const char *org_tag = rwt_org_tag;
+    rwt_org_ra = NULL;
+    rwt_org_tag = "arm segments (deferred, run at GetFrameBound)";
     recalc_world_transform(c);
+    rwt_org_ra = org_ra;
+    rwt_org_tag = org_tag;
     arm_ran++;
     arm_active = active;
     c->x[0] = x0;
@@ -4764,7 +4943,9 @@ static void anim_tile_layer_props(Ctx *c)
         stfp(E + 0xa4, z);
         const uint64_t x1 = c->x[1];
         c->x[0] = E;
+        g_rwt_tag = "AnimTileLayer props (native)";
         nat__ZN8ycEntity21RefreshWorldTransformEb(c);
+        g_rwt_tag = NULL;
         c->x[1] = x1;
         li = rt_ld32(GP(T + 0x1ac));
     }
@@ -8848,7 +9029,9 @@ static void darkness_update(Ctx *c)
     rt_st32(GP(E + 0xa4), 0);
     c->x[0] = E;
     c->x[1] = Q;
+    g_rwt_tag = "darkness update (native)";
     nat__ZN8ycEntity21RefreshWorldTransformEb(c);
+    g_rwt_tag = NULL;
     if (!*(uint8_t *)GP(M + 0x1b5)) {
         for (uint32_t i = 0; (int32_t)i < (int32_t)rt_ld32(GP(M + 0x1ac)); i++)
             dk_calc(c, M, i, 1);
