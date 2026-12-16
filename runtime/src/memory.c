@@ -16,6 +16,9 @@ uint8_t *g_mem;
 #define HEAP_BASE   0xA0000000u
 #define HEAP_END    0xF8000000u
 
+/* guest heap calls so far (MINA_VERIFY_PHYSUPD: a call that allocates or frees cannot be undone) */
+uint32_t g_heap_ops;
+
 #if defined(__vita__)
 /* Vita: the image is one host block and g_mem = block - GUEST_IMAGE_BASE.
  * Pointers are 32-bit, so every host pointer p is the guest address
@@ -656,6 +659,7 @@ int g_alstat = -1;
 static uint32_t gmalloc_(uint64_t size);
 uint32_t gmalloc(uint64_t size)
 {
+    g_heap_ops++;
     if (g_alstat < 0)
         g_alstat = getenv("MINA_ALLOCSTAT") != NULL;
     if (!g_alstat)
@@ -748,6 +752,7 @@ static void ok_ranges(void)
 
 void gfree(uint32_t a)
 {
+    g_heap_ops++;
     if (!a || not_heap(a, "free"))
         return;
     HcHdr *h = heapcheck_on() ? hc_hdr(a) : NULL;
@@ -837,6 +842,7 @@ uint32_t gcalloc(uint64_t n, uint64_t size)
 }
 uint32_t grealloc(uint32_t a, uint64_t size)
 {
+    g_heap_ops++;
     if (!a)
         return gmalloc(size);
     if (!size) {
@@ -855,6 +861,7 @@ uint32_t grealloc(uint32_t a, uint64_t size)
 }
 uint32_t gmemalign(uint64_t align, uint64_t size)
 {
+    g_heap_ops++;
     if (align < 16)
         align = 16;
     if (align == 16 && !heapcheck_on())
@@ -986,6 +993,7 @@ typedef struct BlockHdr {
 #include <dlfcn.h>
 #include <malloc/malloc.h>
 #include <unistd.h>
+
 #define SITES 4096
 static struct { void *pc; int64_t bytes; int64_t count; } sites[SITES];
 static uint32_t *block_site;       /* per 16-byte heap granule: site index + 1 */
@@ -1186,6 +1194,7 @@ uint32_t g_al_n[4];
 int g_alstat = 0;
 uint32_t gmalloc(uint64_t size)
 {
+    g_heap_ops++;
     uint64_t cap;
     if (heapcheck < 0) {
         heapcheck = getenv("MINA_HEAPCHECK") != NULL;
@@ -1260,6 +1269,7 @@ uint32_t gmalloc(uint64_t size)
 
 void gfree(uint32_t a)
 {
+    g_heap_ops++;
     if (!a)
         return;
     BlockHdr *h = G(a - HDR);
@@ -1335,6 +1345,7 @@ uint32_t gmalloc_fresh(uint64_t size)
 
 uint32_t grealloc(uint32_t a, uint64_t size)
 {
+    g_heap_ops++;
     if (!a)
         return gmalloc(size);
     if (!size) {
@@ -1362,6 +1373,7 @@ uint32_t grealloc(uint32_t a, uint64_t size)
 
 uint32_t gmemalign(uint64_t align, uint64_t size)
 {
+    g_heap_ops++;
     if (align <= 16)
         return gmalloc(size);
     /* Over-allocate from the size classes: a block of class >= align whose

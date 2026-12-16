@@ -4,6 +4,7 @@
 # usage: [BUILD=dir] [STAY=30] tools/vita/warp_tour.sh "LEVEL ..." [ENV=VALUE ...]
 #        e.g. tools/vita/warp_tour.sh "overworld/hub core/mansion" MINA_VERIFY_UQ=1
 set -u
+[ -n "${MINA_VITA3K:-}" ] || { echo "$0: no MINA_VITA3K: run it through tools/vita/v3k_lock.sh (a Vita3K slot of its own)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LEVELS=$1; shift
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
@@ -25,7 +26,7 @@ for l in $LEVELS; do
     n=$((n + 1))
     echo "levels/$l" > "$D/warp.txt"
     t=0
-    until [ "$(/usr/bin/grep -ac '^\[warp\] .* -> level' "$D/mina.log")" -ge $n ]; do
+    until w=$(/usr/bin/grep -ac '^\[warp\] .* -> level' "$D/mina.log" 2>/dev/null); [ "${w:-0}" -ge $n ]; do
         kill -0 "$pid" 2>/dev/null || break
         sleep 1; t=$((t + 1)); [ $t -gt 90 ] && break
     done

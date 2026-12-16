@@ -33,7 +33,7 @@ uint32_t g_calls[24];
 const char *const g_call_name[24] = { "RecalcWorld", "DerivedState", "UpdateFrame", "RenderFrame", "RenderFrameFast",
                                       "Shapes", "ShapesFast", "AttackList", "PalComp", "PalAnimEntry", "GetIndex",
                                       "UQItems", "PalSame", "PalNoEntry", "PalNoEntryUs", "PalEntryUs",
-                                      "PalOff", "PalSkipped", "InputIdle", "Attackers", "DefBoxes", "AtkHits", "BoxTests", NULL };
+                                      "PalOff", "PalSkipped", "InputIdle", "Attackers", "DefBoxes", "AtkHits", "BoxTests", "RenderFrameNew" };
 #define CALLS(k) (g_calls[k]++)
 static int g_calls_on;           /* MINA_CALLS set (read once at the first palette update) */
 #define ldfp(a) ({ float f_; memcpy(&f_, GP(a), 4); f_; })
@@ -497,7 +497,7 @@ static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), cons
             rt_log(" %g/%g", m[i], g[i]);
         rt_log(" flags %#llx\n", (unsigned long long)save.x[3]);
     }
-    if ((checked & 0xfffff) == 0)
+    if ((checked & 0xffff) == 0)
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, checked, bad);
 }
 
@@ -540,8 +540,13 @@ static inline int t_plain(const float *t)
 }
 static void compose(XForm *o, const XForm *a, const XForm *bp, uint64_t f)
 {
-    const XForm b = *bp;     /* a struct copy: no library call */
-    *o = b;
+    /* b into o (b is not read again): straight when apart, through a copy when they overlap */
+    if ((uintptr_t)o + sizeof *o <= (uintptr_t)bp || (uintptr_t)bp + sizeof *bp <= (uintptr_t)o) {
+        *o = *bp;            /* a struct copy: no library call */
+    } else if (o != bp) {
+        const XForm b = *bp;
+        *o = b;
+    }
     int scale_t = 0;
     if (!(f & 0x10)) {
         if (!(f & 0x80)) {
@@ -617,9 +622,26 @@ static uint64_t ld_ptr(uint64_t a)
 /* one row's contribution to an axis: lo/hi products, ordered as the game does */
 static inline void minmax(float lo, float hi, float *mn, float *mx)
 {
+#if defined(__arm__) && defined(__thumb2__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+    /* one compare for both (GCC compared twice): gt false when unordered, as hi > lo is */
+    float a, b;
+    __asm__("vcmpe.f32 %[h], %[l]\n\t"
+            "vmrs APSR_nzcv, fpscr\n\t"
+            "itete gt\n\t"
+            "vmovgt.f32 %[a], %[l]\n\t"
+            "vmovle.f32 %[a], %[h]\n\t"
+            "vmovgt.f32 %[b], %[h]\n\t"
+            "vmovle.f32 %[b], %[l]"
+            : [a] "=&t"(a), [b] "=&t"(b)
+            : [l] "t"(lo), [h] "t"(hi)
+            : "cc");
+    *mn = a;
+    *mx = b;
+#else
     int m = hi > lo;
     *mn = m ? lo : hi;
     *mx = m ? hi : lo;
+#endif
 }
 static void update_bounds(Ctx *c)
 {
@@ -639,9 +661,13 @@ static void update_bounds(Ctx *c)
         const float xl = cx - hw, xh = cx + hw, yl = ny - hh, yh = ny + hh, zl = zero - hz, zh = hz + zero;
         float mn[3][3], mx[3][3];          /* [row][axis] */
         const float lo[3] = { xl, yl, zl }, hi[3] = { xh, yh, zh };
-        for (int r = 0; r < 3; r++)
+        for (int r = 0; r < 2; r++)
             for (int a = 0; a < 3; a++)
                 minmax(m[r * 4 + a] * lo[r], m[r * 4 + a] * hi[r], &mn[r][a], &mx[r][a]);
+        /* the z row: lo and hi both +0 (0 - 0, 0 + 0), the two products the same bits: min and max
+         * that value either way */
+        for (int a = 0; a < 3; a++)
+            mn[2][a] = mx[2][a] = m[8 + a] * hi[2];
         for (int a = 0; a < 3; a++) {
             const float t = m[12 + a];
             float hi_ = mx[2][a] + (mx[1][a] + (mx[0][a] + t));
@@ -698,7 +724,7 @@ void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
                 rt_log("[verify] UpdateBounds box %d differs: %g %g %g %g %g %g / %g %g %g %g %g %g\n", i, mine[i][0],
                        mine[i][1], mine[i][2], mine[i][3], mine[i][4], mine[i][5], g[0], g[1], g[2], g[3], g[4], g[5]);
             }
-        if ((checked & 0xfffff) == 0)
+        if ((checked & 0xffff) == 0)
             rt_log("[verify] UpdateBounds: %u calls checked, %u differ\n", checked, bad);
         return;
     }
@@ -1548,7 +1574,7 @@ static void nat_recalc(Ctx *c)
                    (unsigned)i, (unsigned)sizeof mine, (unsigned)offsetof(RwtSnap, m), (unsigned)offsetof(RwtSnap, h),
                    (unsigned)offsetof(RwtSnap, b), wa, wb, rt_ld32(G(O)));
         }
-        if ((checked & 0x3ffff) == 0)
+        if ((checked & 0xffff) == 0)
             rt_log("[verify] RecalcWorldTransform: %u calls checked, %u differ\n", checked, bad);
         return;
     }
@@ -1806,7 +1832,7 @@ void nat__ZN7IsoAnim11GetIsoDepthEP11ycComponentRK6ycVec3fif(Ctx *c)
         checked++;
         if (memcmp(&mine, &c->v[0].f[0], 4) != 0 && bad++ < 10)
             rt_log("[verify] GetIsoDepth differs: %g / %g (mode %u)\n", mine, c->v[0].f[0], (uint32_t)save.x[1]);
-        if ((checked & 0xfffff) == 0)
+        if ((checked & 0xffff) == 0)
             rt_log("[verify] GetIsoDepth: %u calls checked, %u differ\n", checked, bad);
         return;
     }
@@ -1827,7 +1853,10 @@ void f_1e13ac_orig(Ctx *c);
 typedef struct { float x, y, z, w; } Plane;
 typedef struct { float x, y, z, w, ax, ay, az; } PlaneA;
 /* ycRenderPass::Update's per-camera work, by the camera's matrices' bytes */
-typedef struct { uint32_t key[32]; float inv[16]; PlaneA act[6]; int nact; float soa[7][8]; } CamCache;
+/* every culling plane's normal with one component that is not ±0 (or none), 2 at most an axis:
+ * the planes by axis (x0 x1 y0 y1 z0 z1), {p, |p|} and w each (cull16_axis) */
+typedef struct { int ok; float pe[6][2], w[6]; } PlaneAxis;
+typedef struct { uint32_t key[32]; float inv[16]; PlaneA act[6]; int nact; float soa[7][8]; PlaneAxis axis; } CamCache;
 /* the sort's last orders by pass and view (rpu_sort) */
 typedef struct { uint64_t rp; uint32_t v, n, cap; uint32_t *keys; uint16_t *order; } SortMemo;
 enum { RPU_MAXN = 4096 };
@@ -1982,6 +2011,76 @@ static __attribute__((noinline)) uint32_t cull16(const float *bp, const PlaneA *
     for (int i = 0; i < 4; i++)
         m |= cull4(bp + 24 * i, act, nact) << (4 * i);
     return m;
+}
+/* cull16 when every plane's normal has one component that is not ±0 (or none), at most 2 planes an
+ * axis (PlaneAxis: x0 x1 y0 y1 z0 z1, {p, |p|} and w each; a missing one p = |p| = 0, w = -inf,
+ * which never culls). A plane's terms of the other two axes are its ±0 times a box's value: ±0
+ * when the value is finite, and adding ±0 changes no sum but a zero's sign, which w > sum does not
+ * see: the sum is c p + e |p|, the same two products and the one addition. Boxes with a value not
+ * finite (0 x inf is NaN) go through cull4. The planes stay in registers for the 16 boxes. */
+static __attribute__((noinline)) uint32_t cull16_axis(const float *bp, const PlaneAxis *pa, const PlaneA *act,
+                                                      int nact)
+{
+    const float32x2_t x0 = vld1_f32(pa->pe[0]), x1 = vld1_f32(pa->pe[1]), y0 = vld1_f32(pa->pe[2]),
+                      y1 = vld1_f32(pa->pe[3]), z0 = vld1_f32(pa->pe[4]), z1 = vld1_f32(pa->pe[5]);
+    const float32x2_t wx = vld1_f32(pa->w), wy = vld1_f32(pa->w + 2), wz = vld1_f32(pa->w + 4);
+    const uint32x4_t E = vdupq_n_u32(0x7f800000u);
+    uint32_t m = 0;
+    for (int i = 0; i < 4; i++, bp += 24) {
+        const float32x4x3_t A = vld3q_f32(bp), B = vld3q_f32(bp + 12);
+        /* the 24 floats' exponents: the largest all ones when one is inf or NaN */
+        uint32x4_t e = vandq_u32(vreinterpretq_u32_f32(A.val[0]), E);
+        e = vmaxq_u32(e, vandq_u32(vreinterpretq_u32_f32(A.val[1]), E));
+        e = vmaxq_u32(e, vandq_u32(vreinterpretq_u32_f32(A.val[2]), E));
+        e = vmaxq_u32(e, vandq_u32(vreinterpretq_u32_f32(B.val[0]), E));
+        e = vmaxq_u32(e, vandq_u32(vreinterpretq_u32_f32(B.val[1]), E));
+        e = vmaxq_u32(e, vandq_u32(vreinterpretq_u32_f32(B.val[2]), E));
+        uint32x2_t e2 = vpmax_u32(vget_low_u32(e), vget_high_u32(e));
+        e2 = vpmax_u32(e2, e2);
+        if (__builtin_expect(vget_lane_u32(e2, 0) == 0x7f800000u, 0)) {
+            m |= cull4(bp, act, nact) << (4 * i);
+            continue;
+        }
+        const float32x4x2_t X = vuzpq_f32(A.val[0], B.val[0]), Y = vuzpq_f32(A.val[1], B.val[1]),
+                            Z = vuzpq_f32(A.val[2], B.val[2]);
+#define AX(V, P, W, L) \
+    vgt4(vdupq_lane_f32(W, L), vaddq_f32(vmulq_lane_f32(V.val[0], P, 0), vmulq_lane_f32(V.val[1], P, 1)))
+        uint32x4_t any = vorrq_u32(AX(X, x0, wx, 0), AX(X, x1, wx, 1));
+        any = vorrq_u32(any, vorrq_u32(AX(Y, y0, wy, 0), AX(Y, y1, wy, 1)));
+        any = vorrq_u32(any, vorrq_u32(AX(Z, z0, wz, 0), AX(Z, z1, wz, 1)));
+#undef AX
+        m |= ((vgetq_lane_u32(any, 0) & 1) | (vgetq_lane_u32(any, 1) & 2) | (vgetq_lane_u32(any, 2) & 4) |
+              (vgetq_lane_u32(any, 3) & 8))
+             << (4 * i);
+    }
+    return m;
+}
+static int g_cull_axis = -1, g_cull_ab;
+static uint32_t g_cull_turn;
+/* the planes by axis, when each has one and no axis more than 2 (ok 0 otherwise) */
+static void plane_axis(PlaneAxis *pa, const PlaneA *act, int nact)
+{
+    int n[3] = { 0, 0, 0 };
+    for (int s = 0; s < 6; s++) {
+        pa->pe[s][0] = pa->pe[s][1] = 0.0f;
+        pa->w[s] = -__builtin_inff();
+    }
+    pa->ok = 0;
+    for (int q = 0; q < nact; q++) {
+        const PlaneA *P = &act[q];
+        const int nzx = (f2u(P->x) & 0x7fffffffu) != 0, nzy = (f2u(P->y) & 0x7fffffffu) != 0,
+                  nzz = (f2u(P->z) & 0x7fffffffu) != 0;
+        if (nzx + nzy + nzz > 1)
+            return;
+        const int k = nzy ? 1 : nzz ? 2 : 0;
+        if (n[k] == 2)
+            return;
+        const int s = 2 * k + n[k]++;
+        pa->pe[s][0] = k == 0 ? P->x : k == 1 ? P->y : P->z;
+        pa->pe[s][1] = k == 0 ? P->ax : k == 1 ? P->ay : P->az;
+        pa->w[s] = P->w;
+    }
+    pa->ok = 1;
 }
 /* MINA_RPU_STATS: per 60 calls of ycRenderPass::Update, objects seen, culled,
  * keyed (by a call) and sorted, and the time in the scan and the sort */
@@ -2345,6 +2444,10 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         return 0;
     if (stats)
         rpu.views++;
+    if (__builtin_expect(g_cull_axis < 0, 0)) {
+        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
+        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
+    }
     const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
     const float *A = GP(cam), *B = GP(cam + 0x40);
     /* the camera's matrices (A, B: 128 bytes) seen in an earlier call: its
@@ -2396,6 +2499,17 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         nact++;
     }
     cc->nact = nact;
+    plane_axis(&cc->axis, act, nact);
+    if (stats) {         /* (MINA_RPU_STATS: the first cameras' planes, the cull's inputs) */
+        static int shown;
+        if (shown < 12) {
+            shown++;
+            for (int q = 0; q < nact; q++)
+                rt_log("[rpu] camera %#llx plane %d: %08x %08x %08x w %08x\n", (unsigned long long)cam, q,
+                       f2u(act[q].x), f2u(act[q].y), f2u(act[q].z), f2u(act[q].w));
+            rt_log("[rpu] camera %#llx: planes by axis %s\n", (unsigned long long)cam, cc->axis.ok ? "yes" : "no");
+        }
+    }
     /* the planes by component, 4 to a NEON register; the padding never
        culls (0 < -inf is false, and so is NaN < -inf) */
     for (int k = 0; k < 8; k++) {
@@ -2409,6 +2523,8 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         cc->soa[6][k] = on ? act[k].w : -__builtin_inff();
     }
     }
+    /* the planes by axis (MINA_NO_CULL_AXIS=1: never; MINA_CULL_AB=1: by turns of 512 views) */
+    const int axis = cc->axis.ok && g_cull_axis && !(g_cull_ab && (++g_cull_turn & 512));
     const float *Binv = GP(fr + 0x20);
     float *campos = GP(fr), *camdir = GP(fr + 0x10);
     campos[0] = Binv[12]; campos[1] = Binv[13]; campos[2] = Binv[14];
@@ -2458,7 +2574,10 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         for (; left; j++) {
             if (!(j & 15) && nact && !g_rpu_old) {
                 /* (16 boxes from j: the page's 256 slots hold them) */
-                cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
+                if (axis)
+                    cullm = cull16_axis(GP(page + 0x4800 + 0x18 * j), &cc->axis, act, nact);
+                else
+                    cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
             }
             const uint64_t obj = lp(page + 8 * j);
             if (stats)
@@ -3201,6 +3320,69 @@ void nat__ZN12ycInputState18UpdateDerivedStateEf(Ctx *c)
  * and w1: UpdateRenderFrame. */
 void f_d3b20_orig(Ctx *c);
 void f_d3d2c(Ctx *c);            /* ycCutterAnimComponent::UpdateRenderFrame */
+/* the frame index's steps (loops > 0): 1 if it changed */
+static __attribute__((noinline)) int frame_steps(uint8_t *gm_, const uint64_t O, const float speed, float t,
+                                                 uint32_t loops)
+{
+    int changed = 0;
+    const uint64_t anims = lp(lp(lp(O + 0x40) + 0x10) + 0x30);
+    const uint32_t an = rt_ld32(GP(O + 0x17c));
+    const uint64_t A = anims + 0x38 * (uint64_t)an;
+    const uint64_t frames0 = lp(A + 0x20);
+    uint32_t fi = rt_ld32(GP(O + 0x158));
+    uint64_t fr = frames0 + 0x18 * (uint64_t)fi;
+    int32_t wraps = 4;
+    const float eps = hexf(0xb8d1b717);
+    for (;;) {
+        int dir;
+        const float dur = ldfp(fr + 4);
+        if (speed >= 0.0f && t >= dur + eps) {
+            t = t - dur;
+            dir = 1;
+        } else if (speed < 0.0f && t <= -(dur + eps)) {
+            t = dur + t;
+            dir = -1;
+        } else {
+            break;
+        }
+        stfp(O + 0x168, t);
+        fi = fi + (uint32_t)dir;
+        rt_st32(GP(O + 0x158), fi);
+        *(uint8_t *)GP(O + 0x174) = 1;
+        changed = 1;
+        const uint64_t count = ld_ptr(A + 0x18) >> 34;
+        if ((uint64_t)fi < count) {
+            fr = frames0 + 0x18 * (uint64_t)fi;
+            if (!loops || wraps < 0)
+                break;
+            continue;
+        }
+        /* past the end: one loop less */
+        if ((int32_t)(loops - 1) >= 0) {
+            loops = loops - 1;
+            rt_st32(GP(O + 0x170), loops);
+        }
+        if (!loops) {
+            const uint32_t idx = (speed >= 0.0f || speed != speed) ? (uint32_t)count - 1 : 0u;
+            rt_st32(GP(O + 0x158), idx);
+            changed = frames0 + 0x18 * (uint64_t)idx != fr;
+            *(uint8_t *)GP(O + 0x174) = (uint8_t)changed;
+            break;
+        }
+        fi = speed < 0.0f ? (uint32_t)count - 1 : 0u;
+        rt_st32(GP(O + 0x158), fi);
+        stfp(O + 0x164, t);
+        rt_st32(GP(O + 0x16c), rt_ld32(GP(O + 0x16c)) + 1);
+        *(uint8_t *)GP(O + 0x174) = 1;
+        if (count == 1)
+            break;
+        wraps--;
+        fr = frames0 + 0x18 * (uint64_t)fi;
+        if (wraps < 0)
+            break;
+    }
+    return changed;
+}
 static void update_frame(Ctx *c)
 {
     CALLS(2);
@@ -3232,62 +3414,14 @@ static void update_frame(Ctx *c)
     uint32_t loops = rt_ld32(GP(O + 0x170));
     int changed = 0;
     if (loops) {
-        const uint64_t anims = lp(lp(lp(O + 0x40) + 0x10) + 0x30);
+        /* the frame's duration not reached (most calls): no step, frame_steps not called (this
+         * is its loop's first test, the same operations); else the steps there */
         const uint32_t an = rt_ld32(GP(O + 0x17c));
-        const uint64_t A = anims + 0x38 * (uint64_t)an;
-        const uint64_t frames0 = lp(A + 0x20);
-        uint32_t fi = rt_ld32(GP(O + 0x158));
-        uint64_t fr = frames0 + 0x18 * (uint64_t)fi;
-        int32_t wraps = 4;
+        const uint32_t A = (uint32_t)lp(lp(lp(O + 0x40) + 0x10) + 0x30) + 0x38u * an;
+        const float dur = ldfp(lp(A + 0x20) + 0x18u * rt_ld32(GP(O + 0x158)) + 4);
         const float eps = hexf(0xb8d1b717);
-        for (;;) {
-            int dir;
-            const float dur = ldfp(fr + 4);
-            if (speed >= 0.0f && t >= dur + eps) {
-                t = t - dur;
-                dir = 1;
-            } else if (speed < 0.0f && t <= -(dur + eps)) {
-                t = dur + t;
-                dir = -1;
-            } else {
-                break;
-            }
-            stfp(O + 0x168, t);
-            fi = fi + (uint32_t)dir;
-            rt_st32(GP(O + 0x158), fi);
-            *(uint8_t *)GP(O + 0x174) = 1;
-            changed = 1;
-            const uint64_t count = ld_ptr(A + 0x18) >> 34;
-            if ((uint64_t)fi < count) {
-                fr = frames0 + 0x18 * (uint64_t)fi;
-                if (!loops || wraps < 0)
-                    break;
-                continue;
-            }
-            /* past the end: one loop less */
-            if ((int32_t)(loops - 1) >= 0) {
-                loops = loops - 1;
-                rt_st32(GP(O + 0x170), loops);
-            }
-            if (!loops) {
-                const uint32_t idx = (speed >= 0.0f || speed != speed) ? (uint32_t)count - 1 : 0u;
-                rt_st32(GP(O + 0x158), idx);
-                changed = frames0 + 0x18 * (uint64_t)idx != fr;
-                *(uint8_t *)GP(O + 0x174) = (uint8_t)changed;
-                break;
-            }
-            fi = speed < 0.0f ? (uint32_t)count - 1 : 0u;
-            rt_st32(GP(O + 0x158), fi);
-            stfp(O + 0x164, t);
-            rt_st32(GP(O + 0x16c), rt_ld32(GP(O + 0x16c)) + 1);
-            *(uint8_t *)GP(O + 0x174) = 1;
-            if (count == 1)
-                break;
-            wraps--;
-            fr = frames0 + 0x18 * (uint64_t)fi;
-            if (wraps < 0)
-                break;
-        }
+        if ((speed >= 0.0f && t >= dur + eps) || (speed < 0.0f && t <= -(dur + eps)))
+            changed = frame_steps(gm_, O, speed, t, loops);
     }
     if (changed && (uint32_t)c->x[1] & 0xff) {
         c->x[0] = O;
@@ -3316,7 +3450,7 @@ void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
                 i++;
             rt_log("[verify] UpdateFrame differs at %#zx\n", i);
         }
-        if ((checked & 0xfffff) == 0)
+        if ((checked & 0xffff) == 0)
             rt_log("[verify] UpdateFrame: %u calls checked, %u differ\n", checked, bad);
         memcpy(s, before, sizeof before);
         update_frame(c);
@@ -3651,18 +3785,14 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
  * anim's frames, on the game thread). An index or pointer out of range keeps the frame
  * shown (logged, with the component) instead. */
 void f_d3d2c_orig(Ctx *c);
-void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
+int anim_render_change(Ctx *c, uint32_t O, uint32_t f);
+int anim_verify_urf(void);
+void anim_verify_same(Ctx *c, uint32_t O, uint32_t F);
+/* (out of range: the checks again, to say which, logged; the frame kept) */
+static __attribute__((noinline, cold)) void urf_bad(Ctx *c, const uint64_t O)
 {
-    CALLS(3);
-    if (__builtin_expect(g_tw_trace_on, 0) && g_tw_trace_n < TW_TRACE)
-        g_tw_trace[g_tw_trace_n++] = (uint32_t)c->x[0];
     GM_BEGIN;
-    const uint64_t O = c->x[0];
     const uint32_t an = rt_ld32(GP(O + 0x17c));
-    if ((int32_t)an < 0) {
-        f_d3d2c_orig(c);
-        return;
-    }
     const uint64_t anim = lp(O + 0x40);
     const char *why = NULL;
     uint64_t nan = 0, nfr = 0, nf = 0;
@@ -3677,25 +3807,82 @@ void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
     else if (f = rt_ld32(GP(trk + 0x18ull * fi)), f >= (nf = rt_ld32(GP(anim + 0x18))) ||
              !guest_ptr_ok((uint32_t)(frames = lp(anim + 0x28))))
         why = "frame";
-    if (!why) {
-        /* the usual case natively: the frame's texture set up (InitTexture returns at once on
-         * its flag 4) and the same frame and texture as shown (the original's early return) */
-        const uint64_t F = frames + 0x58ull * f;
-        if ((rt_ld32(GP(F + 0x40)) & 4) && lp(O + 0x48) == F && rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10))) {
-            c->x[0] = O;
-            CALLS(4);
-            return;
-        }
-        f_d3d2c_orig(c);
-        return;
-    }
     static int told;
     if (told++ < 20)
         rt_log("[anim] component %#llx (vtable %#x, entity %#x): %s out of range (anim %#llx, animation %u of %llu, "
                "index %u of %llu, frame %u of %llu); frame kept\n",
-               (unsigned long long)O, rt_ld32(GP(O)), rt_ld32(GP(O + 0x10)), why, (unsigned long long)anim, an,
+               (unsigned long long)O, rt_ld32(GP(O)), rt_ld32(GP(O + 0x10)), why ? why : "?", (unsigned long long)anim, an,
                (unsigned long long)nan, fi, (unsigned long long)nfr, f, (unsigned long long)nf);
     c->x[0] = O;
+}
+/* guest_ptr_ok with the heap's range first (where the anims' data is) */
+static inline int ptr_ok_heap_first(uint32_t a)
+{
+    return a - g_ok_lo[1] < g_ok_len[1] || a - g_ok_lo[0] < g_ok_len[0];
+}
+void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
+{
+    CALLS(3);
+    if (__builtin_expect(g_tw_trace_on, 0) && g_tw_trace_n < TW_TRACE)
+        g_tw_trace[g_tw_trace_n++] = (uint32_t)c->x[0];
+    GM_BEGIN;
+    const uint32_t O = (uint32_t)c->x[0];
+    const uint32_t an = rt_ld32(GP(O + 0x17c));
+    if ((int32_t)an < 0) {
+        f_d3d2c_orig(c);
+        return;
+    }
+    /* the same checks as urf_bad's, 32-bit (a count >> 34 is its high word >> 2; addresses wrap
+     * at 32 bits in GP either way): fewer registers, nothing kept for the log */
+    const uint32_t anim = rt_ld32(GP(O + 0x40));
+    if (!ptr_ok_heap_first(anim))
+        goto bad;
+    const uint32_t data = rt_ld32(GP(anim + 0x10));
+    if (!ptr_ok_heap_first(data) || an >= rt_ld32(GP(data + 0x2c)) >> 2)
+        goto bad;
+    const uint32_t lst = rt_ld32(GP(data + 0x30));
+    if (!ptr_ok_heap_first(lst))
+        goto bad;
+    const uint32_t A = lst + 0x38u * an, fi = rt_ld32(GP(O + 0x158));
+    if (fi >= rt_ld32(GP(A + 0x1c)) >> 2)
+        goto bad;
+    const uint32_t trk = rt_ld32(GP(A + 0x20));
+    if (!ptr_ok_heap_first(trk))
+        goto bad;
+    const uint32_t f = rt_ld32(GP(trk + 0x18u * fi));
+    if (f >= rt_ld32(GP(anim + 0x18)))
+        goto bad;
+    const uint32_t frames = rt_ld32(GP(anim + 0x28));
+    if (!ptr_ok_heap_first(frames))
+        goto bad;
+    {
+        /* the usual case natively: the frame's texture set up (InitTexture returns at once on
+         * its flag 4) and the same frame and texture as shown (the original's early return) */
+        const uint32_t F = frames + 0x58u * f;
+        if (rt_ld32(GP(F + 0x40)) & 4) {
+            if (rt_ld32(GP(O + 0x48)) == F && rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10))) {
+                static int urf_verify = -1;
+                if (__builtin_expect(urf_verify != 0, 0)) {
+                    if (urf_verify < 0)
+                        urf_verify = anim_verify_urf();
+                    if (urf_verify)
+                        anim_verify_same(c, O, F);
+                }
+                c->x[0] = O;
+                CALLS(4);
+                return;
+            }
+            /* a new frame: natively too (runtime/src/anim.c) */
+            if (anim_render_change(c, O, f)) {
+                CALLS(23);
+                return;
+            }
+        }
+        f_d3d2c_orig(c);
+        return;
+    }
+bad:
+    urf_bad(c, O);
 }
 
 /* ---- CombatShape::UpdateShapes(dt, names, n): its "nothing changed" return natively ----------
@@ -5242,6 +5429,9 @@ static inline uint64_t ld64g(uint8_t *gm_, uint64_t a) { return rt_ld64(GP(a)); 
 /* the game's lane ops: fcmgt + bsl/bit */
 static inline float gt_sel(float a, float b, float t, float f) { return a > b ? t : f; }
 
+/* aligned float loads (vldr) for the spawn tests: the records' floats are 4-byte aligned */
+static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
+
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg);
 static void phys_overlap(Ctx *c, int dry)
 {
@@ -5920,7 +6110,7 @@ static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), co
                    i < n1 ? b->d : 0);
         }
     }
-    if ((calls[w] & 0x7fff) == 0)
+    if ((calls[w] & 0x3ff) == 0 || (calls[w] & (calls[w] - 1)) == 0)
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, calls[w], bad[w]);
 }
 
@@ -6968,14 +7158,18 @@ typedef struct {
     float Ax, Ay, Bx, By, Dx, Dy, Z, camx, camy, e0, e4;
     const float *lofs;      /* the game's array on its stack (an index past what was copied reads what is there) */
 } SpRegion;
-static inline float sp_abs(float v) { return v > 0.0f ? v : -v; }
+/* |v| as the game's (v > 0 ? v : -v) is only ever compared: fabs is the same there (+0 and -0
+ * compare equal, a NaN compares false whatever its sign) and one instruction */
+static inline float sp_abs(float v) { return __builtin_fabsf(v); }
+/* a record's float (records: 0x40 bytes in pages from the heap, 4-byte aligned) */
+#define SPF(a) ldfa((const uint8_t *)GP(a))
 static const void *sp_dbg_region;
 static void sp_dbg_dump(uint64_t R)
 {
     uint8_t *gm_ = g_mem;
     rt_log("  record: state %u kind %u mask %#llx li %u pos %a %a r1c %a r20 %a r24 %a r28 %a\n", L32(R), L8(R + 4),
-           (unsigned long long)L64(R + 8), L8(R + 0x2c), ldfp(R + 0x10), ldfp(R + 0x14), ldfp(R + 0x1c), ldfp(R + 0x20),
-           ldfp(R + 0x24), ldfp(R + 0x28));
+           (unsigned long long)L64(R + 8), L8(R + 0x2c), SPF(R + 0x10), SPF(R + 0x14), SPF(R + 0x1c), SPF(R + 0x20),
+           SPF(R + 0x24), SPF(R + 0x28));
     const SpRegion *g = sp_dbg_region;
     if (g)
         rt_log("  region: A %a %a B %a %a D %a %a cam %a %a e %a %a\n", g->Ax, g->Ay, g->Bx, g->By, g->Dx, g->Dy, g->camx,
@@ -6984,29 +7178,29 @@ static void sp_dbg_dump(uint64_t R)
 /* the record's position (+ its layer's offset) in the active area A/B */
 static inline int sp_in_area(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    float x = ldfp(R + 0x10), y = ldfp(R + 0x14);
+    float x = SPF(R + 0x10), y = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     if (li != 0xff) {
         x = x + g->lofs[2 * li];
         y = y + g->lofs[2 * li + 1];
     }
-    if (sp_abs((x + ldfp(R + 0x1c)) - g->Ax) > ldfp(R + 0x24) + g->Bx)
+    if (sp_abs((x + SPF(R + 0x1c)) - g->Ax) > SPF(R + 0x24) + g->Bx)
         return 0;
-    if (sp_abs((y + ldfp(R + 0x20)) - g->Ay) > g->By + ldfp(R + 0x28))
+    if (sp_abs((y + SPF(R + 0x20)) - g->Ay) > g->By + SPF(R + 0x28))
         return 0;
     return 1;
 }
 /* bd0: A/B, then the camera with margins D */
 static inline int sp_visible_bd0(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    const float x0 = ldfp(R + 0x10), y0 = ldfp(R + 0x14);
+    const float x0 = SPF(R + 0x10), y0 = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     float x = x0, y = y0;
     if (li != 0xff) {
         x = x0 + g->lofs[2 * li];
         y = y0 + g->lofs[2 * li + 1];
     }
-    const float r1c = ldfp(R + 0x1c), r24 = ldfp(R + 0x24), r20 = ldfp(R + 0x20), r28 = ldfp(R + 0x28);
+    const float r1c = SPF(R + 0x1c), r24 = SPF(R + 0x24), r20 = SPF(R + 0x20), r28 = SPF(R + 0x28);
     if (sp_abs((x + r1c) - g->Ax) > r24 + g->Bx)
         return 0;
     if (sp_abs((y + r20) - g->Ay) > g->By + r28)
@@ -7025,14 +7219,14 @@ static inline int sp_visible_bd0(uint8_t *gm_, uint64_t R, const SpRegion *g)
 /* cec / ec8: the camera with margins e0/e4, then A/B */
 static inline int sp_near_cam(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    const float x0 = ldfp(R + 0x10), y0 = ldfp(R + 0x14);
+    const float x0 = SPF(R + 0x10), y0 = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     float x = x0, y = y0;
     if (li != 0xff) {
         x = x0 + g->lofs[2 * li];
         y = y0 + g->lofs[2 * li + 1];
     }
-    const float r1c = ldfp(R + 0x1c), r24 = ldfp(R + 0x24), r20 = ldfp(R + 0x20), r28 = ldfp(R + 0x28);
+    const float r1c = SPF(R + 0x1c), r24 = SPF(R + 0x24), r20 = SPF(R + 0x20), r28 = SPF(R + 0x28);
     if (sp_abs((x + r1c) - g->camx) > r24 + g->e0)
         return 0;
     if (sp_abs((y + r20) - g->camy) > g->e4 + r28)
@@ -7199,16 +7393,16 @@ static void sp_slot(Ctx *c, uint8_t *gm_, uint64_t R, uint64_t SPt, uint64_t SM,
         if (!par)
             goto kill;
         const uint64_t R2 = L64(par + 0x30);
-        float x = ldfp(R2 + 0x10), y = ldfp(R2 + 0x14);
+        float x = SPF(R2 + 0x10), y = SPF(R2 + 0x14);
         const uint32_t li = L8(R2 + 0x2c);
         if (li != 0xff) {
             x = x + g->lofs[2 * li];
             y = y + g->lofs[2 * li + 1];
         }
-        if (sp_abs((x + ldfp(R2 + 0x1c)) - g->Ax) > ldfp(R2 + 0x24) + g->Bx)
+        if (sp_abs((x + SPF(R2 + 0x1c)) - g->Ax) > SPF(R2 + 0x24) + g->Bx)
             goto kill;
         {
-            const float d = sp_abs((y + ldfp(R2 + 0x20)) - g->Ay), lim = g->By + ldfp(R2 + 0x28);
+            const float d = sp_abs((y + SPF(R2 + 0x20)) - g->Ay), lim = g->By + SPF(R2 + 0x28);
             if (d > lim)                 /* (b.le: NaN goes on) */
                 goto kill;
         }
@@ -8261,7 +8455,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     }
     const uint64_t list = L64(c->x[1] + 0x10);
     const uint64_t saved_sp = c->sp, D = saved_sp - 0x270;
-    memcpy(GP(D), GP(T), 0x220);
+    copy_dc(GP(D), GP(T));             /* NEON (memcpy: the library's, a call and a loop) */
     /* the pipeline */
     {
         const uint64_t pal = L64(O + 0x98);

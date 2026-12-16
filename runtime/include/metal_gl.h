@@ -106,6 +106,11 @@ typedef struct MTexture {
      * pass that loads them (sampled: they were read as a texture, never owed) */
     int owe_clear, sampled;
     float owe_value[2];
+    /* Vita, a display stand-in (metal_enc.c): a texture copied whole into the drawable
+     * each frame. Its clearing pass draws straight to the screen; on_screen: its
+     * contents are in that display buffer (screen_mem), not in its own memory */
+    int standin, no_standin, on_screen, materialized;
+    void *screen_mem;
 } MTexture;
 
 /* Vita: a texture is about to be written / read outside a render pass, or freed
