@@ -50,6 +50,9 @@ static int gxd_mode = -1;                       /* 0 every call, 1 left out, 2 b
 static uint32_t gxd_turn = 32;
 uint32_t g_gxd_frame;                           /* the renderer's presents (metal.c) */
 static int turn_bit;                            /* g_gxd_frame's A/B turn (0, 1), set after each present */
+static int fast_ab;                             /* MINA_GXD_FAST_AB: gxd_SetFragmentTexture's own path by turns */
+static int fast_verify;                         /* MINA_VERIFY_FAST */
+static uint64_t fv_left, fv_bad;
 int g_gxd_count;                                /* MINA_VGLCOUNT on (scenelog.c): gxd counts the streams */
 uint32_t g_gxd_skipped;
 uint64_t g_gxd_ic[2], g_gxd_frames[2], g_gxd_other_us[2];
@@ -60,9 +63,15 @@ static void init(void)
     gxd_mode = v && *v && *v != '0' ? 3 : e && *e && *e != '0' ? 0 : ab && *ab && *ab != '0' ? 2 : 1;
     if (t && atoi(t) > 0)
         gxd_turn = (uint32_t)atoi(t);
+    const char *fab = getenv("MINA_GXD_FAST_AB");
+    fast_ab = fab && *fab && *fab != '0';
+    fast_verify = gxd_mode == 1 && getenv("MINA_VERIFY_FAST") != NULL;
     static const char *const what[] = { "all made (MINA_NO_GXD)", "left out", "left out by turns (MINA_GXD_AB)",
                                         "all made, checked (MINA_VERIFY_GXD)" };
-    rt_log("[gxd] redundant sceGxm setters %s; turns of %u frames\n", what[gxd_mode], (unsigned)gxd_turn);
+    rt_log("[gxd] redundant sceGxm setters %s; turns of %u frames%s\n", what[gxd_mode], (unsigned)gxd_turn,
+           fast_ab ? "; sceGxmSetFragmentTexture's own path by turns (MINA_GXD_FAST_AB)" : "");
+    if (fast_verify)
+        rt_log("[gxd] MINA_VERIFY_FAST: each fragment texture left out checked against the calls made\n");
 }
 /* 1 when this frame leaves calls out */
 static inline int on(void)
@@ -96,11 +105,12 @@ void gxd_turn_tag(void)
     int mina_pack_mode(void);
     extern int g_pack_ab;
     (void)mina_pack_mode();
-    if (!tag || (gxd_mode != 2 && !g_pack_ab) || g_gxd_frame % gxd_turn)
+    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab) || g_gxd_frame % gxd_turn)
         return;
     char b[48];
     int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn),
-                     g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");
+                     fast_ab ? (turn_bit ? "leftout" : "made")
+                     : g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");
     SceUID fd = sceIoOpen("ux0:data/mina/gxd_turn.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
         sceIoWrite(fd, b, n);
@@ -215,6 +225,19 @@ int gxd_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p)
     SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0, g_gxd_count ? (void)g_gxd_streams[2 + turn_bit]++ : (void)0), 0, (uint32_t)p);
     return r;
 }
+/* MINA_VERIFY_FAST (with gxd's calls left out, not by turns of it): R records every
+ * sceGxmSetFragmentTexture made (all of them pass here: what the context holds); a unit left out
+ * has to find there the words it was given */
+static void fast_check(int slot, const uint32_t *w)
+{
+    fv_left++;
+    if (!holds(&R, slot, w, 4) && fv_bad++ < 8)
+        rt_log("[verify] fast: unit %d left out with words %08x %08x %08x %08x the context does not hold\n",
+               slot - S_FTEX, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3]);
+    if ((fv_left & 8191) == 0)
+        rt_log("[verify] fast: %llu fragment textures left out checked, %llu differ\n", (unsigned long long)fv_left,
+               (unsigned long long)fv_bad);
+}
 static inline void tex_words(uint32_t *w, const SceGxmTexture *t)
 {
     memcpy(w, t, 16);
@@ -224,10 +247,33 @@ int gxd_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture
     same_ctx(c);
     if (i >= SCE_GXM_MAX_TEXTURE_UNITS || !t)
         return sceGxmSetFragmentTexture(c, i, t);
+    if (gxd_mode == 1 && (!fast_ab || turn_bit)) {
+        /* left out, nothing checked: SETTER's work with the words read once and no mode tests
+         * (~3 a draw; MINA_GXD_FAST_AB=1: by turns, SETTER's in the others) */
+        const uint32_t *tw = (const uint32_t *)t;
+        const int slot = S_FTEX + (int)i;
+        uint32_t *k = K.v[slot];
+        if (K.ok[slot] && k[0] == tw[0] && k[1] == tw[1] && k[2] == tw[2] && k[3] == tw[3]) {
+            g_gxd_skipped++;
+            if (fast_verify)
+                fast_check(slot, tw);
+            return 0;
+        }
+        const int r = sceGxmSetFragmentTexture(c, i, t);
+        if (r == 0)
+            k[0] = tw[0], k[1] = tw[1], k[2] = tw[2], k[3] = tw[3], K.ok[slot] = 1;
+        else
+            K.ok[slot] = 0;
+        if (fast_verify)
+            put(&R, slot, tw, 4, r == 0);
+        return r;
+    }
     uint32_t w[4];
     tex_words(w, t);
     int r, good_;
     SETTER(S_FTEX + (int)i, 4, (r = sceGxmSetFragmentTexture(c, i, t), good_ = r == 0), 0, w[0], w[1], w[2], w[3]);
+    if (fast_verify)
+        put(&R, S_FTEX + (int)i, w, 4, r == 0);
     return r;
 }
 int gxd_SetVertexTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture *t)

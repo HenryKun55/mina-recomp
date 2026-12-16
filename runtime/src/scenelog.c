@@ -86,9 +86,10 @@ static inline int vglc_on(void)
  * mark (1 textures and fragment program, 2 the attributes' layout, 3 the highest index, 4 the
  * attributes' data, 5 index sources, 6 the vertex program, 7 uniforms, 8 streams), by A/B turn.
  * Each mark is an import and some instructions: an empty stretch (MINA_VGLMARKS=2 marks twice at
- * 8, the second's count in 9) is what a mark adds */
+ * 8, the second's count in 9) is what a mark adds. Within the first: 10 the fragment program,
+ * 11 a fragment texture unit's work, 12 its sceGxmSetFragmentTexture (through gxd), 1 the rest */
 int mina_vgl_marks;
-static uint64_t mk_ic[2][10], mk_n[2], mk_last;
+static uint64_t mk_ic[2][13], mk_c[2][13], mk_n[2], mk_last;
 void mina_vgl_mark(int k)
 {
     const uint64_t t = v3k_icount();
@@ -96,7 +97,7 @@ void mina_vgl_mark(int k)
     if (k == 0)
         mk_n[turn]++;
     else
-        mk_ic[turn][k] += t - mk_last;
+        mk_ic[turn][k] += t - mk_last, mk_c[turn][k]++;
     mk_last = t;
     if (k == 8 && mina_vgl_marks == 2) {
         const uint64_t t2 = v3k_icount();
@@ -130,6 +131,10 @@ void scenelog_frame(int frame)
                    "data %.0f, index sources %.0f, vertex program %.0f, uniforms %.0f, streams %.0f; a mark %.0f\n", t,
                    (unsigned long long)mk_n[t], mk_ic[t][1] / n, mk_ic[t][2] / n, mk_ic[t][3] / n, mk_ic[t][4] / n,
                    mk_ic[t][5] / n, mk_ic[t][6] / n, mk_ic[t][7] / n, mk_ic[t][8] / n, mk_ic[t][9] / n);
+            const double u = mk_c[t][12] ? (double)mk_c[t][12] : 1;
+            rt_log("[vgl] turn %d, the first stage: fragment program %.0f a draw; %.2f fragment textures a draw, each %.0f "
+                   "before its sceGxmSetFragmentTexture and %.0f in it; the rest %.0f a draw\n", t, mk_ic[t][10] / n,
+                   mk_c[t][12] / n, mk_ic[t][11] / u, mk_ic[t][12] / u, mk_ic[t][1] / n);
         }
         rt_log("[vgl] default uniform buffers uploaded: vertex %llu (%llu with the bytes the bound one holds), fragment %llu (%llu)\n",
                (unsigned long long)un_up[0], (unsigned long long)un_same[0], (unsigned long long)un_up[1],
