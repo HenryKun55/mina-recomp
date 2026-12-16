@@ -270,6 +270,28 @@ static int log_writer_entry(SceSize args, void *argp)
     }
     return 0;
 }
+/* v3k_icount: our Vita3K fork answers sceKernelGetThreadCpuAffinityMask for the UID 0x56334B21
+ * ('V3K!', no thread has it) with the calling thread's executed guest instructions in r0:r1, or
+ * with 0x56334B21 when asked with r1 = 0x50524F42 ('PROB'). The console answers the UID with an
+ * error (and never sees the count call: v3k_icount_on asks first, once). An HLE call, so a read
+ * costs a JIT exit on the host but adds no guest instructions beyond the call's own. */
+#if defined(__vita__)
+extern uint64_t v3k_affinity_call(SceUID uid, uint32_t arg) __asm__("sceKernelGetThreadCpuAffinityMask");
+int v3k_icount_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = (uint32_t)v3k_affinity_call(0x56334B21, 0x50524F42) == 0x56334B21u;
+    return on;
+}
+uint64_t v3k_icount(void)
+{
+    return v3k_icount_on() ? v3k_affinity_call(0x56334B21, 0) : 0;
+}
+#else
+int v3k_icount_on(void) { return 0; }
+uint64_t v3k_icount(void) { return 0; }
+#endif
 /* The Vita's fourth core is the system's; the kernel plugin CapUnlocker lets games use it
  * too. The mask for background threads (music decoders, vitaGL's garbage collector, the log's
  * writer): that core and the sound one, where the plugin is installed, else 0 (the caller's

@@ -520,19 +520,22 @@ void nat__ZN12ycRenderPass6RenderEP15ycRenderCmdListPK16ycRenderDrawCally(Ctx *c
                              * alternate frames): the game's code, then this; the time of each,
                              * objects' Render included, on the game's clock */
         static uint32_t n;
-        static uint64_t us[2];
+        static uint64_t us[2], ins[2];
         const int orig = n & 1;
         if ((++n & 16383) == 0) {
-            rt_log("[rp] 8192 calls each: the game's code %.2f ms, the native %.2f ms (objects' Render included)\n",
-                   us[1] / 1000.0, us[0] / 1000.0);
-            us[0] = us[1] = 0;
+            rt_log("[rp] 8192 calls each: the game's code %.2f ms, %llu instructions; the native %.2f ms, %llu "
+                   "instructions (objects' Render included)\n", us[1] / 1000.0, (unsigned long long)ins[1],
+                   us[0] / 1000.0, (unsigned long long)ins[0]);
+            us[0] = us[1] = ins[0] = ins[1] = 0;
         }
+        const uint64_t i0 = v3k_icount();   /* guest instructions (Vita3K; 0 elsewhere) */
         const uint64_t t0 = rp_now_us();
         if (orig)
             f_1e1fd8_orig(c);
         else
             rp_call(c);
         us[orig] += rp_now_us() - t0;
+        ins[orig] += v3k_icount() - i0;
         return;
     }
     rp_call(c);
