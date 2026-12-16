@@ -12268,13 +12268,6 @@ static uint64_t pq_key(Ctx *c, int sweep)
     for (uint32_t i = 0; i < n && i < 8; i++) {
         const uint32_t e = shapes + 40 * i;
         h = pq_mix(h, GP(e), 40);
-        const uint32_t sh = (uint32_t)lp(e + 0x10);
-        if (sh) {
-            h = pq_mix(h, GP(sh), 16);
-            const uint32_t d = (uint32_t)lp(sh + 8);
-            if (d)
-                h = pq_mix(h, GP(d), 24);
-        }
     }
     if (sweep)
         h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
@@ -12282,6 +12275,34 @@ static uint64_t pq_key(Ctx *c, int sweep)
     if (lis)
         h = pq_mix(h, GP(lis), 32);
     return h;
+}
+static uint64_t pq_loose(Ctx *c, int sweep)
+{
+    GM_BEGIN;
+    uint64_t h = 0x84222325cbf29ce4ull ^ (uint64_t)sweep;
+    const uint32_t r[4] = { (uint32_t)c->x[1], (uint32_t)c->x[3], (uint32_t)(sweep ? c->x[6] : c->x[5]), 0 };
+    h = pq_mix(h, r, sizeof r);
+    if (sweep)
+        h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
+    else
+        for (int i = 0; i < 3; i++)
+            h = pq_mix(h, &c->v[i], 4);
+    return h;
+}
+static uint64_t pq_lseen[512];
+static uint32_t pq_lseen_n;
+static uint64_t pq_lrep[2][PR_MAX + 1];
+static void pq_note_loose(int sweep, int par, uint64_t key)
+{
+    if (pq_fixed != g_fixed_mono)
+        pq_lseen_n = 0;
+    for (uint32_t i = 0; i < pq_lseen_n; i++)
+        if (pq_lseen[i] == key) {
+            pq_lrep[sweep][par < 0 ? PR_MAX : par]++;
+            return;
+        }
+    if (pq_lseen_n < 512)
+        pq_lseen[pq_lseen_n++] = key;
 }
 static void pq_note(int sweep, int par, uint64_t key, uint64_t ins)
 {
@@ -12312,10 +12333,12 @@ static void pq_report(uint32_t fx)
             PqEnt *e = &pq_t[s][k];
             if (!e->n)
                 continue;
-            rt_log("[probe]   %s asked by %-36s %6.2f a fixed update (%.0f instr), repeats %.2f (%.0f instr)\n",
+            rt_log("[probe]   %s asked by %-36s %6.2f a fixed update (%.0f instr), repeats %.2f (%.0f instr), same mask/count/position %.2f\n",
                    s ? "Sweep  " : "Overlap", k < PR_MAX && pr_t[k].name ? pr_t[k].name : "(no probe)",
-                   (double)e->n / fx, (double)e->ins / fx, (double)e->rep / fx, (double)e->rep_ins / fx);
+                   (double)e->n / fx, (double)e->ins / fx, (double)e->rep / fx, (double)e->rep_ins / fx,
+                   (double)pq_lrep[s][k] / fx);
             memset(e, 0, sizeof *e);
+            pq_lrep[s][k] = 0;
         }
 }
 static inline void pr_run(Ctx *c, int k, const char *name, void (*orig)(Ctx *))
@@ -12332,6 +12355,8 @@ static inline void pr_run(Ctx *c, int k, const char *name, void (*orig)(Ctx *))
     pr_child = 0;
     const int par = pr_cur;
     const uint64_t key = k == 40 || k == 41 ? pq_key(c, k == 41) : 0;
+    if (k == 40 || k == 41)
+        pq_note_loose(k == 41, par, pq_loose(c, k == 41));
     pr_cur = k;
     const uint64_t i0 = v3k_icount();
     orig(c);
