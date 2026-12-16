@@ -3868,12 +3868,12 @@ void metal_buffer_describe(void *host, uint32_t *len, const char **fn)
 int g_lk_ab;
 static uint64_t lk_ic[2][2], lk_n[2][2];
 /* the pieces' own calls and instructions (any thread), and the locks they took, by turn */
-#define LK_M 7
+#define LK_M 8
 static const char *const lk_mname[LK_M] = {"rt_log", "objc_sel", "ycSysAllocator::Free", "gmalloc", "gfree",
-                                           "objc_new_object", "dealloc"};
-static const char *const lk_cname[4] = {"small blocks' size locks", "pool_lock", "objc_sel's objc_lock",
-                                        "scratch_lock"};
-static uint64_t lk_mn[2][LK_M], lk_mi[2][LK_M], lk_c[2][4];
+                                           "objc_new_object", "dealloc", "host_tls"};
+static const char *const lk_cname[5] = {"small blocks' size locks", "pool_lock", "objc_sel's objc_lock",
+                                        "scratch_lock", "objc_lock for a new object"};
+static uint64_t lk_mn[2][LK_M], lk_mi[2][LK_M], lk_c[2][5];
 void lk_meas(int m, uint64_t i0)
 {
     extern int g_lk_old;
@@ -3926,7 +3926,7 @@ void lk_ab_frame(int frames)
                 rt_log("[lkab]   %s: new %.1f calls per presented frame, %.1f instructions each; as before %.1f, %.1f\n",
                        lk_mname[m], (double)lk_mn[0][m] / lk_n[0][0], (double)lk_mi[0][m] / lk_mn[0][m],
                        (double)lk_mn[1][m] / lk_n[0][1], (double)lk_mi[1][m] / lk_mn[1][m]);
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < 5; k++)
             rt_log("[lkab]   %s taken per presented frame: new %.1f, as before %.1f\n", lk_cname[k],
                    (double)lk_c[0][k] / lk_n[0][0], (double)lk_c[1][k] / lk_n[0][1]);
     }

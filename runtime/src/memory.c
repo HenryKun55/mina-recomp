@@ -315,6 +315,8 @@ void rt_tslot_set(int k, int on)
     if (g_tslot_tp[k] != tp)
         return;
     __atomic_store_n(&g_tslot_tp[k], 0, __ATOMIC_RELAXED);   /* (this thread no more: its blocks back) */
+    extern struct HostTls *g_tslot_host[2];
+    g_tslot_host[k] = NULL;
     if (slab_on)
         for (int i = 0; i < SLAB_NCLS; i++) {
             sceKernelLockLwMutex(&slab[i].mtx, 1, NULL);

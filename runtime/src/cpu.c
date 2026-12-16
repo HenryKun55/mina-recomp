@@ -368,7 +368,8 @@ void rt_log_flush(void) {}
  * by turns of 32 presented frames, the odd ones with those pieces as before; set per presented
  * frame by metal_present; both ways are right at any moment, so a turn's edge mixing them is
  * harmless). Bits: 1 rt_log's copy to stderr, 2 objc_sel's lock, 4 ycSysAllocator::Free's lock,
- * 8 small blocks' thread caches (memory.c), 16 objects' thread pools (objc.c) */
+ * 8 small blocks' thread caches (memory.c), 16 objects' thread pools (objc.c), 32 host_tls's
+ * cache (threads.c), 64 a new object's two holds of objc_lock (objc.c) */
 int g_lk_old;
 
 /* (on the Vita stderr is newlib's: every line a write through its fd table, two lightweight
