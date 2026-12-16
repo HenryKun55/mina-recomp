@@ -2974,6 +2974,43 @@ void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
  * The arithmetic in the original's order (fp-contract off). MINA_NO_NATIVES=ShapesFast. */
 void f_987cac_orig(Ctx *c);
 static int shapes_fast(Ctx *c);
+/* temporary: why UpdateShapes leaves the fast path (MINA_SHAPES_STATS=1) */
+static void shapes_stats(Ctx *c)
+{
+    GM_BEGIN;
+    static uint32_t r[16], tot, types[16], nsh, nocache;
+    const uint64_t S = c->x[0];
+    const uint32_t st = rt_ld32(GP(S + 0xb4));
+    const uint64_t A = lp(S + 0x58);
+    int k;
+    tot++;
+    if (st & 8) k = 0;
+    else if ((st >> 3) & 2) k = 1;
+    else if (!A) k = 2;
+    else if (rt_ld64(GP(S + 0x60)) != A) k = 3;
+    else if (*(uint8_t *)GP(S + 0xbd)) k = 4;
+    else if (*(uint8_t *)GP(lp(S + 0x38) + 0x254)) k = 5;
+    else if (rt_ld32(GP(S + 0x68)) != rt_ld32(GP(A + 0x17c)) || rt_ld32(GP(S + 0xb0)) != rt_ld32(GP(A + 0x158))) k = 6;
+    else if (!(ldfp(S + 0x9c) == ldfp(A + 0x190)) || !(ldfp(S + 0xa0) == ldfp(A + 0x194)) || !(ldfp(S + 0xa4) == ldfp(A + 0x198))) k = 7;
+    else if (*(uint8_t *)GP(S + 0x40)) k = 8;
+    else k = 9;
+    if (k == 9 || k == 8) {
+        const uint32_t n = rt_ld32(GP(S + (*(uint8_t *)GP(S + 0xbe) ? 0x54 : 0x50)));
+        const uint32_t n50 = rt_ld32(GP(S + 0x50)), cnt = rt_ld32(GP(S + 0x180));
+        for (uint32_t i = 0; i < n; i++) {
+            nsh++;
+            if (i >= n50 || i >= cnt || !rt_ld32(GP(lp(S + 0x178) + 32 * i + 8)))
+                nocache++;
+            else
+                types[rt_ld32(GP(lp(S + 0x178) + 32 * i)) & 15]++, types[15] += (rt_ld32(GP(lp(S + 0x178) + 32 * i + 0x10)) & 0x25) != 0;
+        }
+    }
+    r[k]++;
+    if ((tot & 0x3fff) == 0)
+        rt_log("[shapes] %u: st8 %u st10 %u noA %u A!=60 %u bd %u e254 %u frame %u scale %u rot %u same %u | shapes %u nocache %u t1 %u t4 %u t8 %u other %u flags25 %u\n",
+               tot, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], nsh, nocache, types[1], types[4], types[8],
+               types[0] + types[2] + types[3] + types[5] + types[6] + types[7] + types[9], types[15]);
+}
 void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
 {
     CALLS(5);
@@ -2981,18 +3018,32 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
     if (verify < 0)
         verify = getenv("MINA_VERIFY_SHAPES") != NULL;
     if (!verify) {
+        static int stats = -1;
+        if (stats < 0)
+            stats = getenv("MINA_SHAPES_STATS") != NULL;
+        if (stats)
+            shapes_stats(c);
         if (!shapes_fast(c))
             f_987cac_orig(c);
         else
             CALLS(6);
         return;
     }
-    /* MINA_VERIFY_SHAPES=1: a fast return checked against the original on the same object */
+    /* MINA_VERIFY_SHAPES=1: a fast return checked against the original on the same object: the
+     * shape (0x1a0 bytes), its kept shapes' data (0x18 bytes each) and the return */
     GM_BEGIN;
-    static uint32_t checked, bad;
-    static uint8_t s0[0x100], s1[0x100];
+    static uint32_t checked, moved, bad;
+    static uint8_t s0[0x1a0], s1[0x1a0], d0[64][0x18], d1[64][0x18];
+    static uint32_t dp[64];
     const uint64_t S = c->x[0];
     memcpy(s0, GP(S), sizeof s0);
+    uint32_t nd = 0;
+    {
+        const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178);
+        for (uint64_t i = 0; i < cnt && nd < 64; i++)
+            if ((dp[nd] = (uint32_t)rt_ld64(GP(tab + 32 * i + 8))))
+                memcpy(d0[nd], GP(dp[nd]), 0x18), nd++;
+    }
     const Ctx save = *c;
     if (!shapes_fast(c)) {
         f_987cac_orig(c);
@@ -3001,17 +3052,25 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
     const uint64_t mine = c->x[0];
     memcpy(s1, GP(S), sizeof s1);
     memcpy(GP(S), s0, sizeof s0);
+    for (uint32_t k = 0; k < nd; k++)
+        memcpy(d1[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), d0[k], 0x18);
     *c = save;
     f_987cac_orig(c);
     checked++;
-    if ((memcmp(s1, GP(S), sizeof s1) || mine != c->x[0]) && bad++ < 10) {
+    moved += mine != 0;
+    int dk = -1;
+    for (uint32_t k = 0; k < nd && dk < 0; k++)
+        if (memcmp(d1[k], GP(dp[k]), 0x18))
+            dk = (int)k;
+    if ((memcmp(s1, GP(S), sizeof s1) || mine != c->x[0] || dk >= 0) && bad++ < 10) {
         unsigned i = 0;
         while (i < sizeof s1 && s1[i] == ((uint8_t *)GP(S))[i]) i++;
-        rt_log("[verify] UpdateShapes differs at +%#x: %02x / %02x, returns %llu / %llu\n", i, i < sizeof s1 ? s1[i] : 0,
-               i < sizeof s1 ? ((uint8_t *)GP(S))[i] : 0, (unsigned long long)mine, (unsigned long long)c->x[0]);
+        rt_log("[verify] UpdateShapes differs at +%#x: %02x / %02x, returns %llu / %llu, shape data %d\n", i,
+               i < sizeof s1 ? s1[i] : 0, i < sizeof s1 ? ((uint8_t *)GP(S))[i] : 0, (unsigned long long)mine,
+               (unsigned long long)c->x[0], dk);
     }
     if ((checked & 0xfff) == 0)
-        rt_log("[verify] UpdateShapes: %u fast returns checked, %u differ\n", checked, bad);
+        rt_log("[verify] UpdateShapes: %u fast returns checked (%u moved), %u differ\n", checked, moved, bad);
 }
 #define LB8(a) (*(uint8_t *)GP(a))
 static int shapes_fast(Ctx *c)
@@ -3034,7 +3093,7 @@ static int shapes_fast(Ctx *c)
         return 1;
     }
     const uint64_t A = lp(S + 0x58);
-    if (((st >> 3) & 2) || !A || rt_ld64(GP(S + 0x60)) != A || LB8(S + 0xbd) || LB8(S + 0x40))
+    if (((st >> 3) & 2) || !A || rt_ld64(GP(S + 0x60)) != A || LB8(S + 0xbd))
         goto orig;
     {
         const uint64_t E = lp(S + 0x38);
@@ -3042,6 +3101,15 @@ static int shapes_fast(Ctx *c)
             rt_ld32(GP(S + 0xb0)) != rt_ld32(GP(A + 0x158)) || !(ldfp(S + 0x9c) == ldfp(A + 0x190)) ||
             !(ldfp(S + 0xa0) == ldfp(A + 0x194)) || !(ldfp(S + 0xa4) == ldfp(A + 0x198)))
             goto orig;
+        if (LB8(S + 0x40)) {
+            /* the rotation compared: the game's acosf (libc's, as its import) */
+            float r = acosf(ldfp(A + 0x18c));
+            r = r + r;
+            if (ldfp(A + 0x188) < 0.0f)
+                r = -r;
+            if (!(ldfp(S + 0xa8) == r))
+                goto orig;
+        }
         float s1 = ldfp(A + 0x25c), s2 = ldfp(A + 0x260);
         const float s0 = ldfp(A + 0x264);
         const uint64_t P = rt_ld64(GP(A + 0x200));
@@ -3057,8 +3125,19 @@ static int shapes_fast(Ctx *c)
         const float s9 = s0 + 0.0f;
         const float s10 = (s2 + ldfp(S + 0xdc)) + ldfp(S + 0xe0);
         const float s12 = s8 - ldfp(S + 0x6c), s11 = s10 - ldfp(S + 0x70), m = s9 - ldfp(S + 0x74);
-        if (!(s12 == 0.0f) || !(s11 == 0.0f))
-            goto orig;              /* moved */
+        const int moved = !(s12 == 0.0f) || !(s11 == 0.0f);
+        uint32_t n = 0;
+        if (moved) {
+            /* moved, the same frame: every shape kept (+0x178, count +0x180) is moved by the motion
+             * and the bounds made again; a shape not kept yet runs the game's code */
+            n = rt_ld32(GP(S + (LB8(S + 0xbe) ? 0x54 : 0x50)));
+            const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178);
+            if (n > cnt)
+                goto orig;
+            for (uint32_t i = 0; i < n; i++)
+                if (!rt_ld64(GP(tab + 32ull * i + 8)))
+                    goto orig;
+        }
         int stop = 0;
         if (LB8(S + 0xbf)) {
             const float lim = ldfp(S + 0xe4);
@@ -3074,15 +3153,102 @@ static int shapes_fast(Ctx *c)
         }
         stfp(S + 0x44, ldfp(S + 0x44) + dt);
         stfp(S + 0x48, ldfp(S + 0x48) + dt);
-        rt_st32(GP(S + 0xb4), 0);
         stfp(S + 0x90, s12);
         stfp(S + 0x94, s11);
         stfp(S + 0x98, m);
+        if (!moved) {
+            rt_st32(GP(S + 0xb4), 0);
+            if (stop)
+                rt_st32(GP(S + 0x48), 0);
+            rt_st64(GP(S + 0xc0), 0);
+            rt_st32(GP(S + 0xc8), 0);
+            c->x[0] = 0;
+            return 1;
+        }
+        stfp(S + 0x6c, s8);
+        stfp(S + 0x70, s10);
+        stfp(S + 0x74, s9);
+        rt_st32(GP(S + 0xb4), 1);
+        const uint64_t eb = rt_ld64(GP(E + 0xb0));
+        if (eb) {
+            const float z = ldfp(lp((uint32_t)eb + 0x10) + 0xe4);
+            stfp(S + 0xac, (rt_ld64(GP(E + 0x1d0)) & 0x80000) ? 0.0f : z);
+        }
         if (stop)
             rt_st32(GP(S + 0x48), 0);
+        {
+            const float d0 = s8 - ldfp(S + 0x78), d1 = s10 - ldfp(S + 0x7c), d2 = s9 - ldfp(S + 0x80);
+            stfp(S + 0x88, d1);
+            stfp(S + 0x8c, d2);
+            stfp(S + 0x78, s8);
+            stfp(S + 0x7c, s10);
+            stfp(S + 0x80, s9);
+            stfp(S + 0x84, d0);
+        }
+        /* the bounds (+0x14 centre, +0x20 half sizes) from nothing: centre 0, half -FLT_MAX */
+        float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
+        bh[0] = bh[1] = bh[2] = hexf(0xff7fffffu);
+        const float mx = ldfp(S + 0x84), my = ldfp(S + 0x88);
+        const uint64_t tab = lp(S + 0x178);
+        for (uint32_t i = 0; i < n; i++) {
+            const uint64_t e = tab + 32ull * i;
+            const uint32_t ty = rt_ld32(GP(e));
+            if (ty != 1 && ty != 4 && ty != 8)
+                continue;
+            const uint64_t q = lp(e + 8);
+            const float px = mx + ldfp(q), py = my + ldfp(q + 4);
+            stfp(q, px);
+            stfp(q + 4, py);
+            rt_st32(GP(q + 8), 0);
+            float c0, c1, c2, h0, h1, h2;
+            if (ty == 1) {
+                const float z = 0.0f, z1 = z + ldfp(q + 0x14);
+                const float zl = z < z1 ? z : z1, z0 = z + 0.0f, zh = z0 < z1 ? z1 : z0;
+                const float dz = zh - zl;
+                const float x2 = px + ldfp(q + 0xc), y2 = py + ldfp(q + 0x10);
+                const float xl = x2 > px ? px : x2, yl = y2 > py ? py : y2;
+                const float x0 = px + 0.0f, y0 = py + 0.0f;
+                const float xh = x2 > x0 ? x2 : x0, yh = y2 > y0 ? y2 : y0;
+                h0 = (xh - xl) * 0.5f;
+                h1 = (yh - yl) * 0.5f;
+                h2 = dz * 0.5f;
+                c0 = xl + h0;
+                c1 = yl + h1;
+                c2 = zl + h2;
+            } else if (ty == 4) {
+                c0 = px, c1 = py, c2 = 0.0f;
+                h0 = ldfp(q + 0xc), h1 = ldfp(q + 0x10), h2 = ldfp(q + 0x14);
+            } else {
+                c0 = px, c1 = py, c2 = 0.0f;
+                h0 = h1 = h2 = ldfp(q + 0xc);
+            }
+            {
+                float lo = bc[2] - bh[2];
+                const float sl = c2 - h2;
+                lo = lo < sl ? lo : sl;
+                float hi = bc[2] + bh[2];
+                const float sh = h2 + c2;
+                hi = hi < sh ? sh : hi;
+                bh[2] = (hi - lo) * 0.5f;
+                bc[2] = lo + bh[2];
+            }
+            const float cc[2] = { c0, c1 }, hh[2] = { h0, h1 };
+            for (int k = 0; k < 2; k++) {
+                const float sl = cc[k] - hh[k], sh = hh[k] + cc[k];
+                float lo = bc[k] - bh[k], hi = bc[k] + bh[k];
+                lo = sl > lo ? lo : sl;
+                hi = sh > hi ? sh : hi;
+                bh[k] = (hi - lo) * 0.5f;
+                bc[k] = lo + bh[k];
+            }
+        }
+        for (int k = 0; k < 3; k++) {
+            stfp(S + 0x14 + 4 * k, bc[k]);
+            stfp(S + 0x20 + 4 * k, bh[k]);
+        }
         rt_st64(GP(S + 0xc0), 0);
         rt_st32(GP(S + 0xc8), 0);
-        c->x[0] = 0;
+        c->x[0] = 1;
         return 1;
     }
 orig:
