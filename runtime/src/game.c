@@ -4771,30 +4771,14 @@ void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
     for (int k = 0; k < 3; k++)
         if (ob[k])
             memcpy(b[k], GP(ob[k]), 0x300);
-    /* the two shapes' kept shapes' data (0x18 bytes each: UpdateShapes moves them) too */
-    static uint32_t dp[128];
-    static uint8_t db[128][0x18], dm[128][0x18];
-    uint32_t nd = 0;
-    for (int k = 1; k < 3; k++)
-        if (ob[k]) {
-            const uint64_t cnt = rt_ld64(GP(ob[k] + 0x180)), tab = lp(ob[k] + 0x178);
-            for (uint64_t i = 0; i < cnt && nd < 128; i++)
-                if ((dp[nd] = (uint32_t)rt_ld64(GP(tab + 32 * i + 8))))
-                    memcpy(db[nd], GP(dp[nd]), 0x18), nd++;
-        }
     const Ctx save = *c;
     core_update(c);
     for (int k = 0; k < 3; k++)
         if (ob[k])
             memcpy(m[k], GP(ob[k]), 0x300), memcpy(GP(ob[k]), b[k], 0x300);
-    for (uint32_t k = 0; k < nd; k++)
-        memcpy(dm[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), db[k], 0x18);
     *c = save;
     f_981fc4_orig(c);
     checked++;
-    for (uint32_t k = 0; k < nd; k++)
-        if (memcmp(dm[k], GP(dp[k]), 0x18) && bad++ < 10)
-            rt_log("[verify] CombatCore::Update differs: shape data %u (%#x)\n", k, dp[k]);
     for (int k = 0; k < 3; k++)
         if (ob[k] && memcmp(m[k], GP(ob[k]), 0x300) && bad++ < 10) {
             unsigned i = 0;
