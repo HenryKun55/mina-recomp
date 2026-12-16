@@ -7707,7 +7707,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     }
     const uint64_t list = L64(c->x[1] + 0x10);
     const uint64_t saved_sp = c->sp, D = saved_sp - 0x270;
-    memcpy(GP(D), GP(T), 0x220);
+    copy_dc(GP(D), GP(T));             /* NEON (memcpy: the library's, a call and a loop) */
     /* the pipeline */
     {
         const uint64_t pal = L64(O + 0x98);
