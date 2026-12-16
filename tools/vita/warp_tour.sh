@@ -6,14 +6,19 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LEVELS=$1; shift
-D=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}/fs/ux0/data/mina
+V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
+D=$V3/fs/ux0/data/mina
 BUILD=${BUILD:-$ROOT/build-vita}; export BUILD
 { echo MINA_FPS=1; echo MINA_WARP=1; for kv in "$@"; do echo "$kv"; done; } > "$D/env.txt"
 "$ROOT/tools/vita/stop.sh"
 rm -f "$D/warp.txt" "$D/mina.log"
 (MHZ=${MHZ:-240} GPU_SCALE=0 "$ROOT/tools/run_vita3k.sh" 3000 > /dev/null 2>&1 &)
-sleep 5
-pid=$(pgrep -f "MacOS/Vita3K -c .*vita3k-mina" | head -1)
+# (a loaded machine starts Vita3K slowly: wait for its process, not a fixed time)
+pid=; t=0
+until [ -n "$pid" ] || [ $t -gt 60 ]; do
+    sleep 1; t=$((t + 1))
+    pid=$(pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" | head -1)
+done
 "$ROOT/tools/vita/drive.py" 300 --until title | tail -1
 st=0; n=0
 for l in $LEVELS; do
