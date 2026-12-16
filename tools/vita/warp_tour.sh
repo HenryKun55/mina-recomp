@@ -4,6 +4,7 @@
 # usage: [BUILD=dir] [STAY=30] tools/vita/warp_tour.sh "LEVEL ..." [ENV=VALUE ...]
 #        e.g. tools/vita/warp_tour.sh "overworld/hub core/mansion" MINA_VERIFY_UQ=1
 set -u
+[ -n "${MINA_VITA3K:-}" ] || { echo "$0: no MINA_VITA3K: run it through tools/vita/v3k_lock.sh (a Vita3K slot of its own)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LEVELS=$1; shift
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}

@@ -10,6 +10,7 @@
 # env:   BUILD (default build-vita-hot), MEASURE (seconds measured at the ivy, default 6),
 #        THREAD (the game thread's id in the profile, default 281)
 set -u
+[ -n "${MINA_VITA3K:-}" ] || { echo "$0: no MINA_VITA3K: run it through tools/vita/v3k_lock.sh (a Vita3K slot of its own)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$1; shift
 mkdir -p "$OUT"
