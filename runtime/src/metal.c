@@ -3414,6 +3414,17 @@ void metal_present(uint64_t drawable)
                                (t1 - window) / 1000.0 / frames, r_ic / 1e6 / frames, r_ic / 240000.0 / frames,
                                r_wt / 1000.0 / frames, r_lk / 1000.0 / frames, swap_us / 1000.0 / frames,
                                ((double)(t1 - window) - r_ic / 240.0 - (double)r_wt - (double)r_lk - (double)swap_us) / 1000.0 / frames);
+                        extern uint64_t g_sb_n[6], g_sb_bytes, g_ba_n, g_ba_v, g_ba_i, g_ba_20;
+                        rt_log("[bd]   set_bytes per frame: %.0f calls (DrawCall's not copied %.0f, copied: <=128 %.0f, <=256 %.0f, <=512 %.0f, <=1024 %.0f, "
+                               "more %.0f), %.1f KiB; batch_append: %.0f calls (%.0f of 20-byte vertices), %.0f vertices, "
+                               "%.0f indices\n",
+                               (g_sb_n[0] + g_sb_n[1] + g_sb_n[2] + g_sb_n[3] + g_sb_n[4] + g_sb_n[5]) / (double)frames, g_sb_n[5] / (double)frames,
+                               g_sb_n[0] / (double)frames, g_sb_n[1] / (double)frames, g_sb_n[2] / (double)frames,
+                               g_sb_n[3] / (double)frames, g_sb_n[4] / (double)frames, g_sb_bytes / 1024.0 / frames,
+                               g_ba_n / (double)frames, g_ba_20 / (double)frames, g_ba_v / (double)frames,
+                               g_ba_i / (double)frames);
+                        memset(g_sb_n, 0, sizeof g_sb_n);
+                        g_sb_bytes = g_ba_n = g_ba_v = g_ba_i = g_ba_20 = 0;
                         r_ic = r_wt = r_lk = 0;
                     }
                 }
