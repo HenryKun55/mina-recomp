@@ -255,11 +255,129 @@ static uint8_t *slab_page(int k)
     sceKernelUnlockLwMutex(&slab_chunk_mtx, 1);
     return pg;
 }
+#include "tslot.h"
+extern int g_lk_ab;
+void lk_meas(int m, uint64_t i0);
+void lk_cnt(int k);
+#define LK_CNT(k) do { if (g_lk_ab) lk_cnt(k); } while (0)
+/* Thread caches: the renderer and the game thread (rt_tslot) keep a few free blocks of each
+ * size of their own, taken and given without a lock (only that thread touches its slot's lists):
+ * an empty one takes half its room from the size's free list (or new pages) under the size's
+ * lock at once, a full one gives half back. A block made on one thread and freed on another
+ * goes to the second's cache (blocks of a size are all alike). Room: 2 KiB of a size (4 blocks
+ * at least, 32 at most). The size's live count takes blocks in caches as live; slab_report
+ * subtracts them. MINA_LK_AB bit 8 (cpu.c's g_lk_old): the lock every time, as before;
+ * MINA_TCACHE=0: never cached. */
+uint32_t g_tslot_tp[2];
+typedef struct {
+    uint8_t *head;
+    uint32_t n;
+} TcList;
+static TcList tcache[2][SLAB_NCLS];
+static int tc_on = -1;
+static inline uint32_t tc_room(int k)
+{
+    const uint32_t r = 2048u / slab_size_of(k);
+    return r < 4 ? 4 : r > 32 ? 32 : r;
+}
+static uint8_t *slab_take(SlabCls *s, int k, uint32_t sz);
+/* the size's lock held: m blocks (fewer if no page can be had) onto the list */
+static void tc_fill(SlabCls *s, int k, TcList *t, uint32_t m)
+{
+    const uint32_t sz = slab_size_of(k);
+    for (uint32_t i = 0; i < m; i++) {
+        uint8_t *p = slab_take(s, k, sz);
+        if (!p)
+            break;
+        *(uint8_t **)p = t->head;
+        t->head = p;
+        t->n++;
+        s->live++;
+    }
+}
+/* the size's lock held: blocks of the list back down to m */
+static void tc_drain(SlabCls *s, TcList *t, uint32_t m)
+{
+    while (t->n > m) {
+        uint8_t *p = t->head;
+        t->head = *(uint8_t **)p;
+        t->n--;
+        *(uint8_t **)p = s->free_list;
+        s->free_list = p;
+        s->live--;
+    }
+}
+void rt_tslot_set(int k, int on)
+{
+    uint32_t tp;
+    __asm__ volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(tp));
+    if (on) {
+        if (tp)
+            __atomic_store_n(&g_tslot_tp[k], tp, __ATOMIC_RELAXED);
+        return;
+    }
+    if (g_tslot_tp[k] != tp)
+        return;
+    __atomic_store_n(&g_tslot_tp[k], 0, __ATOMIC_RELAXED);   /* (this thread no more: its blocks back) */
+    extern struct HostTls *g_tslot_host[2];
+    g_tslot_host[k] = NULL;
+    if (slab_on)
+        for (int i = 0; i < SLAB_NCLS; i++) {
+            sceKernelLockLwMutex(&slab[i].mtx, 1, NULL);
+            tc_drain(&slab[i], &tcache[k][i], 0);
+            sceKernelUnlockLwMutex(&slab[i].mtx, 1);
+        }
+}
+/* the size's lock held: a block from its free list or its pages */
+static uint8_t *slab_take(SlabCls *s, int k, uint32_t sz)
+{
+    uint8_t *p = s->free_list;
+    if (p) {
+        s->free_list = *(uint8_t **)p;
+        return p;
+    }
+    if (s->bump + sz > s->bump_end) {
+        uint8_t *pg = slab_page(k);
+        if (!pg)
+            return NULL;
+        s->bump = pg;
+        s->bump_end = pg + SLAB_PAGE;
+        s->pages++;
+    }
+    p = s->bump;
+    s->bump += sz;
+    return p;
+}
 static void *slab_alloc(uint64_t size)
 {
     const int k = slab_cls_of(size);
     SlabCls *s = &slab[k];
     const uint32_t sz = slab_size_of(k);
+    extern int g_lk_old;
+    const int ts = rt_tslot();
+    if (ts >= 0 && tc_on && !(g_lk_old & 8)) {
+        if (tc_on < 0) {
+            const char *v = getenv("MINA_TCACHE");
+            tc_on = !v || atoi(v);
+            if (!tc_on)
+                goto locked;
+        }
+        TcList *t = &tcache[ts][k];
+        if (!t->head) {
+            LK_CNT(0);
+    sceKernelLockLwMutex(&s->mtx, 1, NULL);
+            tc_fill(s, k, t, tc_room(k) / 2);
+            sceKernelUnlockLwMutex(&s->mtx, 1);
+            if (!t->head)
+                return NULL;
+        }
+        uint8_t *p = t->head;
+        t->head = *(uint8_t **)p;
+        t->n--;
+        return p;
+    }
+locked:
+    LK_CNT(0);
     sceKernelLockLwMutex(&s->mtx, 1, NULL);
     uint8_t *p = s->free_list;
     if (p)
@@ -291,6 +409,21 @@ static inline int slab_class(const void *p)
 static void slab_free(void *p, int k)
 {
     SlabCls *s = &slab[k];
+    extern int g_lk_old;
+    const int ts = rt_tslot();
+    if (ts >= 0 && tc_on > 0 && !(g_lk_old & 8)) {
+        TcList *t = &tcache[ts][k];
+        *(uint8_t **)p = t->head;
+        t->head = p;
+        if (++t->n > tc_room(k)) {
+            LK_CNT(0);
+    sceKernelLockLwMutex(&s->mtx, 1, NULL);
+            tc_drain(s, t, tc_room(k) / 2);
+            sceKernelUnlockLwMutex(&s->mtx, 1);
+        }
+        return;
+    }
+    LK_CNT(0);
     sceKernelLockLwMutex(&s->mtx, 1, NULL);
     *(uint8_t **)p = s->free_list;
     s->free_list = p;
@@ -301,7 +434,7 @@ void slab_report(char *out, size_t n)
 {
     uint64_t live = 0;
     for (int i = 0; i < SLAB_NCLS; i++)
-        live += (uint64_t)slab[i].live * slab_size_of(i);
+        live += (uint64_t)(slab[i].live - tcache[0][i].n - tcache[1][i].n) * slab_size_of(i);
     char mid[96];
     void mid_report(char *o, size_t m);
     mid_report(mid, sizeof mid);
@@ -666,12 +799,22 @@ void heapstat_report(void)
 uint64_t g_al_us[4];
 uint32_t g_al_n[4];
 int g_alstat = -1;
+extern int g_lk_ab;
+void lk_meas(int m, uint64_t i0);
+void lk_cnt(int k);
+#define LK_CNT(k) do { if (g_lk_ab) lk_cnt(k); } while (0)
 static uint32_t gmalloc_(uint64_t size);
 uint32_t gmalloc(uint64_t size)
 {
     g_heap_ops++;
     if (__builtin_expect(g_arec_tid_on, 0))
         arec_raw_note();
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        const uint64_t i0 = v3k_icount();
+        const uint32_t a = gmalloc_(size);
+        lk_meas(3, i0);
+        return a;
+    }
     if (g_alstat < 0)
         g_alstat = getenv("MINA_ALLOCSTAT") != NULL;
     if (!g_alstat)
@@ -762,7 +905,18 @@ static void ok_ranges(void)
     g_ok_len[1] = (uint32_t)_newlib_heap_size_user;
 }
 
+static void gfree_(uint32_t a);
 void gfree(uint32_t a)
+{
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        const uint64_t i0 = v3k_icount();
+        gfree_(a);
+        lk_meas(4, i0);
+        return;
+    }
+    gfree_(a);
+}
+static void gfree_(uint32_t a)
 {
     g_heap_ops++;
     if (__builtin_expect(g_arec_tid_on, 0))

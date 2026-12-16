@@ -44,6 +44,8 @@ struct Class {
     int gpu_lifetime;            /* GPU resources: freed some frames after their last release (objc_frame_end) */
     struct Obj *pool;            /* freed objects of this (host) class, made again from here */
     uint32_t pooled;
+    struct Obj *tpool[2];        /* the renderer's and the game thread's own (rt_tslot), no lock */
+    uint32_t tpooled[2];
 };
 
 typedef struct Obj {
