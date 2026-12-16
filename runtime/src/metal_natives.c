@@ -258,7 +258,7 @@ static void samp_keep(uint8_t *gm_, uint64_t P)
     samp_memo.def = L8(G_DEFAULT_SAMPLER_HASH);
     samp_memo.valid = 1;
 }
-static __attribute__((noinline)) void samp_loop(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
+static inline __attribute__((always_inline)) void samp_loop_body(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
 {
     for (int i = 0; i < 12; i++) {
         const uint64_t vh = G_VERT_SAMPLER_HASH + i * 4, fh = G_FRAG_SAMPLER_HASH + i * 4;
@@ -336,6 +336,20 @@ static __attribute__((noinline)) void samp_loop(Ctx *c, uint8_t *gm_, uint64_t P
         }
     }
 }
+static __attribute__((noinline)) void samp_loop(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
+{
+    samp_loop_body(c, gm_, P, pass, dev);
+}
+/* the a/b's turns without the memo: the same loop, a symbol of its own (the counter keeps the
+ * linker from folding the two) */
+static volatile uint32_t samp_off_calls;
+static __attribute__((noinline)) void samp_loop_off(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
+{
+    samp_off_calls++;
+    samp_loop_body(c, gm_, P, pass, dev);
+}
+/* MINA_*_AB: the draws of each turn (0 with the changes, 1 without), for a per-draw figure */
+uint32_t g_ab_draws[2];
 static void samplers(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t dev)
 {
     static int mode = -1;             /* 0 off, 1 on, 2 verify, 3 a/b */
@@ -344,9 +358,19 @@ static void samplers(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t d
         rt_log("[samplers] the draws' samplers memo: %s\n", (const char *[]){ "off", "on", "on, verified", "a/b" }[mode]);
     }
     extern int g_present_frames;
-    if (mode == 0 || (mode == 3 && ((g_present_frames >> 5) & 1))) {
+    if (mode == 0) {
         samp_loop(c, gm_, P, pass, dev);
         return;
+    }
+    if (mode == 3) {
+        const int t = (g_present_frames >> 5) & 1;
+        const uint32_t n = ++g_ab_draws[t];
+        if ((n & 0x3ff) == 0)
+            rt_log("[ab] draws: with %u, without %u\n", g_ab_draws[0], g_ab_draws[1]);
+        if (t) {
+            samp_loop_off(c, gm_, P, pass, dev);
+            return;
+        }
     }
     if (samp_same(gm_, P)) {
         if (mode == 2) {

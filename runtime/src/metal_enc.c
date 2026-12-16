@@ -2071,7 +2071,87 @@ static struct {
     uint32_t ni, icap;
     uint64_t held[34];           /* objects kept alive while held (a texture released between draws) */
     int nheld;
+    /* the flush before a new batch: the held objects the encoder holds too (its pipeline,
+     * depth/stencil state, the textures and samplers the new batch would hold: keep[]) are not
+     * released (pend) but handed to the new batch, which would retain them again; any left are
+     * released after it (none of them is a last reference: the encoder's stays) */
+    int keep, nkeep, npend;
+    uint64_t kept[18], pend[34];
 } B;
+/* MINA_HOLD_AB=1: the batch's references reused and not by turns of 32 presented frames; their
+ * retains and releases through these (not tail calls: the profile's caller of objc_retain_obj and
+ * objc_release_obj tells the turns apart) */
+static int g_hold_ab;
+static __attribute__((noinline)) uint64_t hold_retain_on(uint64_t o)
+{
+    const uint64_t r = objc_retain_obj(o);
+    __asm__ volatile("" ::: "memory");
+    return r;
+}
+static volatile uint32_t hold_off_calls;   /* (keeps the linker from folding on and off) */
+static __attribute__((noinline)) uint64_t hold_retain_off(uint64_t o)
+{
+    hold_off_calls++;
+    const uint64_t r = objc_retain_obj(o);
+    __asm__ volatile("" ::: "memory");
+    return r;
+}
+static __attribute__((noinline)) void hold_release_on(uint64_t o)
+{
+    objc_release_obj(o);
+    __asm__ volatile("" ::: "memory");
+}
+static __attribute__((noinline)) void hold_release_off(uint64_t o)
+{
+    hold_off_calls += 2;
+    objc_release_obj(o);
+    __asm__ volatile("" ::: "memory");
+}
+static int hold_turn_off(void)
+{
+    extern int g_present_frames;
+    return (g_present_frames >> 5) & 1;
+}
+static inline uint64_t hold_retain(uint64_t o)
+{
+    if (__builtin_expect(g_hold_ab, 0))
+        return hold_turn_off() ? hold_retain_off(o) : hold_retain_on(o);
+    return objc_retain_obj(o);
+}
+static inline void hold_release(uint64_t o)
+{
+    if (__builtin_expect(g_hold_ab, 0)) {
+        if (hold_turn_off())
+            hold_release_off(o);
+        else
+            hold_release_on(o);
+        return;
+    }
+    objc_release_obj(o);
+}
+static int is_kept(uint64_t o)
+{
+    for (int i = 0; i < B.nkeep; i++)
+        if (B.kept[i] == o)
+            return 1;
+    return 0;
+}
+/* a reference for the new batch: one left by the flush, or a new one */
+static uint64_t hold_obj(uint64_t o)
+{
+    for (int i = 0; i < B.npend; i++)
+        if (B.pend[i] == o) {
+            B.pend[i] = B.pend[--B.npend];
+            return o;
+        }
+    return hold_retain(o);
+}
+static void pend_drop(void)
+{
+    for (int i = 0; i < B.npend; i++)
+        hold_release(B.pend[i]);
+    B.npend = 0;
+}
 static int batch_on = -1;
 uint32_t g_batched_draws, g_batches;
 uint32_t g_batch_why[8];     /* a held batch not joined: key, constants, vertices, no index data, encoder, pipeline */
@@ -2207,7 +2287,7 @@ static BPlan *batch_plan(MPipeline *p, MPipeline *bp)
 /* The words of every constant buffer but vcb1 the shaders read, as
  * apply_uniforms sent them: into out (0: one read was not sent, so the draw
  * would read an older value), or compared with B.ub (cmp) */
-static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int cmp)
+static inline __attribute__((always_inline)) uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int cmp)
 {
     const BPlan *pl = batch_plan(p, bp);
     if (!pl->ok)
@@ -2225,9 +2305,14 @@ static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int
                 return 0;
             if (cmp) {
                 const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
-                for (uint32_t k = 0; k < len; k += 4)
-                    if (rt_ld32(x + k) != rt_ld32(y + k))
+                if (len >= 16) {             /* (equal or not: memcmp's 16 bytes a step) */
+                    if (memcmp(x, y, len))
                         return 0;
+                } else {
+                    for (uint32_t k = 0; k < len; k += 4)
+                        if (rt_ld32(x + k) != rt_ld32(y + k))
+                            return 0;
+                }
             } else
                 memcpy(out + n, d + pl->run[r].off, len);
             n += len;
@@ -2235,7 +2320,55 @@ static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int
     }
     return n ? n : 1;
 }
-static int batch_ub_same(REnc *e, MPipeline *p) { return batch_ub(e, p, B.bp, NULL, 1) != 0; }
+/* MINA_UB_AB=1: by turns of 32 presented frames, the comparison as before (word by word, and
+ * done twice when a draw does not join: batch_ub_cmp_old) */
+static int g_ub_ab;
+static __attribute__((noinline)) uint32_t batch_ub_cmp_old(REnc *e, MPipeline *p, MPipeline *bp)
+{
+    const BPlan *pl = batch_plan(p, bp);
+    if (!pl->ok)
+        return 0;
+    uint32_t n = 0;
+    for (int b = 0; b < pl->nbuf; b++) {
+        const int st = pl->buf[b].st, i = pl->buf[b].idx;
+        uint32_t avail;
+        const uint8_t *d = binding_data(st ? &e->fb[i] : &e->vb[i], &avail);
+        if (!d || avail < pl->buf[b].need)
+            return 0;
+        for (int r = pl->buf[b].run0; r < pl->buf[b].run0 + pl->buf[b].nrun; r++) {
+            const uint32_t len = 4u * pl->run[r].words;
+            if (n + len > BATCH_UB)
+                return 0;
+            const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
+            for (uint32_t k = 0; k < len; k += 4)
+                if (rt_ld32(x + k) != rt_ld32(y + k))
+                    return 0;
+            n += len;
+        }
+    }
+    return n ? n : 1;
+}
+static int ub_turn_old(void)
+{
+    extern int g_present_frames;
+    return g_ub_ab && ((g_present_frames >> 5) & 1);
+}
+/* MINA_VERIFY_UB=1: every comparison made both ways, the answers compared */
+static int g_verify_ub;
+static __attribute__((noinline)) int batch_ub_same(REnc *e, MPipeline *p)
+{
+    if (__builtin_expect(ub_turn_old(), 0))
+        return batch_ub_cmp_old(e, p, B.bp) != 0;
+    const uint32_t r = batch_ub(e, p, B.bp, NULL, 1);
+    if (__builtin_expect(g_verify_ub, 0)) {
+        static uint32_t n, bad;
+        if (batch_ub_cmp_old(e, p, B.bp) != r)
+            bad++;
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] batch ub compare: %u checked, %u differ\n", n, bad);
+    }
+    return r != 0;
+}
 
 /* every attribute from one buffer, per vertex, float formats */
 static int batch_layout(MPipeline *p, uint32_t *vbi)
@@ -2452,8 +2585,12 @@ static void batch_flush(void)
     B.n = 0;
     B.nv = 0;
     B.ni = 0;
-    for (int i = 0; i < B.nheld; i++)
-        objc_release_obj(B.held[i]);
+    for (int i = 0; i < B.nheld; i++) {
+        if (B.keep && is_kept(B.held[i]))
+            B.pend[B.npend++] = B.held[i];        /* (held by the encoder too: not its last) */
+        else
+            hold_release(B.held[i]);
+    }
     B.nheld = 0;
 }
 
@@ -2466,10 +2603,19 @@ void metal_batch_forget(MPipeline *bp)
 
 /* drawIndexedPrimitives through the batch: 1 when it was taken (held, or
  * nothing to draw); otherwise what is held is drawn and the caller draws it */
+static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32_t count, uint32_t type);
+static int g_no_hold_reuse;          /* MINA_NO_HOLD_REUSE=1: the flush releases all, the batch retains all */
+static int g_verify_hold;            /* MINA_VERIFY_HOLD=1: the references counted around each */
 static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
 {
-    if (batch_on < 0)
+    if (batch_on < 0) {
         batch_on = getenv("MINA_NO_BATCH") == NULL;
+        g_no_hold_reuse = getenv("MINA_NO_HOLD_REUSE") != NULL;
+        g_verify_hold = getenv("MINA_VERIFY_HOLD") != NULL;
+        g_hold_ab = getenv("MINA_HOLD_AB") != NULL;
+        g_ub_ab = getenv("MINA_UB_AB") != NULL;
+        g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
+    }
     if (!batch_on || g_framelog || !e->pipeline
 #if defined(__vita__)
         || (e->standin && standin_mode() == 2)
@@ -2500,17 +2646,89 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
             if (!same)
                 key_why(&k, &B.key);
         }
-        if (same && batch_ub_same(e, p) && batch_append(e, idx, count, type)) {
+        const int ub_same = same && batch_ub_same(e, p);     /* (once: it compares, it writes nothing) */
+        if (ub_same && batch_append(e, idx, count, type)) {
             B.n++;
             return 1;
         }
-        g_batch_why[same ? (batch_ub_same(e, p) ? 2 : 1) : 0]++;
+        g_batch_why[same ? ((ub_turn_old() ? batch_ub_same(e, p) : ub_same) ? 2 : 1) : 0]++;
     } else if (B.n) {
         g_batch_why[!idx ? 3 : B.key.e != e ? 4 : 5]++;
     }
+    if (!idx || !B.n) {
+        batch_flush();
+        return idx ? batch_begin(c, e, p, idx, count, type) : 0;
+    }
+    /* the objects the new batch would hold (as batch_key takes them): all the encoder's */
+    B.nkeep = 0;
+    B.kept[B.nkeep++] = e->pipeline;
+    if (e->ds)
+        B.kept[B.nkeep++] = e->ds;
+    for (int i = 0; i < p->ntex && i < 8; i++) {
+        const int t = p->texb[i].tex & 15, sm = p->texb[i].samp;
+        const uint64_t tx = p->texb[i].stage ? e->ftex[t] : e->vtex[t];
+        const uint64_t sp = sm < 0 ? 0 : p->texb[i].stage ? e->fsamp[sm & 15] : e->vsamp[sm & 15];
+        if (tx)
+            B.kept[B.nkeep++] = tx;
+        if (sp)
+            B.kept[B.nkeep++] = sp;
+    }
+    B.keep = !g_no_hold_reuse && !(g_hold_ab && hold_turn_off());
+    if (__builtin_expect(g_verify_hold, 0)) {
+        /* every object of the old and new holds: its references after must be those before, less
+         * one for each old hold, plus one for each new hold (what releasing all and retaining all
+         * does); none deferred may be at its last one */
+        uint64_t obj[68];
+        int32_t want[68];
+        int no = 0;
+        for (int i = 0; i < B.nheld; i++) {
+            int k = 0;
+            while (k < no && obj[k] != B.held[i])
+                k++;
+            if (k == no) {
+                obj[no] = B.held[i];
+                Obj *o = objc_obj(B.held[i]);
+                want[no++] = o ? (int32_t)o->refs : -1000000;
+            }
+            want[k]--;
+        }
+        batch_flush();
+        B.keep = 0;
+        static uint32_t checked, bad;
+        for (int i = 0; i < B.npend; i++) {
+            Obj *o = objc_obj(B.pend[i]);
+            if ((!o || o->refs < 2) && bad++ < 10)
+                rt_log("[verify] batch holds: %#llx deferred at its last reference\n", (unsigned long long)B.pend[i]);
+        }
+        const int r = batch_begin(c, e, p, idx, count, type);
+        pend_drop();
+        const int nold = no;              /* (objects only in the new holds: not checked) */
+        for (int i = 0; i < B.nheld; i++) {
+            int k = 0;
+            while (k < nold && obj[k] != B.held[i])
+                k++;
+            if (k < nold)
+                want[k]++;
+        }
+        checked++;
+        for (int k = 0; k < no; k++) {
+            Obj *o = objc_obj(obj[k]);
+            if ((!o || (int32_t)o->refs != want[k]) && bad++ < 10)
+                rt_log("[verify] batch holds: %#llx has %d references, %d expected\n", (unsigned long long)obj[k],
+                       o ? (int)o->refs : -1, (int)want[k]);
+        }
+        if ((checked & 0xfff) == 0)
+            rt_log("[verify] batch holds: %u flushes checked, %u differ\n", checked, bad);
+        return r;
+    }
     batch_flush();
-    if (!idx)
-        return 0;
+    B.keep = 0;
+    const int r = batch_begin(c, e, p, idx, count, type);
+    pend_drop();
+    return r;
+}
+static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32_t count, uint32_t type)
+{
     uint32_t vbi;
     if (p->ntex > 8 || !batch_layout(p, &vbi))
         return 0;
@@ -2540,14 +2758,14 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
     B.kgen = g_kgen;
     B.n = 1;
     B.nheld = 0;
-    B.held[B.nheld++] = objc_retain_obj(e->pipeline);
+    B.held[B.nheld++] = hold_obj(e->pipeline);
     if (e->ds)
-        B.held[B.nheld++] = objc_retain_obj(e->ds);
+        B.held[B.nheld++] = hold_obj(e->ds);
     for (int i = 0; i < p->ntex && i < 8; i++) {
         if (B.key.tex[i])
-            B.held[B.nheld++] = objc_retain_obj(B.key.tex[i]);
+            B.held[B.nheld++] = hold_obj(B.key.tex[i]);
         if (B.key.samp[i] && B.nheld < 34)
-            B.held[B.nheld++] = objc_retain_obj(B.key.samp[i]);
+            B.held[B.nheld++] = hold_obj(B.key.samp[i]);
         if (B.nheld >= 33)
             break;
     }
