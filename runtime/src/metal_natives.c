@@ -831,6 +831,8 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
     if (__builtin_expect(mode < 0, 0)) {
         g_verify_dc = getenv("MINA_VERIFY_DC") != NULL;
         metal_dc_ne_init();
+        void objc_refsites_thread(void);   /* (MINA_REFSITES=*: this thread's) */
+        objc_refsites_thread();
         mode = getenv("MINA_DC_AB") != NULL && v3k_icount_on();
         rt_log("[dc] DrawCall: verify %d, a/b %d\n", g_verify_dc, mode);
     }
