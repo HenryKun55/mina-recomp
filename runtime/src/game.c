@@ -5981,7 +5981,7 @@ void f_9748c0_orig(Ctx *c);     /* PhysicsManager::Overlap */
 typedef struct { uint32_t a, b, c, d; } PhysRec;
 static PhysRec phys_rec_buf[2][512];
 static int phys_rec_n[2], phys_rec_on = -1;   /* [0]: the game's calls, [1]: this one's */
-static uint32_t phys_q, phys_slots, phys_cand, phys_tn[3], phys_pass[4];
+static uint32_t phys_q, phys_slots, phys_cand, phys_tn[3];
 uint32_t g_phys_q_total;   /* Overlap and Sweep queries so far (MINA_PU_SLOW) */
 static int phys_stats_on = -1;
 static void phys_stats_tick(void)
@@ -5993,10 +5993,7 @@ static void phys_stats_tick(void)
         return;
     rt_log("[phys] per fixed update: %.1f queries, %.0f slots scanned, %.1f shape tests; overlap tiles: %.0f entities, %.0f components, %.0f layers\n",
            phys_q / 300.0, phys_slots / 300.0, phys_cand / 300.0, phys_tn[0] / 300.0, phys_tn[1] / 300.0, phys_tn[2] / 300.0);
-    rt_log("[phys] Overlap's slots per fixed update past the mask %.0f, past all the filters %.0f\n",
-           phys_pass[0] / 300.0, phys_pass[3] / 300.0);
     memset(phys_tn, 0, sizeof phys_tn);
-    memset(phys_pass, 0, sizeof phys_pass);
     n = 0;
     phys_q = phys_slots = phys_cand = 0;
 }
@@ -6208,8 +6205,6 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                         const uint8_t *mp = mb + (j << 6);
                         if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
                             continue;
-                        if (stats_on)
-                            phys_pass[0]++;
                         const uint64_t O = (uint32_t)(ob + (j << 6));
 #define OV_OWNZ                                                                                   \
                         if (L64(O + 0x20) == ign)                                                 \
@@ -6223,14 +6218,14 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                         }
 #define OV_X                                                                                      \
                         {                                                                         \
-                            const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);         \
+                            const float t = ldfa(gm_ + (uint32_t)(O + 0x10)) + ldfa(gm_ + (uint32_t)(O + 0x8)), hw = ldfa(gm_ + (uint32_t)(O));         \
                             const float lo = t - hw, hi = hw + t;                                 \
                             if (s9 > hi || lo > s10)                                              \
                                 continue;                                                         \
                         }
 #define OV_Y                                                                                      \
                         {                                                                         \
-                            const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);   \
+                            const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));   \
                             const float lo = t - hh, hi = hh + t;                                 \
                             if (s12 > hi || lo > s11)                                             \
                                 continue;                                                         \
@@ -6247,8 +6242,6 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
 #undef OV_OWNZ
 #undef OV_X
 #undef OV_Y
-                        if (stats_on)
-                            phys_pass[3]++;
                         const uint64_t own = L64(O + 0x20);
                         for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                             const uint64_t cp = L64(nd + 8);
@@ -6607,14 +6600,14 @@ static inline __attribute__((always_inline)) void phys_sweep_v(Ctx *c, int dry, 
                     }
 #define SW_X                                                                                      \
                     {                                                                             \
-                        const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);             \
+                        const float t = ldfa(gm_ + (uint32_t)(O + 0x10)) + ldfa(gm_ + (uint32_t)(O + 0x8)), hw = ldfa(gm_ + (uint32_t)(O));             \
                         const float l = t - hw, h = hw + t;                                       \
                         if (s8 > h || l > s9)                                                     \
                             continue;                                                             \
                     }
 #define SW_Y                                                                                      \
                     {                                                                             \
-                        const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);       \
+                        const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));       \
                         const float l = t - hh, h = hh + t;                                       \
                         if (s11 > h || l > s10)                                                   \
                             continue;                                                             \
@@ -6828,6 +6821,29 @@ static void phys_ic(Ctx *c, void (*nat)(Ctx *, int), void (*nat0)(Ctx *, int), i
         pool_i += (phys_ic_mid ? phys_ic_mid : i1) - i0;
     all_i[w] += i3 - i2;
     if ((++calls[w] & 1023) == 0) {
+        /* the pools' shape: buckets in use, pools, words a pool, words with a live slot, live slots */
+        GM_BEGIN;
+        const uint64_t T = save.x[0];
+        const uint32_t nw = L32(T + 0x2e4);
+        uint32_t nb = 0, np = 0, wl = 0, ls = 0;
+        for (uint32_t b = 0; b < 12; b++) {
+            const uint64_t cnt = L64(T + (uint64_t)b * 32 + 0x168);
+            if (!cnt || !nw)
+                continue;
+            nb++;
+            const uint64_t arr = L64(T + (uint64_t)b * 32 + 0x160);
+            for (uint64_t q = 0; q < cnt; q++) {
+                const uint64_t pool = L64(arr + q * 8);
+                np++;
+                for (uint32_t k = 0; k < nw; k++) {
+                    const uint64_t bits = L64(L64(pool) + (uint64_t)k * 8);
+                    wl += bits != ~0ull;
+                    ls += __builtin_popcountll(~bits);
+                }
+            }
+        }
+        rt_log("[physic] %s: %u buckets in use, %u pools of %u words, %u words with live slots, %u live slots\n",
+               w ? "Sweep" : "Overlap", nb, np, nw, wl, ls);
         rt_log("[physic] %s, %u calls: the scan (dry) %.0f instructions a call (the pools %.0f), the previous order's "
                "%.0f; the whole call %.0f; %.2f tests a call, %u calls where the orders' tests differ\n", name[w],
                calls[w], dry_i[w] / (double)calls[w], w == 0 ? pool_i / (double)calls[w] : 0.0,
