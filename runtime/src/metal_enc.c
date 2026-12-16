@@ -2405,6 +2405,63 @@ static BPlan *batch_plan(MPipeline *p, MPipeline *bp)
     bp->bplan = pl;
     return pl;
 }
+/* ---- the draw path's "do these bytes differ" (memcmp(a, b, n) != 0): the C library's memcmp
+ * takes some 21 instructions per 16 bytes (four words a side, eor, orr) and is called per draw on
+ * 100 to 150 bytes (DrawCall's pipeline snapshot, a joining draw's constant words, the depth and
+ * stencil bytes). Here 32 bytes a step with NEON (any alignment: vld1.8), the differences OR-ed
+ * together and moved to a core register once at the end; the answer is memcmp's != 0 (a byte
+ * differs iff its XOR is not 0). Only equality is asked at these sites, never the order.
+ * MINA_VERIFY_NE=1: every answer compared with memcmp's. MINA_DC_AB=1: (metal_natives.c) by
+ * turns, memcmp as before (g_dc_old bit 4). */
+extern int g_dc_old;        /* MINA_DC_AB (metal_natives.c): the pieces of the turn as before */
+static int g_verify_ne = -1;
+static inline __attribute__((always_inline)) int mem_ne(const void *a, const void *b, uint32_t n)
+{
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8_t *x = a, *y = b;
+    uint8x16_t acc = vdupq_n_u8(0);
+    for (; n >= 32; n -= 32, x += 32, y += 32) {
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(x), vld1q_u8(y)));
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(x + 16), vld1q_u8(y + 16)));
+    }
+    if (n >= 16) {
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(x), vld1q_u8(y)));
+        x += 16, y += 16, n -= 16;
+    }
+    uint8x8_t h = vorr_u8(vget_low_u8(acc), vget_high_u8(acc));
+    if (n >= 8) {
+        h = vorr_u8(h, veor_u8(vld1_u8(x), vld1_u8(y)));
+        x += 8, y += 8, n -= 8;
+    }
+    const uint32x2_t w = vreinterpret_u32_u8(h);
+    uint32_t t = vget_lane_u32(w, 0) | vget_lane_u32(w, 1);
+    for (; n; n--)
+        t |= (uint32_t)(*x++ ^ *y++);
+    return t != 0;
+#else
+    return memcmp(a, b, n) != 0;
+#endif
+}
+__attribute__((noinline)) int metal_dc_ne(const void *a, const void *b, uint32_t n)
+{
+    if (__builtin_expect(g_dc_old & 4, 0))
+        return memcmp(a, b, n) != 0;
+    const int r = mem_ne(a, b, n);
+    if (__builtin_expect(g_verify_ne != 0, 0)) {
+        if (g_verify_ne < 0)
+            g_verify_ne = getenv("MINA_VERIFY_NE") != NULL;
+        if (g_verify_ne) {
+            static uint32_t checked, bad, ne;
+            ne += r;
+            if (r != (memcmp(a, b, n) != 0) && bad++ < 10)
+                rt_log("[verify] mem_ne: %u bytes, %d, memcmp the other\n", n, r);
+            if ((++checked & 0xffff) == 0)
+                rt_log("[verify] mem_ne: %u checked (%u differ in memory), %u answers differ\n", checked, ne, bad);
+        }
+    }
+    return r;
+}
+
 /* The words of every constant buffer but vcb1 the shaders read, as
  * apply_uniforms sent them: into out (0: one read was not sent, so the draw
  * would read an older value), or compared with B.ub (cmp) */
@@ -2426,8 +2483,8 @@ static inline __attribute__((always_inline)) uint32_t batch_ub(REnc *e, MPipelin
                 return 0;
             if (cmp) {
                 const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
-                if (len >= 16) {             /* (equal or not: memcmp's 16 bytes a step) */
-                    if (memcmp(x, y, len))
+                if (len >= 16) {             /* (equal or not: 32 bytes a step) */
+                    if (metal_dc_ne(x, y, len))
                         return 0;
                 } else {
                     for (uint32_t k = 0; k < len; k += 4)
