@@ -71,7 +71,7 @@ static void init(void)
     rt_log("[gxd] redundant sceGxm setters %s; turns of %u frames%s\n", what[gxd_mode], (unsigned)gxd_turn,
            fast_ab ? "; sceGxmSetFragmentTexture's own path by turns (MINA_GXD_FAST_AB)" : "");
     if (fast_verify)
-        rt_log("[gxd] MINA_VERIFY_FAST: each fragment texture left out checked against the calls made\n");
+        rt_log("[gxd] MINA_VERIFY_FAST: each setter left out checked against the calls made\n");
 }
 /* 1 when this frame leaves calls out */
 static inline int on(void)
@@ -199,14 +199,46 @@ static inline __attribute__((always_inline)) void after_made(int slot, const uin
     } else
         put(&K, slot, a, n, good);
 }
+/* MINA_VERIFY_FAST (with gxd's calls left out, by turns of its own path or not): R records every
+ * setter made (all of vitaGL's pass here, and a reserve makes its slot unknown: what the context
+ * holds); each one left out has to find there the words it was given */
+static void fast_check(int slot, const uint32_t *w, int n)
+{
+    fv_left++;
+    if (!holds(&R, slot, w, n) && fv_bad++ < 8)
+        rt_log("[verify] fast: slot %d left out with words %08x %08x the context does not hold\n", slot, (unsigned)w[0],
+               n > 1 ? (unsigned)w[1] : 0u);
+    if ((fv_left & 65535) == 0)
+        rt_log("[verify] fast: %llu setters left out checked, %llu differ\n", (unsigned long long)fv_left,
+               (unsigned long long)fv_bad);
+}
+/* gxd's own path: calls left out, nothing checked (gxd_mode 1; MINA_GXD_FAST_AB=1: in one turn of
+ * two): SETTER's decision and record without the mode tests */
+static inline __attribute__((always_inline)) int fast_path(void)
+{
+    return gxd_mode == 1 && (!fast_ab || turn_bit);
+}
 #define SETTER(slot, n, call, ret, ...)                                                            \
     do {                                                                                           \
         const uint32_t a_[] = { __VA_ARGS__ };                                                     \
-        int would_;                                                                                \
-        if (left_out(slot, a_, n, &would_))                                                        \
-            return ret;                                                                            \
-        call;                                                                                      \
-        after_made(slot, a_, n, good_, would_);                                                          \
+        if (fast_path()) {                                                                         \
+            if (holds(&K, slot, a_, n)) {                                                          \
+                g_gxd_skipped++;                                                                   \
+                if (fast_verify)                                                                   \
+                    fast_check(slot, a_, n);                                                       \
+                return ret;                                                                        \
+            }                                                                                      \
+            call;                                                                                  \
+            put(&K, slot, a_, n, good_);                                                           \
+        } else {                                                                                   \
+            int would_;                                                                            \
+            if (left_out(slot, a_, n, &would_))                                                    \
+                return ret;                                                                        \
+            call;                                                                                  \
+            after_made(slot, a_, n, good_, would_);                                                \
+        }                                                                                          \
+        if (fast_verify)                                                                           \
+            put(&R, slot, a_, n, good_);                                                           \
     } while (0)
 
 uint64_t g_gxd_streams[4];                      /* the streams vitaGL asks for, made: by A/B turn (scenelog.c) */
@@ -225,19 +257,6 @@ int gxd_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p)
     SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0, g_gxd_count ? (void)g_gxd_streams[2 + turn_bit]++ : (void)0), 0, (uint32_t)p);
     return r;
 }
-/* MINA_VERIFY_FAST (with gxd's calls left out, not by turns of it): R records every
- * sceGxmSetFragmentTexture made (all of them pass here: what the context holds); a unit left out
- * has to find there the words it was given */
-static void fast_check(int slot, const uint32_t *w)
-{
-    fv_left++;
-    if (!holds(&R, slot, w, 4) && fv_bad++ < 8)
-        rt_log("[verify] fast: unit %d left out with words %08x %08x %08x %08x the context does not hold\n",
-               slot - S_FTEX, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3]);
-    if ((fv_left & 8191) == 0)
-        rt_log("[verify] fast: %llu fragment textures left out checked, %llu differ\n", (unsigned long long)fv_left,
-               (unsigned long long)fv_bad);
-}
 static inline void tex_words(uint32_t *w, const SceGxmTexture *t)
 {
     memcpy(w, t, 16);
@@ -247,7 +266,7 @@ int gxd_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture
     same_ctx(c);
     if (i >= SCE_GXM_MAX_TEXTURE_UNITS || !t)
         return sceGxmSetFragmentTexture(c, i, t);
-    if (gxd_mode == 1 && (!fast_ab || turn_bit)) {
+    if (fast_path()) {
         /* left out, nothing checked: SETTER's work with the words read once and no mode tests
          * (~3 a draw; MINA_GXD_FAST_AB=1: by turns, SETTER's in the others) */
         const uint32_t *tw = (const uint32_t *)t;
@@ -256,7 +275,7 @@ int gxd_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture
         if (K.ok[slot] && k[0] == tw[0] && k[1] == tw[1] && k[2] == tw[2] && k[3] == tw[3]) {
             g_gxd_skipped++;
             if (fast_verify)
-                fast_check(slot, tw);
+                fast_check(slot, tw, 4);
             return 0;
         }
         const int r = sceGxmSetFragmentTexture(c, i, t);
@@ -272,8 +291,6 @@ int gxd_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture
     tex_words(w, t);
     int r, good_;
     SETTER(S_FTEX + (int)i, 4, (r = sceGxmSetFragmentTexture(c, i, t), good_ = r == 0), 0, w[0], w[1], w[2], w[3]);
-    if (fast_verify)
-        put(&R, S_FTEX + (int)i, w, 4, r == 0);
     return r;
 }
 int gxd_SetVertexTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture *t)
