@@ -271,6 +271,143 @@ static volatile uint64_t bd_w_busy[2], bd_w_lat[2], bd_w_units[2], bd_w_wakes[2]
 static volatile uint64_t bd_par_t_sig;
 static uint64_t bd_render_us, bd_render_n, bd_render_nested;
 static int bd_in_update;
+/* The game thread's frame by its pieces (MINA_BREAKDOWN): the outermost fixed updates, Game::Update
+ * and Game::Render outside it, and the rest of its loop; each piece's time, instructions (the
+ * icount app, 0 elsewhere) and time blocked (mutexes, condition variables, semaphores, groups,
+ * sleeps). A frame: from one Game::Update to the next. The rest's time = its instructions at
+ * 240 M/s + its waits + what neither explains (host locks, spins, the limiter's sleeps between). */
+extern uint64_t g_spk_wait_us[32], g_gt_wait_k[6], g_gt_sem_us[4];
+extern uint32_t g_gt_wait_n[6], g_gt_sem_obj[4];
+static int gt_depth;
+static uint64_t gt_ic[3], gt_us[3], gt_wt[3], gt_n[3], gt_nested_fixed;
+static uint64_t gt_tot_ic, gt_tot_us, gt_tot_wt, gt_frames, gt_last_ic, gt_last_us, gt_last_wt;
+static uint64_t gt_wk0[6];        /* the game thread's waits by kind at the last piece's end */
+static uint64_t gt_rest_wk[6];    /* its waits by kind outside the pieces */
+/* the rest's instructions and time by what came last: 0 a fixed update, 1 Game::Update, 2 Game::Render,
+ * 3 a wait on the frame semaphore (gt_evt from threads.c, around the game thread's semaphore waits) */
+static uint64_t gt_seg_ic[4], gt_seg_us[4], gt_seg_n[4], gt_ev_ic, gt_ev_us;
+static int gt_ev = -1;
+static inline void gt_seg_close(void)
+{
+    const uint64_t ic = v3k_icount(), us = now_us();
+    if (gt_ev >= 0) {
+        gt_seg_ic[gt_ev] += ic - gt_ev_ic;
+        gt_seg_us[gt_ev] += us - gt_ev_us;
+        gt_seg_n[gt_ev]++;
+    }
+    gt_ev = -1;
+}
+static inline void gt_seg_open(int ev)
+{
+    gt_ev = ev;
+    gt_ev_ic = v3k_icount();
+    gt_ev_us = now_us();
+}
+void gt_evt(int before)           /* the game thread's semaphore waits */
+{
+    if (g_bd <= 0 || gt_depth)
+        return;
+    if (before)
+        gt_seg_close();
+    else
+        gt_seg_open(3);
+}
+typedef struct { uint64_t ic, us, wt; int on, d; } GtMark;
+static inline void gt_in(Ctx *c, GtMark *m)
+{
+    m->d = g_bd > 0;
+    m->on = m->d && gt_depth++ == 0;
+    if (!m->on)
+        return;
+    for (int k = 0; k < 6; k++)
+        gt_rest_wk[k] += g_gt_wait_k[k] - gt_wk0[k];
+    gt_seg_close();
+    m->wt = g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0];
+    m->us = now_us();
+    m->ic = v3k_icount();
+}
+static inline void gt_out(Ctx *c, const GtMark *m, int kind)
+{
+    if (!m->d)
+        return;
+    gt_depth--;
+    if (!m->on)
+        return;
+    gt_ic[kind] += v3k_icount() - m->ic;
+    gt_us[kind] += now_us() - m->us;
+    gt_wt[kind] += g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0] - m->wt;
+    gt_n[kind]++;
+    for (int k = 0; k < 6; k++)
+        gt_wk0[k] = g_gt_wait_k[k];
+    gt_seg_open(kind);
+}
+static inline void gt_frame(Ctx *c)       /* at each Game::Update, outside the pieces */
+{
+    if (g_bd <= 0 || gt_depth)
+        return;
+    const uint64_t ic = v3k_icount(), us = now_us(), wt = g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0];
+    if (gt_last_us) {
+        gt_tot_ic += ic - gt_last_ic;
+        gt_tot_us += us - gt_last_us;
+        gt_tot_wt += wt - gt_last_wt;
+        gt_frames++;
+    }
+    gt_last_ic = ic;
+    gt_last_us = us;
+    gt_last_wt = wt;
+}
+static void rpu_rank_report(int frames);
+static void gt_report(int frames)
+{
+    rpu_rank_report(frames);
+    if (!gt_frames)
+        return;
+    const double F = (double)gt_frames, M = 240000.0;    /* instructions a ms */
+    double in_us = 0, in_ic = 0, in_wt = 0;
+    for (int k = 0; k < 3; k++)
+        in_us += gt_us[k], in_ic += gt_ic[k], in_wt += gt_wt[k];
+    const double r_us = gt_tot_us - in_us, r_ic = gt_tot_ic - in_ic, r_wt = gt_tot_wt - in_wt;
+    rt_log("[bd] game thread per frame (%.0f of its frames, %.2f per presented one; ms, emulated; instructions in "
+           "M, at 240 M/s): %.2f (%.2f M = %.2f ms, waits %.2f) = fixed updates %.2f (%.2f calls; %.2f M = %.2f ms, "
+           "waits %.2f) + Game::Update %.2f (%.2f M = %.2f, waits %.2f) + Game::Render outside it %.2f (%.2f calls; "
+           "%.2f M = %.2f, waits %.2f) + the rest %.2f (%.3f M = %.2f ms, waits %.2f, neither %.2f)\n",
+           F, F / frames, gt_tot_us / 1000.0 / F, gt_tot_ic / 1e6 / F, gt_tot_ic / M / F, gt_tot_wt / 1000.0 / F,
+           gt_us[0] / 1000.0 / F, gt_n[0] / F, gt_ic[0] / 1e6 / F, gt_ic[0] / M / F, gt_wt[0] / 1000.0 / F,
+           gt_us[1] / 1000.0 / F, gt_ic[1] / 1e6 / F, gt_ic[1] / M / F, gt_wt[1] / 1000.0 / F, gt_us[2] / 1000.0 / F,
+           gt_n[2] / F, gt_ic[2] / 1e6 / F, gt_ic[2] / M / F, gt_wt[2] / 1000.0 / F, r_us / 1000.0 / F, r_ic / 1e6 / F,
+           r_ic / M / F, r_wt / 1000.0 / F, (r_us - r_ic / M * 1000.0 - r_wt) / 1000.0 / F);
+    static const char *const wk[6] = { "mutex", "condition", "semaphore", "group", "sleep", "other" };
+    char b[400];
+    int n = 0;
+    for (int k = 0; k < 6; k++)
+        n += snprintf(b + n, sizeof b - (size_t)n, " %s %.2f ms (%.2f)", wk[k], gt_rest_wk[k] / 1000.0 / F,
+                      g_gt_wait_n[k] / F);
+    n += snprintf(b + n, sizeof b - (size_t)n, "; semaphores (all its waits):");
+    for (int i = 0; i < 4 && g_gt_sem_obj[i]; i++)
+        n += snprintf(b + n, sizeof b - (size_t)n, " %#x %.2f ms", g_gt_sem_obj[i], g_gt_sem_us[i] / 1000.0 / F);
+    rt_log("[bd]   its waits outside the pieces per frame, by kind (calls in all its waits):%s; fixed updates nested "
+           "in Game::Update %.2f\n", b, gt_nested_fixed / F);
+    {
+        static const char *const sn[4] = { "a fixed update", "Game::Update", "Game::Render", "a semaphore wait" };
+        char sb[400];
+        int k2 = 0;
+        for (int e = 0; e < 4; e++)
+            k2 += snprintf(sb + k2, sizeof sb - (size_t)k2, " after %s %.3f M, %.2f ms (%.2f);", sn[e], gt_seg_ic[e] / 1e6 / F,
+                           gt_seg_us[e] / 1000.0 / F, gt_seg_n[e] / F);
+        rt_log("[bd]   the rest's work by what came before it (instructions, time and stretches per frame):%s\n", sb);
+        memset(gt_seg_ic, 0, sizeof gt_seg_ic);
+        memset(gt_seg_us, 0, sizeof gt_seg_us);
+        memset(gt_seg_n, 0, sizeof gt_seg_n);
+    }
+    memset(gt_ic, 0, sizeof gt_ic);
+    memset(gt_us, 0, sizeof gt_us);
+    memset(gt_wt, 0, sizeof gt_wt);
+    memset(gt_n, 0, sizeof gt_n);
+    memset(gt_rest_wk, 0, sizeof gt_rest_wk);
+    memset(g_gt_wait_n, 0, sizeof g_gt_wait_n);
+    memset(g_gt_sem_us, 0, sizeof g_gt_sem_us);
+    gt_tot_ic = gt_tot_us = gt_tot_wt = gt_frames = gt_nested_fixed = 0;
+}
 static inline int bd_init(void)
 {
     if (g_bd < 0) {
@@ -398,6 +535,7 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
            "(%.2f calls, %.2f inside Game::Update) + swap wait %.2f + the rest %.2f; %u updates\n",
            frame, upd + fx, fpf, fx, upd, ren, bd_render_n / (double)frames, bd_render_nested / (double)frames, sw,
            frame - upd - fx - (bd_render_n > bd_render_nested ? ren : 0) - sw, g_updates);
+    gt_report(frames);
     memset(bd_cb, 0, sizeof bd_cb);
     bd_fix_us = bd_fix_n = bd_fix_stamps = bd_fix_fine = bd_fix_us_c = bd_fix_stamps_c = 0;
     memset(bd_q, 0, sizeof bd_q);
@@ -693,6 +831,10 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
         bd_probe();
         bd_fine ^= 1;
     }
+    GtMark gm;
+    if (gt_depth)
+        gt_nested_fixed++;
+    gt_in(c, &gm);
     const uint64_t bs0 = bd_stamps;
     uint64_t t0 = now_us();
     uint32_t before = recalcs_total;
@@ -704,6 +846,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     g_game_stage = 0;
     g_in_fixed = 0;
     rate_step_us = now_us() - t0;
+    gt_out(c, &gm, 0);
     if (bd_s) {
         bd_fix_us += rate_step_us;
         if (!bd_fine) {
@@ -733,6 +876,9 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 void f_9a0638_orig(Ctx *c);
 void nat__ZN4Game6UpdateEf(Ctx *c)
 {
+    gt_frame(c);
+    GtMark gm;
+    gt_in(c, &gm);
     uint64_t t0 = now_us();
     Spk spk;
     const int spk_ = spk_on();
@@ -749,6 +895,7 @@ void nat__ZN4Game6UpdateEf(Ctx *c)
     bd_in_update = 0;
     g_game_stage = 0;
     g_update_us += now_us() - t0;
+    gt_out(c, &gm, 1);
     if (g_rate_auto)
         rate_frame(now_us() - t0);
     if (spk_)
@@ -2767,6 +2914,7 @@ static int rpu_memo_pre(uint8_t *gm_, uint64_t RP, uint32_t *in_len)
     return 0;
 }
 uint64_t g_rpu_slots;     /* object slots looked at, all calls (MINA_FPS logs it) */
+static uint64_t rpu_sort_ic[2];     /* the sorts' instructions by thread (MINA_BREAKDOWN) */
 static int g_rpu_old = -1;
 /* one view of a pass (camera at RP + 0x10 + 8v): its planes, the scan of the pass's objects, the
  * sort. fr: 0x80 bytes of the thread's guest stack (c->sp is fr), T: the thread's state. On the
@@ -3055,8 +3203,12 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         rpu.scan_us += t_sort - *t_scan;
         rpu.sorted += n;
     }
-    if (lp(RP + 0x128) != 0x11e0ae4 && n >= 2)
+    if (lp(RP + 0x128) != 0x11e0ae4 && n >= 2) {
+        const uint64_t ic0 = g_bd > 0 ? v3k_icount() : 0;
         rpu_sort(gm_, RP, v, n, T);
+        if (g_bd > 0)
+            rpu_sort_ic[T != &rpu_thr[0]] += v3k_icount() - ic0;
+    }
     memcpy(GP(RP + 0x1c8 + 8 * v), &(uint64_t){ n }, 8);
     if (stats) {
         *t_scan = now_us();
@@ -3336,6 +3488,9 @@ static void par_run(Ctx *c, ParFn fn, int n)
     g_par_active = 0;
 }
 
+/* MINA_BREAKDOWN: Game::Update's views by their rank (0: the biggest, taken first; 1; the others):
+ * instructions (the icount app), those of the sort, objects of the pass, visible ones, which thread */
+static uint64_t rpu_r_ic[3], rpu_r_sort[3], rpu_r_objs[3], rpu_r_vis[3], rpu_r_n[3], rpu_r_gt[3];
 static void rpu_par_unit(Ctx *c, int i, int thr)
 {
     GM_BEGIN;
@@ -3343,10 +3498,41 @@ static void rpu_par_unit(Ctx *c, int i, int thr)
     const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
     c->sp = fr;
     uint64_t t = 0;
+    const int bd = g_bd > 0;
+    const uint64_t ic0 = bd ? v3k_icount() : 0;
+    if (bd)
+        rpu_sort_ic[thr] = 0;
     u->redo = rpu_view(c, gm_, rpu_seq[u->k], u->v, fr, &rpu_thr[thr], 0, &t);
+    if (bd) {
+        const int r = i < 2 ? i : 2;
+        rpu_r_ic[r] += v3k_icount() - ic0;
+        rpu_r_sort[r] += rpu_sort_ic[thr];
+        rpu_r_objs[r] += u->cost - 1;
+        rpu_r_vis[r] += lp(rpu_seq[u->k] + 0x1c8 + 8 * u->v);
+        rpu_r_n[r]++;
+        rpu_r_gt[r] += !thr;
+        if (i == 0) {
+            static uint32_t seen;
+            if (seen++ % 4096 == 0)
+                rt_log("[bd] the biggest view: pass %u (%#x) view %u, %u objects\n", u->k, rpu_seq[u->k], u->v, u->cost - 1);
+        }
+    }
     if (thr)
         rpu_by_worker++;
     c->sp = saved_sp;
+}
+static void rpu_rank_report(int frames)
+{
+    static const char *const rn[3] = { "the biggest", "the second", "the others" };
+    for (int r = 0; r < 3; r++) {
+        if (!rpu_r_n[r])
+            continue;
+        const double N = (double)rpu_r_n[r];
+        rt_log("[bd] Game::Update's views, %s: %.2f a frame, each %.1f k instructions (sort %.1f k), %.0f objects, %.0f visible; "
+               "%.0f%% on the game thread\n", rn[r], N / frames, rpu_r_ic[r] / N / 1000, rpu_r_sort[r] / N / 1000,
+               rpu_r_objs[r] / N, rpu_r_vis[r] / N, 100.0 * rpu_r_gt[r] / N);
+        rpu_r_ic[r] = rpu_r_sort[r] = rpu_r_objs[r] = rpu_r_vis[r] = rpu_r_n[r] = rpu_r_gt[r] = 0;
+    }
 }
 static void rpu_run_pass(Ctx *c, uint64_t P)
 {
@@ -9449,9 +9635,12 @@ void nat__ZN4Game6RenderEv(Ctx *c)
         f_9a0b2c_orig(c);
         return;
     }
+    GtMark gm;
+    gt_in(c, &gm);
     const uint64_t t = now_us();
     f_9a0b2c_orig(c);
     const uint64_t us = now_us() - t;
+    gt_out(c, &gm, 2);
     g_zone_us[7] += us;
     bd_render_us += us;
     bd_render_n++;
