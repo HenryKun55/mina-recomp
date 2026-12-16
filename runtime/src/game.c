@@ -793,9 +793,94 @@ int rt_native_off(const char *name)
     return off;
 }
 void f_9a65c4_orig(Ctx *c);
-static void recalc_world_transform(Ctx *c)
+static Ctx *volatile g_par_wc;     /* par_run's worker's (the game thread: any other) */
+/* ---- The object's render position hook (O+0x2b8, slot 0x60), called with x0 the hook, x1 the
+ * object, x2 the position, x3 the scale, x4 the angle, x5 a bool out, s0 a shift. The spark tower's,
+ * TowerScrollingGameAnimRenderPosModifier::ModifyRenderPos (0x100728850), done here: the sprite's
+ * flags (O+0x248 -> +0x160), TowerScrollingBg::GetPerspectiveSkewedPosAndAngle (its native entry,
+ * with its own modes) on the hook's tower (+56) with the object, false, the position, the angle, an
+ * int and a bool in its frame (sp-0x40 +12, +11) and s0; the bool out; unless flag bit 18, an |int|
+ * of 4 or more turns the scale's x round (its sign). Any other hook: the game's.
+ * MINA_NO_RWT_HOOK=1: the game's. MINA_VERIFY_RWT_HOOK=1: both from the same locals (all it writes is
+ * in the recalculation's frame), compared. */
+void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycVec3PfPiPbf(Ctx *c);
+static void mrp_native(Ctx *c)
 {
-    CALLS(0);
+    GM_BEGIN;
+    const uint64_t h = c->x[0], O = c->x[1], pos = c->x[2], scale = c->x[3], ang = c->x[4], bout = c->x[5];
+    const float s0 = c->v[0].f[0];
+    const uint64_t saved_sp = c->sp, fr = saved_sp - 0x40;
+    const uint32_t fl = rt_ld32(GP(lp(O + 0x248) + 352));
+    rt_st32(GP(fr + 12), 0);
+    c->sp = fr;
+    c->x[0] = lp(h + 56);
+    c->x[1] = O;
+    c->x[2] = 0;
+    c->x[3] = pos;
+    c->x[4] = ang;
+    c->x[5] = fr + 12;
+    c->x[6] = fr + 11;
+    c->v[0] = vset_f32(s0);
+    nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycVec3PfPiPbf(c);
+    c->sp = saved_sp;
+    if (bout)
+        rt_st8(GP(bout), rt_ld8(GP(fr + 11)));
+    if (!(fl >> 18 & 1)) {
+        uint32_t n = rt_ld32(GP(fr + 12));
+        n = (int32_t)n >= 0 ? n : 0u - n;
+        if (n >= 4)
+            rt_st32(GP(scale), rt_ld32(GP(scale)) ^ 0x80000000u);
+    }
+}
+static void rwt_hook(Ctx *c, uint64_t h)
+{
+    GM_BEGIN;
+    static int on = -1, ver;
+    if (__builtin_expect(on < 0, 0)) {
+        ver = getenv("MINA_VERIFY_RWT_HOOK") != NULL;
+        on = !getenv("MINA_NO_RWT_HOOK");
+        rt_log("[natives] the tower's render position hook: %s\n", !on ? "the game's" : ver ? "native, verified" : "native");
+    }
+    const uint64_t fn = lp(lp(h) + 0x60);
+    if (!on || fn != 0x1728850) {
+        rt_call(c, fn);
+        return;
+    }
+    if (!ver) {
+        mrp_native(c);
+        return;
+    }
+    /* the locals it writes: the transform (position, scale) at x2 - 0x1c, the angle, the bool */
+    const uint64_t L = c->x[2] - 0x1c, A = c->x[4], B = c->x[5];
+    uint8_t pre[40], preA[4], preB, mine[40], mineA[4], mineB;
+    memcpy(pre, GP(L), 40);
+    memcpy(preA, GP(A), 4);
+    preB = rt_ld8(GP(B));
+    const Ctx in = *c;
+    mrp_native(c);
+    memcpy(mine, GP(L), 40);
+    memcpy(mineA, GP(A), 4);
+    mineB = rt_ld8(GP(B));
+    memcpy(GP(L), pre, 40);
+    memcpy(GP(A), preA, 4);
+    rt_st8(GP(B), preB);
+    *c = in;
+    rt_call(c, fn);
+    static uint32_t checks[2], bads[2];
+    const int thr = c == g_par_wc;
+    checks[thr]++;
+    if (memcmp(mine, GP(L), 40) || memcmp(mineA, GP(A), 4) || mineB != rt_ld8(GP(B))) {
+        if (bads[thr]++ < 20) {
+            const uint32_t *m = (const uint32_t *)mine, *g = GP(L);
+            rt_log("[verify] tower render position hook differs (thread %d): pos %08x %08x / %08x %08x, scale x %08x / %08x, angle %08x / %08x, bool %u / %u\n",
+                   thr, m[7], m[8], g[7], g[8], m[4], g[4], *(uint32_t *)mineA, rt_ld32(GP(A)), mineB, rt_ld8(GP(B)));
+        }
+    }
+    if ((checks[thr] & 0xffff) == 0)
+        rt_log("[verify] tower render position hook (thread %d): %u checked, %u differ\n", thr, checks[thr], bads[thr]);
+}
+static void rwt_run(Ctx *c)
+{
     GM_BEGIN;
     const uint64_t O = c->x[0];
     if (g_ahead) {
@@ -904,7 +989,7 @@ static void recalc_world_transform(Ctx *c)
         c->x[3] = sp + 0x8 + 0x10;
         c->x[4] = sp + 4;
         c->x[5] = sp + 3;
-        rt_call(c, lp(lp(h) + 0x60));
+        rwt_hook(c, h);
         if (!(*(uint8_t *)GP(O + 0x1e6) & 0x20)) {
             /* behind the tower (byte set): the first layer forward; in front: every other one back */
             const float layer_now = ldfp(O + 0x1e0);
@@ -992,6 +1077,289 @@ static void rwt_put(uint64_t O, const RwtSnap *s)
         if (s->hk[k]) memcpy(G(s->hk[k] + 4), &s->h[k], 4);
         if (s->box[k]) memcpy(G(s->box[k]), s->b[k], 24);
     }
+}
+/* ---- RecalcWorldTransform's memo ---------------------------------------------------------------
+ * An object with no hook (O+0x2b8) or the tower's (rwt_key) whose every input is what it was at its
+ * last run writes what it wrote then: the inputs (the key) are the world W, O's fields read (+0x18, +0x40..0xc0: the source
+ * box and the output pointers, the local transform +0x180, +0x1c8..0x200: the iso parameters, the
+ * layer, the flags), the parent's (+0x78..0xc8, +0x50), the sprite depth the layer uses, the
+ * pixel constants, the source box (+0x48 -> +0x30), and GetIsoDepth's level values in its modes
+ * that read them; all read as the run reads them (the same conditions: nothing more). The outputs:
+ * +0x1dc, +0x1e4, +0x25c..0x280, the hook floats, the matrix and the box (the same
+ * one into each place). A table per thread (the game thread, par_run's worker): an object's output
+ * is a function of its key alone, whichever thread ran it last. Off: in the tower climb the inputs
+ * change at most calls (23% hits where it is measured), and the key's gathering and comparison cost
+ * more than the hits save (Vita3K, the game thread: 11.1-13.5% in this path with it, 9.7% without).
+ * MINA_RWT_MEMO=1: on.
+ * MINA_VERIFY_RWT_MEMO=1: on a hit the replay, then the run from the same memory, compared. */
+enum { RWT_KEY = 464, RWT_SLOTS = 1024 };
+typedef struct RwtEnt {
+    uint8_t key[RWT_KEY];
+    uint32_t f1dc, f1e4;
+    float t3[9];
+    float m[16], box[6], hook;
+} __attribute__((aligned(16))) RwtEnt;
+static RwtEnt *rwt_tab[2];
+static uint32_t rwt_calls, rwt_hooked, rwt_hits, rwt_tower, rwt_tower_hits;
+extern int g_rm_on;
+/* 0: not memoized (a hook other than the tower's render position modifier). 1: no hook, 2: the
+ * tower's: TowerScrollingGameAnimRenderPosModifier::ModifyRenderPos (0x100728850) reads the sprite's
+ * flags (O+0x248 -> +0x160) and calls TowerScrollingBg::GetPerspectiveSkewedPosAndAngle (tower.c's
+ * skew) with its tower (h+56), which reads the tower's +2044, +2052, (+16 -> +220) and the object's
+ * (+16 -> +228), the position and the angle the run made (from the key), and the band table (constant).
+ * (Not while MINA_VERIFY_TOWER_REMAP records the calls.) */
+static int rwt_key(uint8_t *gm_, uint64_t O, uint64_t Wa, uint8_t *k)
+{
+    const uint64_t h = lp(O + 0x2b8);
+    uint32_t tw[8] = { 0 };
+    if (h) {
+        const uint64_t T = lp(h + 56);
+        if (lp(lp(h) + 0x60) != 0x1728850 || !T || g_rm_on)
+            return 0;
+        tw[0] = (uint32_t)h;
+        tw[1] = (uint32_t)T;
+        tw[2] = (uint32_t)lp(T + 16);
+        tw[3] = rt_ld32(GP(tw[2] + 220));
+        tw[4] = rt_ld32(GP(T + 2044));
+        tw[5] = rt_ld32(GP(T + 2052));
+        tw[6] = rt_ld32(GP(lp(O + 16) + 228));
+        tw[7] = rt_ld32(GP(lp(O + 0x248) + 0x160));
+    }
+    vst1q_u8(k + 432, vld1q_u8((const uint8_t *)tw));
+    vst1q_u8(k + 448, vld1q_u8((const uint8_t *)(tw + 4)));
+    const uint64_t par = lp(O + 0x200);
+    uint32_t hdr[8] = { (uint32_t)O, (uint32_t)par, 0, 0, 0, 0, 0, 0 };
+    const uint32_t f1f8 = rt_ld32(GP(O + 0x1f8));
+    const float s10 = ldfp(O + 0x1e0);
+    /* the layer's sprite depth, read when the run reads it */
+    uint64_t x8 = 0;
+    int layer1 = 0;
+    if (par) {
+        if (f1f8 & 0x20) {
+            if (s10 == 0.0f) {
+                x8 = lp(O + 0x248);
+                layer1 = x8 && !(f1f8 & 0x40);
+            }
+        } else {
+            x8 = lp(par + 0x50);
+            layer1 = x8 != 0;
+        }
+    } else if (s10 == 0.0f) {
+        x8 = lp(O + 0x248);
+        layer1 = x8 && !(f1f8 & 0x40);
+    }
+    hdr[2] = (uint32_t)x8;
+    hdr[3] = layer1 ? rt_ld32(GP(x8 + 0x15c)) : 0;
+    hdr[4] = rt_ld32(GP(0x6039f5c));
+    hdr[5] = rt_ld32(GP(0x6039f58));
+    hdr[6] = par ? (uint32_t)lp(par + 0x50) : 0;
+    /* NEON copies (memcpy of guest memory, alignment unknown, is a library call here) */
+#define KC16(dst, src) vst1q_u8((dst), vld1q_u8((const uint8_t *)(src)))
+    KC16(k, hdr);
+    KC16(k + 16, hdr + 4);
+    {
+        const uint8_t *w = GP(Wa);
+        KC16(k + 32, w);
+        KC16(k + 48, w + 16);
+        vst1_u8(k + 64, vld1_u8(w + 32));
+    }
+    vst1_u8(k + 72, vld1_u8((const uint8_t *)GP(O + 0x18)));
+    {
+        const uint8_t *o = GP(O + 0x40);
+        for (int i = 0; i < 128; i += 16)
+            KC16(k + 80 + i, o + i);
+    }
+    {
+        const uint8_t *o = GP(O + 0x180);
+        KC16(k + 208, o);
+        KC16(k + 224, o + 16);
+        vst1_u8(k + 240, vld1_u8(o + 32));
+    }
+    {
+        const uint8_t *o = GP(O + 0x1c8);
+        KC16(k + 248, o);
+        KC16(k + 264, o + 16);
+        KC16(k + 280, o + 32);
+        vst1_u8(k + 296, vld1_u8(o + 48));
+    }
+    const uint8x16_t z = vdupq_n_u8(0);
+    if (par) {
+        const uint8_t *o = GP(par + 0x78);
+        for (int i = 0; i < 80; i += 16)
+            KC16(k + 304 + i, o + i);
+    } else {
+        for (int i = 0; i < 80; i += 16)
+            vst1q_u8(k + 304 + i, z);
+    }
+    vst1q_u8(k + 384, z);
+    vst1q_u8(k + 400, z);
+    vst1q_u8(k + 416, z);
+    if (lp(O + 0x40)) {
+        const uint64_t src = lp(O + 0x48);
+        if (src)
+            KC16(k + 384, GP(src + 0x30));
+    }
+#undef KC16
+    /* GetIsoDepth's level values (its modes 4 and above 11, with O+0x1e4 bit 4) */
+    const uint32_t w22 = rt_ld32(GP(O + 0x1e4));
+    const uint32_t mode = (par && !(f1f8 & 2)) ? rt_ld32(GP(par + 0xbc)) : rt_ld32(GP(O + 0x1dc));
+    if ((w22 >> 4 & 1) && (mode == 4 || mode > 11)) {
+        const uint64_t lv = lp(lp(lp(lp(O + 0x1e8) + 0x10) + 0x50) + 0x16c0);
+        const uint64_t q = lv + 0x6a88;
+        const uint32_t iso[5] = { (uint32_t)lv, rt_ld32(GP(q + 0x58)), rt_ld32(GP(q)), rt_ld32(GP(q + 0x60)),
+                                  rt_ld32(GP(lv + 0x138)) };
+        memcpy(k + 400, iso, 20);
+    }
+    return h ? 2 : 1;
+}
+static inline int rwt_same(const uint8_t *a, const uint8_t *b)
+{
+    uint8x16_t acc = vdupq_n_u8(0);
+    for (int i = 0; i < RWT_KEY; i += 16)
+        acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    const uint32x4_t w = vreinterpretq_u32_u8(acc);
+    const uint32x2_t r = vorr_u32(vget_low_u32(w), vget_high_u32(w));
+    return (vget_lane_u32(r, 0) | vget_lane_u32(r, 1)) == 0;
+}
+static void rwt_replay(uint8_t *gm_, uint64_t O, const RwtEnt *e)
+{
+    rt_st32(GP(O + 0x1dc), e->f1dc);
+    rt_st32(GP(O + 0x1e4), e->f1e4);
+    {   /* +0x25c, +0x268, +0x274: 36 bytes in a row */
+        uint8_t *d = GP(O + 0x25c);
+        const uint8_t *t = (const uint8_t *)e->t3;
+        vst1q_u8(d, vld1q_u8(t));
+        vst1q_u8(d + 16, vld1q_u8(t + 16));
+        memcpy(d + 32, t + 32, 4);
+    }
+    stfp(lp(O + 0xa0) + 4, e->hook);
+    for (int k = 1; k < 4; k++) {
+        uint64_t p = lp(O + 0xa0 + 8 * k);
+        if (!p)
+            break;
+        stfp(p + 4, e->hook);
+    }
+    put_mat(GP(lp(O + 0x60)), e->m);
+    for (int k = 1; k < 4; k++) {
+        uint64_t p = lp(O + 0x60 + 8 * k);
+        if (!p)
+            break;
+        put_mat(GP(p), e->m);
+    }
+    put_box(GP(lp(O + 0x80)), e->box);
+    for (int k = 1; k < 4; k++) {
+        uint64_t p = lp(O + 0x80 + 8 * k);
+        if (!p)
+            break;
+        put_box(GP(p), e->box);
+    }
+}
+static void recalc_world_transform(Ctx *c)
+{
+    CALLS(0);
+    static int on = -1, ver;
+    if (__builtin_expect(on < 0, 0)) {
+        ver = getenv("MINA_VERIFY_RWT_MEMO") != NULL;
+        on = (getenv("MINA_RWT_MEMO") || ver) && !verify_xform();
+        if (on) {
+            for (int t = 0; t < 2; t++) {
+                rwt_tab[t] = aligned_alloc(64, sizeof(RwtEnt) * RWT_SLOTS);
+                memset(rwt_tab[t], 0, sizeof(RwtEnt) * RWT_SLOTS);   /* (key O 0: never an object) */
+            }
+            rt_log("[natives] RecalcWorldTransform memo on%s\n", ver ? " (verified)" : "");
+        }
+    }
+    if (!on) {
+        rwt_run(c);
+        return;
+    }
+    GM_BEGIN;
+    const uint64_t O = c->x[0];
+    uint8_t key[RWT_KEY] __attribute__((aligned(16)));
+    rwt_calls++;
+    const int kind = rwt_key(gm_, O, c->x[1], key);
+    if (!kind) {
+        rwt_hooked++;
+        rwt_run(c);
+        goto stats;
+    }
+    rwt_tower += kind == 2;
+    {
+        const int thr = c == g_par_wc;
+        RwtEnt *e = &rwt_tab[thr][((uint32_t)O >> 4) * 2654435761u >> 22];
+        if (rwt_same(key, e->key)) {
+            rwt_hits++;
+            rwt_tower_hits += kind == 2;
+            if (ver) {
+                /* each thread its own (the worker verifies at the same time) */
+                static RwtSnap snaps[2][3];
+                static uint32_t checks[2], bads[2];
+                RwtSnap *const sn = snaps[thr];
+#define before sn[0]
+#define mine sn[1]
+#define theirs sn[2]
+#define checked checks[thr]
+#define bad bads[thr]
+                memset(&mine, 0, sizeof mine);
+                memset(&theirs, 0, sizeof theirs);
+                rwt_take(O, &before);
+                rwt_replay(gm_, O, e);
+                rwt_take(O, &mine);
+                rwt_put(O, &before);
+                rwt_run(c);
+                rwt_take(O, &theirs);
+                checked++;
+                if (memcmp(&mine, &theirs, sizeof mine) != 0) {
+                    if (bad++ < 20) {
+                        const uint8_t *a = (const uint8_t *)&mine, *b = (const uint8_t *)&theirs;
+                        size_t i = 0;
+                        while (a[i] == b[i]) i++;
+                        uint32_t wa, wb;
+                        memcpy(&wa, a + (i & ~3u), 4);
+                        memcpy(&wb, b + (i & ~3u), 4);
+                        rt_log("[verify] RWT memo (thread %d) differs at snapshot byte %#x (mat at %#x, hooks %#x, boxes %#x): %08x, the run's %08x; class %#x\n",
+                               thr, (unsigned)i, (unsigned)offsetof(RwtSnap, m), (unsigned)offsetof(RwtSnap, h),
+                               (unsigned)offsetof(RwtSnap, b), wa, wb, rt_ld32(G(O)));
+                    }
+                }
+                if ((checked & 0xfff) == 0)
+                    rt_log("[verify] RWT memo (thread %d): %u hits checked, %u differ\n", thr, checked, bad);
+#undef before
+#undef mine
+#undef theirs
+#undef checked
+#undef bad
+                goto stats;
+            }
+            rwt_replay(gm_, O, e);
+            goto stats;
+        }
+        rwt_run(c);
+        for (int i = 0; i < RWT_KEY; i += 16)
+            vst1q_u8(e->key + i, vld1q_u8(key + i));
+        e->f1dc = rt_ld32(GP(O + 0x1dc));
+        e->f1e4 = rt_ld32(GP(O + 0x1e4));
+        {
+            const uint8_t *t = GP(O + 0x25c);
+            uint8_t *d = (uint8_t *)e->t3;
+            vst1q_u8(d, vld1q_u8(t));
+            vst1q_u8(d + 16, vld1q_u8(t + 16));
+            memcpy(d + 32, t + 32, 4);
+        }
+        {
+            const float *m = GP(lp(O + 0x60));
+            for (int i = 0; i < 16; i += 4)
+                vst1q_f32(e->m + i, vld1q_f32(m + i));
+            const float *b = GP(lp(O + 0x80));
+            vst1q_f32(e->box, vld1q_f32(b));
+            vst1_f32(e->box + 4, vld1_f32(b + 4));
+            e->hook = ldfp(lp(O + 0xa0) + 4);
+        }
+    }
+stats:
+    if ((rwt_calls & 0x3fff) == 0)
+        rt_log("[rwt] %u calls: %u not memoized (another hook), %u memo hits; the tower's hook %u, hits %u\n", rwt_calls,
+               rwt_hooked, rwt_hits, rwt_tower, rwt_tower_hits);
 }
 static int arm_defer(Ctx *c);
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
@@ -2236,6 +2604,7 @@ static int par_worker_main(SceSize args, void *argp)
     wc->sp = stk + 0x10000 - 0x100;
     wc->tls_base = par_wtls;
     wc->thread_id = par_wtid;
+    g_par_wc = wc;
     for (;;) {
         if (sceKernelWaitSema(par_sem, 1, NULL) < 0)
             break;
