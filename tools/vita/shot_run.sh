@@ -21,7 +21,7 @@ for t in $TIMES; do
     id=$("$WINID" | /usr/bin/grep "MINA00001" | head -1 | cut -d' ' -f1)
     [ -n "$id" ] && screencapture -x -o -l "$id" "$OUT/t$t.png"
 done
-pkill -9 -f "Vita3K -c .* -r MINA00001"
+"$ROOT/tools/vita/stop.sh"
 wait
 cp "$DATA/mina.log" "$OUT/mina.log"
 printf 'MINA_FPS=1\n' > "$DATA/env.txt"

@@ -12,7 +12,6 @@ SECS=${1:-75}
 [ $# -gt 0 ] && shift
 DATA="${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}/fs/ux0/data/mina"
 { echo "MINA_FPS=1"; echo "MINA_INPUT=14:Return 16:Return 18:Return 20:Return 22:Return"; for kv in "$@"; do echo "$kv"; done; } > "$DATA/env.txt"
-while pgrep -f "run_vita3k.sh" > /dev/null; do sleep 2; done
 "$ROOT/tools/run_vita3k.sh" "$SECS" > /dev/null 2>&1
 grep -a '^\[fps\]' "$DATA/mina.log" | sed 1,15d |
     awk '{s += $2; n++; if (min == "" || $2 < min) min = $2} END {printf "fps %.1f avg, %.1f min (%d samples)\n", s / n, min, n}'

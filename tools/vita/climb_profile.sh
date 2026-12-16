@@ -19,7 +19,13 @@ BUILD=${BUILD:-$ROOT/build-vita-hot}; export BUILD
 D=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}/fs/ux0/data/mina
 P=$BUILD/vita3k-profile.txt
 "$ROOT/tools/vita/stop.sh" > /dev/null 2>&1
-(STAY=${STAY:-90} "$ROOT/tools/vita/warp_tour.sh" extra/tower_septemburg MINA_TOWER_TEST=1 MINA_INPUT_FILE=1 "$@" > "$OUT/run.txt" 2>&1 &)
+STAY=${STAY:-90} "$ROOT/tools/vita/warp_tour.sh" extra/tower_septemburg MINA_TOWER_TEST=1 MINA_INPUT_FILE=1 "$@" > "$OUT/run.txt" 2>&1 &
+wt=$!
+# The tour stays on (its STAY) past the measure: it ends with this script. Left on, it outlived the
+# slot's lock and, its STAY over, closed the slot's Vita3K (stop.sh) and rewrote env.txt: the next
+# run's ("the game is gone", "the climb did not start").
+trap 'pkill -P $wt 2> /dev/null; kill $wt 2> /dev/null' EXIT
+trap 'exit 1' INT TERM
 sleep 20
 i=0
 until grep -aq "device state 6" "$D/mina.log" 2> /dev/null; do

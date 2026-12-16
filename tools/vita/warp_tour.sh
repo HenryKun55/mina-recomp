@@ -18,8 +18,9 @@ rm -f "$D/warp.txt" "$D/mina.log"
 pid=; t=0
 until [ -n "$pid" ] || [ $t -gt 180 ]; do
     sleep 1; t=$((t + 1))
-    pid=$(pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" | head -1)
+    pid=$("$ROOT/tools/vita/v3k_pid.sh" | head -1)
 done
+[ -n "$pid" ] || { echo "no Vita3K after 180 s"; "$ROOT/tools/vita/stop.sh"; exit 1; }
 "$ROOT/tools/vita/drive.py" 300 --until title | tail -1
 st=0; n=0
 for l in $LEVELS; do

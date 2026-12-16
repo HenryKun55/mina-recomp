@@ -18,6 +18,7 @@ V3 = os.environ.get("MINA_VITA3K", os.path.expanduser("~/Documents/workspace/gam
 LOG = os.path.join(V3, "fs/ux0/data/mina/mina.log")
 REF = os.path.join(ROOT, "build/vita-screens")
 VKEY = os.path.join(ROOT, "tools/vita/vkey.sh")
+V3PID = os.path.join(ROOT, "tools/vita/v3k_pid.sh")
 TMP = os.path.join(ROOT, "build/drive-shot-%s.png" % os.environ.get("MINA_V3K_SLOT", "1"))
 ACTIONS = {
     "title": ["x", "wait:3"],
@@ -54,12 +55,18 @@ def main():
             refs[name] = subprocess.run(["magick", p, "-depth", "8", "gray:-"], capture_output=True).stdout
     start = time.time()
     while time.time() - start < limit:
-        if subprocess.run(["pgrep", "-f", "MacOS/Vita3K -c %s/config.yml -r MINA00001" % V3], capture_output=True).returncode:
+        if not subprocess.run([V3PID], capture_output=True).stdout.strip():
             print("no Vita3K running", file=sys.stderr)
             return 2
         if in_play():
             print("gameplay after %d s" % (time.time() - start))
             return 0
+        # (vkey.sh writes no picture while the window is not up: the last run's, left here, was
+        # taken for this one's title screen right after the start)
+        try:
+            os.remove(TMP)
+        except OSError:
+            pass
         subprocess.run([VKEY, TMP])
         if not os.path.exists(TMP):
             time.sleep(2)
