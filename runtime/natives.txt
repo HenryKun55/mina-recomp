@@ -176,3 +176,7 @@ __ZN18ycPaletteComponent10SetDefaultEv
 
 # The cutter anims (runtime/src/anim.c)
 __ZN17ycCutterAnimFrame9InitVertsEv
+
+# MINA_SPAWN_STATS's timing (game.c): pass-through
+__ZN13ycUpdateQueue3AddERK21ycUpdateQueueCallback
+__ZN15ShadowComponentC2EP13GameComponentP8GameAnimPKcS5_b
