@@ -516,6 +516,7 @@ static void ts_report(void)
     if (g_ts[27] + g_ts[28])
         rt_log("[tower]   Update's calls where something moved: the game's %.2f (%.0f instructions of its own a call), native %.2f (%.0f)\n",
                g_ts[27] / n, g_ts[27] ? (double)g_ts[29] / g_ts[27] : 0.0, g_ts[28] / n, g_ts[28] ? (double)g_ts[30] / g_ts[28] : 0.0);
+    { extern uint32_t tf_double; rt_log("[tower]   anims given a new frame twice in a row in one Update (the frame search, then the quarter): %.1f\n", tf_double / n); tf_double = 0; }
     rt_log("[tower]   skew memo (all calls since the start): remap %u of %u hits, anims %u of %u, worker %u of %u\n", sk_hits[0], sk_calls[0],
            sk_hits[1], sk_calls[1], sk_hits[2], sk_calls[2]);
     for (int i = 0; i < 32 && ts_comp[i].n; i++)

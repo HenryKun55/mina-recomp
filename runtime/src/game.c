@@ -804,10 +804,16 @@ static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), cons
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, checked, bad);
 }
 
+static int g_bs_on;
+static void composite_stats(Ctx *c, const void *ra);
 void nat__ZNK11ycTransform9CompositeERKS_y(Ctx *c)
 {
     g_composites++;
     composites_total++;
+    if (__builtin_expect(g_bs_on != 0, 0)) {
+        composite_stats(c, __builtin_return_address(0));
+        return;
+    }
     if (verify_xform()) {
         verify_against(c, composite, f_1e4cdc_orig, "ycTransform::Composite", sizeof(XForm));
         return;
@@ -995,10 +1001,141 @@ static void update_bounds(Ctx *c)
         put_box(GP(p), box);
     }
 }
+/* MINA_BOUNDS_STATS=1: ycCutterAnimComponent::UpdateBounds and ycTransform::Composite (the game
+ * thread's) by caller (the host return address: a recompiled function or a native, resolved with
+ * addr2line on the binary) and the update queue's callback under way: calls and guest instructions
+ * per frame, the calls that left their outputs as they were, the calls on an object already done
+ * this frame (UpdateBounds), each 120 frames. The worker's (PostUpdate's split) only counted. */
+static uint32_t rwt_uq_fn;
+static Ctx *volatile g_par_wc;
+static int g_bs_on = -1;
+typedef struct { uint32_t ra, cb, kind, n, noop, again; uint64_t ins; } BsE;
+static BsE bs_tab[1024];
+static uint32_t bs_worker[2], bs_frame0, bs_seen_fr;
+static uint32_t bs_seen[8192];
+static inline int bs_on(void)
+{
+    if (__builtin_expect(g_bs_on < 0, 0))
+        g_bs_on = getenv("MINA_BOUNDS_STATS") != NULL;
+    return g_bs_on;
+}
+static void bs_report(void)
+{
+    const uint32_t fr = g_frames_mono - bs_frame0;
+    if (fr < 120)
+        return;
+    bs_frame0 = g_frames_mono;
+    uint64_t tot[2] = { 0, 0 }, ins[2] = { 0, 0 };
+    for (int i = 0; i < 1024; i++)
+        if (bs_tab[i].n) {
+            tot[bs_tab[i].kind] += bs_tab[i].n;
+            ins[bs_tab[i].kind] += bs_tab[i].ins;
+        }
+    rt_log("[bounds] per frame (%u): UpdateBounds %.1f (%.0f instructions), Composite %.1f (%.0f); the worker's %.1f / %.1f\n", fr,
+           (double)tot[0] / fr, (double)ins[0] / fr, (double)tot[1] / fr, (double)ins[1] / fr, (double)bs_worker[0] / fr,
+           (double)bs_worker[1] / fr);
+    for (int k = 0; k < 30; k++) {
+        int best = -1;
+        for (int i = 0; i < 1024; i++)
+            if (bs_tab[i].n && (best < 0 || bs_tab[i].ins > bs_tab[best].ins))
+                best = i;
+        if (best < 0)
+            break;
+        const BsE *e = &bs_tab[best];
+        rt_log("[bounds]   %s caller %#x callback 0x1%08x: %.1f calls (%.0f instructions), %.1f left as they were, %.1f again on the object\n",
+               e->kind ? "Composite" : "UpdateBounds", e->ra, e->cb - 0x1000000u, (double)e->n / fr, (double)e->ins / fr,
+               (double)e->noop / fr, (double)e->again / fr);
+        bs_tab[best].n = 0;
+    }
+    memset(bs_tab, 0, sizeof bs_tab);
+    bs_worker[0] = bs_worker[1] = 0;
+}
+static void bs_note(int kind, uint32_t ra, uint64_t ins, int noop, int again)
+{
+    const uint32_t cb = rwt_uq_fn;
+    uint32_t h = ((ra ^ cb * 31u ^ (uint32_t)kind) * 2654435761u) >> 22;
+    for (int i = 0; i < 1024; i++, h = (h + 1) & 1023) {
+        BsE *e = &bs_tab[h];
+        if (!e->n || (e->ra == ra && e->cb == cb && e->kind == (uint32_t)kind)) {
+            e->ra = ra, e->cb = cb, e->kind = (uint32_t)kind;
+            e->n++;
+            e->ins += ins;
+            e->noop += noop;
+            e->again += again;
+            break;
+        }
+    }
+    bs_report();
+}
+static void update_bounds(Ctx *c);
+static void update_bounds_stats(Ctx *c, const void *ra)
+{
+    if (c == g_par_wc) {
+        __atomic_add_fetch(&bs_worker[0], 1, __ATOMIC_RELAXED);
+        update_bounds(c);
+        return;
+    }
+    const uint32_t self = (uint32_t)c->x[0];
+    float before[4][6];
+    uint32_t outs[4], n = 0;
+    for (; n < 4; n++) {
+        outs[n] = rt_ld32(G(self + 0x80 + 8 * n));
+        if (!outs[n])
+            break;
+        memcpy(before[n], G(outs[n]), 24);
+    }
+    if (bs_seen_fr != g_frames_mono) {
+        memset(bs_seen, 0, sizeof bs_seen);
+        bs_seen_fr = g_frames_mono;
+    }
+    int again = 0;
+    for (uint32_t h = (self >> 3) * 2654435761u >> 19, k = 0; k < 8192; h = (h + 1) & 8191, k++) {
+        if (bs_seen[h] == self) {
+            again = 1;
+            break;
+        }
+        if (!bs_seen[h]) {
+            bs_seen[h] = self;
+            break;
+        }
+    }
+    const uint64_t i0 = v3k_icount();
+    update_bounds(c);
+    const uint64_t ins = v3k_icount() - i0;
+    int same = 1;
+    for (uint32_t i = 0; i < n; i++)
+        same &= !memcmp(before[i], G(outs[i]), 24);
+    bs_note(0, (uint32_t)(uintptr_t)ra, ins, same, again);
+}
+static void composite_stats(Ctx *c, const void *ra)
+{
+    if (!bs_on() || verify_xform()) {
+        if (verify_xform())
+            verify_against(c, composite, f_1e4cdc_orig, "ycTransform::Composite", sizeof(XForm));
+        else
+            composite(c);
+        return;
+    }
+    if (c == g_par_wc) {
+        __atomic_add_fetch(&bs_worker[1], 1, __ATOMIC_RELAXED);
+        composite(c);
+        return;
+    }
+    uint8_t before[40];
+    memcpy(before, G(c->x[0]), 40);
+    const uint64_t i0 = v3k_icount();
+    composite(c);
+    const uint64_t ins = v3k_icount() - i0;
+    bs_note(1, (uint32_t)(uintptr_t)ra, ins, !memcmp(before, G(c->x[0]), 40), 0);
+}
 void f_d3e24_orig(Ctx *c);
 void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
 {
     g_bounds++;
+    if (__builtin_expect(g_bs_on != 0, 0) && bs_on()) {
+        update_bounds_stats(c, __builtin_return_address(0));
+        return;
+    }
     if (verify_xform()) {
         /* the outputs are the boxes the object points at */
         static uint32_t checked, bad;
@@ -4062,6 +4199,8 @@ static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
     f_d3d2c(c);
 }
 /* 1: done; 0: a path left to the original (the +0x7d0 link of the second tower, no manager) */
+static uint64_t tf_searched;    /* (MINA_TOWER_STATS: the anims called twice in a row, after the frame search and the quarter) */
+uint32_t tf_double;
 static int tower_full(Ctx *c)
 {
     const uint64_t O = c->x[0];
@@ -4233,7 +4372,7 @@ static int tower_full(Ctx *c)
                                                         TS32(a + 368, 0xffffffffu);
                                                         TS32(a + 376, 0);
                                                         TS8(a + 372, 1);
-                                                        tf_urf(c, sp, a);
+                                                        tf_urf(c, sp, a), tf_searched = a;
                                                     }
                                                     break;
                                                 }
@@ -4263,7 +4402,7 @@ static int tower_full(Ctx *c)
                                     TS32(a + 344, fq);
                                     TS32(a + 356, 0);
                                     TS8(a + 372, 1);
-                                    tf_urf(c, sp, a);
+                                    tf_urf(c, sp, a), tf_double += tf_searched == a;
                                 }
                             }
                             /* L_7223d4 / L_7224ec: the anims from the third */
@@ -4335,7 +4474,7 @@ static int tower_full(Ctx *c)
                                                         TS32(a + 368, 0xffffffffu);
                                                         TS32(a + 376, 0);
                                                         TS8(a + 372, 1);
-                                                        tf_urf(c, sp, a);
+                                                        tf_urf(c, sp, a), tf_searched = a;
                                                     }
                                                     break;
                                                 }
@@ -4365,7 +4504,7 @@ static int tower_full(Ctx *c)
                                     TS32(a + 344, fq);
                                     TS32(a + 356, 0);
                                     TS8(a + 372, 1);
-                                    tf_urf(c, sp, a);
+                                    tf_urf(c, sp, a), tf_double += tf_searched == a;
                                 }
                             }
                         }
