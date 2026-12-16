@@ -1338,9 +1338,36 @@ static void set_uniform4fv(GLint loc, GLsizei n, const GLfloat *d)
 {
     glUniform4fv(loc, n, d);
 }
+/* the constant buffers a pipeline's shaders read (bit i: vcb[i] or fcb[i] a location) */
+static uint32_t cb_used_of(const MPipeline *p)
+{
+    uint32_t m = 0;
+    for (int i = 0; i < MAX_VBUF; i++)
+        if (p->vcb[i] >= 0 || p->fcb[i] >= 0)
+            m |= 1u << i;
+    return m;
+}
+/* only the slots the shaders read (31 looked at each draw before: ~200 instructions of
+ * draw_setup_p's); the same calls in the same order. MINA_VERIFY_UMASK: the mask made
+ * again each draw and compared */
 static void apply_uniforms(REnc *e, MPipeline *p)
 {
-    for (int i = 0; i < MAX_VBUF; i++) {
+    if (__builtin_expect(!p->cb_ok, 0)) {
+        p->cb_used = cb_used_of(p);
+        p->cb_ok = 1;
+    }
+    static int verify = -1;
+    if (__builtin_expect(verify < 0, 0))
+        verify = getenv("MINA_VERIFY_UMASK") != NULL;
+    if (verify) {
+        static uint32_t checked, bad;
+        if (cb_used_of(p) != p->cb_used && bad++ < 10)
+            rt_log("[verify] uniform mask of vs %d fs %d: %#x, made %#x\n", p->vs, p->fs, cb_used_of(p), p->cb_used);
+        if ((++checked & 0xffff) == 0)
+            rt_log("[verify] uniform masks: %u checked, %u differ\n", checked, bad);
+    }
+    for (uint32_t m = p->cb_used; m; m &= m - 1) {
+        const int i = __builtin_ctz(m);
         uint32_t avail;
         if (p->vcb[i] >= 0) {
             const uint8_t *d = binding_data(&e->vb[i], &avail);
