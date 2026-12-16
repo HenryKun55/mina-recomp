@@ -238,3 +238,134 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
     if (ck % 4096 == 0)
         rt_log("[verify] tower skew: %u checked, %u differ\n", ck, __atomic_load_n(&bad, __ATOMIC_RELAXED));
 }
+
+/* ---- TowerScrollingBg::ApplyPositionRemapping(float, float, GameComponent*, TowerScrollingInfo*,
+ * ycVec3 const&, unsigned&, ycVec3 const&) (0x100721200), the common case natively: the flags
+ * (x3) with bit 3 and none of bits 0, 4, 6, 7, 8, 11 (the tower itself and the players: 0x20c),
+ * where it only decides which way the thing faces: +1 or -1 from its distance to the tower's
+ * middle (|x - the tower's x| - its half width, cut in 0.4 steps through the bands 0.4, 0.4,
+ * 2.4, 0.4, 1.2, 0.4, 0.4), written to C+0x15c; then, as the game's: C+0xb0's IsA (vtable +0x18)
+ * and, when it says so, its +0x1e8 and +0xf8's +0x3c; then the flags' bit 5 (with bit 1 and
+ * without 5: set, C's vtable +0x98 with the tower's +0x178). Other flags: the recompiled original.
+ * MINA_NO_TOWER_REMAP=1: always the original. MINA_VERIFY_TOWER_REMAP=1: the original runs, the
+ * C+0x15c it wrote compared with the native's decision. */
+void f_721200_orig(Ctx *c);
+
+static int32_t remap_side(uint8_t *gm_, uint32_t O, float x)
+{
+    float v0 = x - ldf(lp(O + 16) + 220);
+    float v1 = (float)rt_ld32(GP(O + 2044)) * u2f(0xbfcccccdu);
+    v1 = v1 * 0.5f;
+    if (!pos_nz(v0))
+        v0 = u2f(f2u(v0) ^ 0x80000000u);
+    v0 = v0 + v1;
+    if (!pos_nz(v0))
+        return 1;
+    const float K = K_0_4;
+    /* the bands after the first 0.4: each takes up to its width (fmin(r / w, 1) * w) of what is left */
+    static const uint32_t band[6] = { 0x3ecccccdu, 0x4019999au, 0x3ecccccdu, 0x3f99999au, 0x3ecccccdu, 0x3ecccccdu };
+    float r = roundf(v0 / K) * K;
+    if (r <= K)
+        return 1;
+    float w = K;    /* the band being taken */
+    for (int i = 0; i < 6; i++) {
+        const float t = fmin_f32(r / w, 1.0f) * w;
+        r = roundf((r - t) / K) * K;
+        w = u2f(band[i]);
+        if (r <= w)
+            return 1;
+    }
+    return -1;
+}
+
+static const GuestFunc *remap_ic[2];
+static void remap_call(Ctx *c, uint64_t sp, uint64_t fn, int site)
+{
+    c->sp = sp;
+    RT_CALL_IC(c, fn, remap_ic[site]);
+}
+
+void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrollingInfoRK6ycVec3RjS6_(Ctx *c)
+{
+    static int on = -1, verify;
+    static uint32_t checked, bad, fast, all;
+    if (on < 0) {
+        verify = getenv("MINA_VERIFY_TOWER_REMAP") != NULL;
+        on = getenv("MINA_NO_TOWER_REMAP") == NULL;
+        rt_log("[tower] ApplyPositionRemapping: %s\n", !on ? "the original" : verify ? "native 0x20c case, verified" : "native 0x20c case");
+    }
+    GM_BEGIN;
+    const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1], F = (uint32_t)c->x[3];
+    const uint32_t fl = rt_ld32(GP(F));
+    const int common = on && (fl & 0x8) && !(fl & (0x1 | 0x10 | 0x40 | 0x80 | 0x100 | 0x800));
+    if (verify) {
+        all++;
+        if (common) {
+            const int32_t mine = remap_side(gm_, O, ldf(lp(C + 16) + 220));
+            f_721200_orig(c);
+            checked++;
+            const int32_t theirs = (int32_t)rt_ld32(GP(C + 348));
+            if (mine != theirs && ++bad <= 10)
+                rt_log("[verify] tower remap differs: tower %#x thing %#x flags %#x: %d / %d\n", O, C, fl, mine, theirs);
+        } else
+            f_721200_orig(c);
+        enum { N = 32 };
+        static uint32_t key[N], cnt[N];
+        for (int i = 0; i < N; i++)
+            if (cnt[i] == 0 || key[i] == fl) {
+                key[i] = fl;
+                cnt[i]++;
+                break;
+            }
+        if (all % 4096 == 0) {
+            rt_log("[verify] tower remap: %u calls, %u of the 0x20c case checked, %u differ\n", all, checked, bad);
+            for (int i = 0; i < N && cnt[i]; i++)
+                rt_log("[tower] remap flags %#x: %u calls\n", key[i], cnt[i]);
+        }
+        return;
+    }
+    if (!common) {
+        f_721200_orig(c);
+        return;
+    }
+    const uint64_t sp = c->sp - 0xc0;
+    const int32_t side = remap_side(gm_, O, ldf(lp(C + 16) + 220));
+    uint64_t x0, x1 = c->x[1];
+    rt_st32(GP(C + 348), (uint32_t)side);
+    x0 = rt_ld64(GP(C + 176));
+    if (x0) {
+        c->x[0] = x0;
+        c->x[1] = 0x9e39a155e35e877eull;
+        remap_call(c, sp, lp(lp(x0) + 24), 0);
+        x0 = c->x[0];
+        x1 = c->x[1];
+        const uint32_t a = lp(C + 176);
+        if ((uint32_t)x0 != 0 && a) {
+            rt_st32(GP(a + 488), (uint32_t)side);
+            rt_st32(GP(lp(a + 248) + 60), (uint32_t)side);
+        }
+    }
+    const uint32_t f2 = rt_ld32(GP(F));
+    if ((f2 & 0x22) == 2) {
+        rt_st32(GP(F), f2 | 0x20);
+        c->x[0] = C;
+        c->x[1] = rt_ld64(GP(O + 376));
+        remap_call(c, sp, lp(lp(C) + 152), 1);
+        x0 = c->x[0];
+        x1 = c->x[1];
+    }
+    c->x[0] = x0;
+    c->x[1] = x1;
+}
+
+/* ycPaletteTexture::Set(char const*) (0x1001b4914): the original, counted while MINA_VERIFY_TOWER
+ * traces TowerScrollingBg::Update's calls (game.c) */
+void f_1b4914_orig(Ctx *c);
+extern int g_tw_trace_on;
+extern uint32_t g_tw_pal_n;
+void nat__ZN16ycPaletteTexture3SetEPKc(Ctx *c)
+{
+    if (__builtin_expect(g_tw_trace_on, 0))
+        g_tw_pal_n++;
+    f_1b4914_orig(c);
+}
