@@ -4334,12 +4334,20 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
             us[orig] += now_us() - t0;
             return;
         }
-        const int k = stats ? shapes_stats(c) : 0;
+        extern int g_core_ic;
+        extern uint64_t g_shapes_ic[2][16], g_shapes_icn[2][16];
+        const int ic = g_core_ic > 0;
+        const int k = stats || ic ? shapes_stats(c) : 0;
+        const uint64_t i0 = ic ? v3k_icount() : 0;
         const int fast = shapes_fast(c);
         if (!fast)
             f_987cac_orig(c);
         else
             CALLS(6);
+        if (ic) {
+            g_shapes_ic[!fast][k] += v3k_icount() - i0;
+            g_shapes_icn[!fast][k]++;
+        }
         if (stats)
             shapes_stats_done(k, fast);
         return;
@@ -4819,9 +4827,47 @@ void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
     if ((checked & 0xfff) == 0)
         rt_log("[verify] CombatCore::Update: %u checked, %u differ\n", checked, bad);
 }
+/* MINA_CORE_IC=1: CombatCore::Update's instructions by part (v3k_icount, the icount Vita3K):
+ * 0 timers, 1 defense shapes, 2 UpdateCoreDefenseData, 3 attack shapes, 4 UpdateCoreAttackData,
+ * 5 UpdateDamageDesc; and UpdateShapes' own by case (native / the game's), see shapes_ic */
+int g_core_ic = -1;
+static uint64_t core_ic[8], core_icn[8];
+uint64_t g_shapes_ic[2][16], g_shapes_icn[2][16];
+#define CORE_IC(k) do { if (g_core_ic) { const uint64_t t_ = v3k_icount(); core_ic[k] += t_ - ic0; core_icn[k]++; ic0 = t_; } } while (0)
+static void core_ic_log(void)
+{
+    static uint32_t n;
+    if ((++n & 8191) != 0)
+        return;
+    static const char *const part[6] = { "timers", "defense shapes", "UpdateCoreDefenseData", "attack shapes",
+                                         "UpdateCoreAttackData", "UpdateDamageDesc" };
+    uint64_t tot = 0;
+    for (int k = 0; k < 6; k++)
+        tot += core_ic[k];
+    rt_log("[core-ic] 8192 CombatCore::Update: %llu instructions (%.0f a call)\n", (unsigned long long)tot, tot / 8192.0);
+    for (int k = 0; k < 6; k++)
+        rt_log("[core-ic]   %-22s %5.1f%%  %llu calls, %.0f instructions a call\n", part[k], tot ? 100.0 * core_ic[k] / tot : 0.0,
+               (unsigned long long)core_icn[k], core_icn[k] ? (double)core_ic[k] / core_icn[k] : 0.0);
+    static const char *const cls[10] = { "st8", "st10", "noA", "A!=60", "bd", "e254", "frame", "scale", "rot", "same" };
+    for (int k = 0; k < 10; k++)
+        if (g_shapes_icn[0][k] || g_shapes_icn[1][k])
+            rt_log("[core-ic]   UpdateShapes %-6s native %llu calls %.0f a call | the game's %llu calls %.0f a call (%.1f%% of the core's)\n",
+                   cls[k], (unsigned long long)g_shapes_icn[0][k],
+                   g_shapes_icn[0][k] ? (double)g_shapes_ic[0][k] / g_shapes_icn[0][k] : 0.0,
+                   (unsigned long long)g_shapes_icn[1][k],
+                   g_shapes_icn[1][k] ? (double)g_shapes_ic[1][k] / g_shapes_icn[1][k] : 0.0,
+                   tot ? 100.0 * g_shapes_ic[1][k] / tot : 0.0);
+    memset(core_ic, 0, sizeof core_ic);
+    memset(core_icn, 0, sizeof core_icn);
+    memset(g_shapes_ic, 0, sizeof g_shapes_ic);
+    memset(g_shapes_icn, 0, sizeof g_shapes_icn);
+}
 static void core_update(Ctx *c)
 {
     GM_BEGIN;
+    if (g_core_ic < 0)
+        g_core_ic = getenv("MINA_CORE_IC") != NULL && v3k_icount_on();
+    uint64_t ic0 = g_core_ic ? v3k_icount() : 0;
     const uint64_t O = c->x[0];
     const float dt = ldfp(c->x[1] + 8) * ldfp(lp(O + 0x10) + 0x68);
     stfp(O + 0x1e4, ldfp(O + 0x1e0));
@@ -4841,20 +4887,33 @@ static void core_update(Ctx *c)
         rt_st32(GP(O + 0x1c8), n - 1);
         i--;
     }
+    CORE_IC(0);
     const uint64_t D = lp(O + 0xd8);
     if (D && core_shape(c, gm_, O, 0xd8, 0xc0, 0xcc, dt)) {
+        CORE_IC(1);
         c->x[0] = O;
         f_982398(c);
-    }
+        CORE_IC(2);
+    } else
+        CORE_IC(1);
     const uint64_t A = lp(O + 0xd0);
-    if (!A)
+    if (!A) {
+        if (g_core_ic)
+            core_ic_log();
         return;
+    }
     if (core_shape(c, gm_, O, 0xd0, 0xb8, 0xc8, dt)) {
+        CORE_IC(3);
         c->x[0] = O;
         f_98245c(c);
-    }
+        CORE_IC(4);
+    } else
+        CORE_IC(3);
     c->x[0] = O;
     f_982588(c);
+    CORE_IC(5);
+    if (g_core_ic)
+        core_ic_log();
 }
 
 /* ---- ShipIntroBossArm::ApplySpline ------------------------------------------------------------
