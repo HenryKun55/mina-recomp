@@ -2816,6 +2816,16 @@ static void tex_upload(MTexture *t, uint32_t x, uint32_t y, uint32_t w, uint32_t
     gl_format(t->format, &f);
     GLenum target = tex_target(t);
     GLenum tt = target == GL_TEXTURE_CUBE_MAP ? (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + slice) : target;
+    t->chash_ok = 0;
+    if (!f.block_bytes && f.bpp && level == 0 && !x && !y && w == t->width && h == t->height && t->depth <= 1 &&
+        (uint64_t)w * h <= 4096) {
+        uint64_t hsh = 1469598103934665603ull ^ t->format ^ (uint64_t)w << 20 ^ (uint64_t)h << 40;
+        for (uint32_t row = 0; row < h; row++)
+            for (uint32_t k = 0; k < w * (uint32_t)f.bpp; k++)
+                hsh = (hsh ^ src[(size_t)row * bpr + k]) * 1099511628211ull;
+        t->chash = hsh;
+        t->chash_ok = 1;
+    }
     glBindTexture(target, t->gl);
     if (f.block_bytes) {
         GLsizei size = (GLsizei)(((w + 3) / 4) * ((h + 3) / 4) * (uint32_t)f.block_bytes);
@@ -3636,6 +3646,14 @@ void metal_present(uint64_t drawable)
                                "depth bias %u, texture %u (%u of them in a binding past the first), sampler %u\n", g_key_why[0] / frames,
                                g_key_why[1] / frames, g_key_why[2] / frames, g_key_why[3] / frames, g_key_why[4] / frames,
                                g_key_why[5] / frames, g_key_why[7] / frames, g_key_why[6] / frames);
+                    {
+                        extern uint32_t g_key_same[3];
+                        if (g_key_why[7])
+                            rt_log("[fps]   key breaks past the first binding: %u with the same bytes in every differing one, "
+                                   "%u with other bytes, %u not known (not uploaded whole)\n",
+                                   g_key_same[0] / frames, g_key_same[1] / frames, g_key_same[2] / frames);
+                        memset(g_key_same, 0, sizeof g_key_same);
+                    }
                     memset(g_key_why, 0, sizeof g_key_why);
                     extern uint32_t g_empty_passes[2];
                     rt_log("[fps]   empty passes: %u skipped, %u drawn (their clears) per frame\n",
