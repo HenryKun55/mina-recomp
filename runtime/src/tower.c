@@ -30,6 +30,29 @@ void f_721a4c_orig(Ctx *c);
 static inline int pos_nz(float f) { const uint32_t u = f2u(f); return (int32_t)u > 0 && u <= 0x7f800000u; }
 static inline int neg_nz(float f) { const uint32_t u = f2u(f); return u > 0x80000000u && u <= 0xff800000u; }
 static inline int is_zero(float f) { return (f2u(f) & 0x7fffffffu) == 0; }
+/* roundf (the arm64 FRINTA: to nearest, ties away from zero) on the bits, inline: newlib's roundf
+ * as a call was ~1/5 of GetPerspectiveSkewedPosAndAngle's instructions (up to 12 calls). The same
+ * steps as newlib's s_roundf.c; the result is roundf's by definition (exact) */
+static inline float round_away(float x)
+{
+    uint32_t w = f2u(x);
+    const int32_t e = (int32_t)((w >> 23) & 0xff) - 127;
+    if (e < 23) {
+        if (e < 0) {
+            w &= 0x80000000u;
+            if (e == -1)
+                w |= 127u << 23;
+        } else {
+            const uint32_t m = 0x007fffffu >> e;
+            if (!(w & m))
+                return x;
+            w += 0x00400000u >> e;
+            w &= ~m;
+        }
+        return u2f(w);
+    }
+    return e == 128 ? x + x : x;
+}
 
 #define K_0_4 u2f(0x3ecccccdu)
 #define K_1_6 u2f(0x3fcccccdu)
@@ -39,7 +62,9 @@ static inline int is_zero(float f) { return (f2u(f) & 0x7fffffffu) == 0; }
 
 enum { BAND_TABLE = 0x1d42668u };
 
-static void skew(Ctx *c)
+/* returns 1 when it went the whole way (the position, the angle and v0 set; *rr the turn), 0 when
+ * it stopped early (only the int and the bool, 0) */
+static int skew(Ctx *c, float *rr)
 {
     GM_BEGIN;
     const uint32_t O = (uint32_t)c->x[0], A = (uint32_t)c->x[1], P = (uint32_t)c->x[3];
@@ -73,7 +98,7 @@ static void skew(Ctx *c)
             if (turn < 0)
                 rt_st8(GP(OB), 1);
             v0 = v0 / K_0_4;
-            v0 = roundf(v0);
+            v0 = round_away(v0);
             v3 = v0 * K_0_4;
             v0 = v3 / v2;
             v4 = fmin_f32(v0, 1.0f);
@@ -129,7 +154,7 @@ static void skew(Ctx *c)
     float r;    /* v1: the turn */
     if ((uint32_t)b != 0) {
         v2 = v11 / K_0_4;
-        v2 = roundf(v2);
+        v2 = round_away(v2);
         v1 = v2 * K_0_4;
         v4 = v1 / K_1_6;
         v4 = fmin_f32(v4, 1.0f);
@@ -139,7 +164,7 @@ static void skew(Ctx *c)
         if (neg_nz(v2) || is_zero(v2))
             goto tail;
         v2 = v2 / K_0_4;
-        v2 = roundf(v2);
+        v2 = round_away(v2);
         v2 = v2 * K_0_4;
         v3 = fmin_f32(v2 / K_1_2, 1.0f);
         v4 = v3 * K_1_2;
@@ -148,7 +173,7 @@ static void skew(Ctx *c)
         if (neg_nz(v2) || is_zero(v2))
             goto tail;
         v2 = v2 / K_0_4;
-        v2 = roundf(v2);
+        v2 = round_away(v2);
         v2 = v2 * K_0_4;
     } else {
         v4 = fmin_f32(v11 / K_1_6, 1.0f);
@@ -182,9 +207,105 @@ tail:
     if (ANG)
         stf(ANG, r + ldf(ANG));
     c->v[0].f[0] = v0;
+    *rr = r;
+    if (neg_nz(v8))
+        rt_st32(GP(OI), 0u - rt_ld32(GP(OI)));
+    return 1;
 done:
     if (neg_nz(v8))
         rt_st32(GP(OI), 0u - rt_ld32(GP(OI)));
+    return 0;
+}
+
+/* ---- a memo of the skew -----------------------------------------------------------------------
+ * Its outputs are a function of what it reads: the tower and the anim (the pointers), the bool's
+ * word, the position's x and y, s0, the tower's (+16 -> +220), +2044, +2052, the anim's (+16 ->
+ * +228), whether there is an angle, and the band table (constant). The things wrapped round the
+ * tower that did not move (most of ApplyPositionRemapping's calls in the climb) ask the same again
+ * each fixed update. A hit writes what the run wrote, in its order: the bool, the int, the position
+ * (x, y), the angle (the turn added to its value now, as the run adds), v0's lane 0. Not when the
+ * outputs overlap the position or each other (then the order of the run's reads and writes would
+ * matter). Tables: the game thread's for the calls without an anim (ApplyPositionRemapping's, ~270
+ * a call of the set) and with one (the render position modifier's, more than 1000 a frame), and
+ * one of PostUpdate's worker (it runs the modifier too); one slot per hash of the key.
+ * MINA_NO_SKEW_MEMO=1: off. MINA_VERIFY_TOWER_SKEW checks it (the memo against the original). */
+enum { SK_REMAP = 2048, SK_ANIM = 2048, SK_WORKER = 256 };
+typedef struct {
+    uint32_t key[11];
+    uint32_t full, x, y, oi, turn;
+    uint8_t ob;
+} SkEnt;
+static SkEnt sk_remap[SK_REMAP], sk_anim[SK_ANIM], sk_worker[SK_WORKER];
+static uint32_t sk_calls[3], sk_hits[3];
+Ctx *par_worker_ctx(void);
+static inline int sk_apart(uint32_t a, uint32_t na, uint32_t b, uint32_t nb)
+{
+    return a - b >= nb && b - a >= na;
+}
+static void skew_memo(Ctx *c)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        on = getenv("MINA_NO_SKEW_MEMO") == NULL;
+        rt_log("[tower] the skew's memo: %s\n", on ? "on" : "off");
+    }
+    float rr = 0.0f;
+    if (!on) {
+        skew(c, &rr);
+        return;
+    }
+    GM_BEGIN;
+    const uint32_t O = (uint32_t)c->x[0], A = (uint32_t)c->x[1], P = (uint32_t)c->x[3];
+    const uint32_t ANG = (uint32_t)c->x[4], OI = (uint32_t)c->x[5], OB = (uint32_t)c->x[6];
+    if (!sk_apart(OI, 4, P, 8) || !sk_apart(OB, 1, P, 8) || !sk_apart(OB, 1, OI, 4) ||
+        (ANG && (!sk_apart(ANG, 4, P, 8) || !sk_apart(ANG, 4, OI, 4) || !sk_apart(ANG, 1, OB, 1)))) {
+        skew(c, &rr);
+        return;
+    }
+    uint32_t k[11];
+    k[0] = O;
+    k[1] = A;
+    k[2] = (uint32_t)c->x[2];
+    k[3] = rt_ld32(GP(P));
+    k[4] = rt_ld32(GP(P + 4));
+    k[5] = c->v[0].s[0];
+    k[6] = rt_ld32(GP(lp(O + 16) + 220));
+    k[7] = rt_ld32(GP(O + 2044));
+    k[8] = rt_ld32(GP(O + 2052));
+    k[9] = A ? rt_ld32(GP(lp(A + 16) + 228)) : 0;
+    k[10] = ANG != 0;
+    uint32_t h = 0x811c9dc5u;
+    for (int i = 0; i < 11; i++)
+        h = (h ^ k[i]) * 0x01000193u;
+    h ^= h >> 15;
+    const int kind = c == par_worker_ctx() ? 2 : A != 0;
+    SkEnt *e = kind == 2 ? &sk_worker[h & (SK_WORKER - 1)] : kind ? &sk_anim[h & (SK_ANIM - 1)] : &sk_remap[h & (SK_REMAP - 1)];
+    sk_calls[kind]++;
+    uint32_t d = 0;     /* (no memcmp: newlib's goes byte by byte) */
+    for (int i = 0; i < 11; i++)
+        d |= e->key[i] ^ k[i];
+    if (!d) {
+        sk_hits[kind]++;
+        rt_st8(GP(OB), e->ob);
+        rt_st32(GP(OI), e->oi);
+        if (e->full) {
+            rt_st32(GP(P), e->x);
+            rt_st32(GP(P + 4), e->y);
+            if (ANG)
+                stf(ANG, u2f(e->turn) + ldf(ANG));
+            c->v[0].s[0] = e->x;
+        }
+        return;
+    }
+    const int full = skew(c, &rr);
+    for (int i = 0; i < 11; i++)
+        e->key[i] = k[i];
+    e->full = (uint32_t)full;
+    e->x = full ? rt_ld32(GP(P)) : 0;
+    e->y = full ? rt_ld32(GP(P + 4)) : 0;
+    e->turn = f2u(rr);
+    e->oi = rt_ld32(GP(OI));
+    e->ob = rt_ld8(GP(OB));
 }
 
 int g_rm_on;
@@ -206,11 +327,12 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
             GM_BEGIN;
             const uint32_t P = (uint32_t)c->x[3], OI = (uint32_t)c->x[5], OB = (uint32_t)c->x[6];
             const uint32_t px = rt_ld32(GP(P)), py = rt_ld32(GP(P + 4)), pz = rt_ld32(GP(P + 8));
-            skew(c);
+            float rr;
+            skew(c, &rr);
             rm_ev('G', px, py, pz, rt_ld32(GP(OI)), rt_ld8(GP(OB)), (uint32_t)c->x[1] | ((uint32_t)c->x[2] & 1) << 31);
             return;
         }
-        skew(c);
+        skew_memo(c);
         return;
     }
     /* both, from the same memory: the position (x, y), the angle, the int, the bool */
@@ -223,7 +345,7 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
     for (int k = 0; k < 4; k++)
         memcpy(pre[k], GP(at[k]), n[k]);
     const Ctx in = *c;
-    skew(c);
+    skew_memo(c);
     for (int k = 0; k < 4; k++)
         memcpy(mine[k], GP(at[k]), n[k]);
     for (int k = 3; k >= 0; k--)
@@ -246,7 +368,8 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
                    *(int32_t *)mine[2], *(int32_t *)theirs[2], mine[3][0], theirs[3][0]);
     }
     if (ck % 4096 == 0)
-        rt_log("[verify] tower skew: %u checked, %u differ\n", ck, __atomic_load_n(&bad, __ATOMIC_RELAXED));
+        rt_log("[verify] tower skew: %u checked, %u differ (memo: %u of %u hits)\n", ck, __atomic_load_n(&bad, __ATOMIC_RELAXED),
+               sk_hits[0] + sk_hits[1] + sk_hits[2], sk_calls[0] + sk_calls[1] + sk_calls[2]);
 }
 
 /* ---- TowerScrollingBg::ApplyPositionRemapping(float, float, GameComponent*, TowerScrollingInfo*,
@@ -274,13 +397,13 @@ static int32_t remap_side(uint8_t *gm_, uint32_t O, float x)
     const float K = K_0_4;
     /* the bands after the first 0.4: each takes up to its width (fmin(r / w, 1) * w) of what is left */
     static const uint32_t band[6] = { 0x3ecccccdu, 0x4019999au, 0x3ecccccdu, 0x3f99999au, 0x3ecccccdu, 0x3ecccccdu };
-    float r = roundf(v0 / K) * K;
+    float r = round_away(v0 / K) * K;
     if (r <= K)
         return 1;
     float w = K;    /* the band being taken */
     for (int i = 0; i < 6; i++) {
         const float t = fmin_f32(r / w, 1.0f) * w;
-        r = roundf((r - t) / K) * K;
+        r = round_away((r - t) / K) * K;
         w = u2f(band[i]);
         if (r <= w)
             return 1;
@@ -335,6 +458,110 @@ static void rm_pos(uint8_t *gm_, const Ctx *c, float *xn, float *y2, float *z2)
     *xn = xw - (r2 + (!(pos_nz(r2) || is_zero(r2)) ? K_0_4 : 0.0f));
 }
 
+/* MINA_TOWER_STATS=1: per fixed update (every 120), the tower's remapping in calls and guest
+ * instructions (v3k_icount: the icount Vita3K; 0 elsewhere): UpdateApplyPositionRemapping, the
+ * whole-set ApplyPositionRemapping(ycVec3 const&, bool) with its shift, the per-thing calls by kind
+ * (bit 6: wrapped round the tower, moved or not; 0x20c; others), their RefreshWorldTransform and
+ * GetPerspectiveSkewedPosAndAngle, the Composite and UpdateBounds calls inside; Update's calls
+ * with nothing moved and the others (game.c) */
+int g_ts_on = -1;
+uint64_t g_ts[32];
+enum { TS_UAPR, TS_UAPR_I, TS_SET, TS_SET_I, TS_SHIFT0, TS_B6, TS_B6_MOVED, TS_B6_I, TS_RWT_I, TS_SKEW_I, TS_COMMON,
+       TS_COMMON_I, TS_OTHER, TS_OTHER_I, TS_COMP, TS_BOUNDS, TS_UPD_HIT, TS_UPD_HIT_I, TS_UPD_MISS, TS_UPD_MISS_I, TS_N };
+static inline int ts_on(void)
+{
+    if (g_ts_on < 0)
+        g_ts_on = getenv("MINA_TOWER_STATS") != NULL;
+    return g_ts_on;
+}
+/* the components' RecalcWorldTransform under the tower's RefreshWorldTransform, and the "others"
+ * flags, by function / flags: calls and instructions */
+typedef struct { uint32_t k; uint32_t n; uint64_t ins; } TsK;
+static TsK ts_comp[32], ts_fl[32];
+static void ts_k(TsK *t, uint32_t k, uint64_t ins)
+{
+    for (int i = 0; i < 32; i++)
+        if (t[i].k == k || !t[i].n) {
+            t[i].k = k;
+            t[i].n++;
+            t[i].ins += ins;
+            return;
+        }
+}
+void ts_comp_note(uint32_t fn, uint64_t ins)
+{
+    ts_k(ts_comp, fn, ins);
+}
+extern int g_ts_rwt;
+static void ts_report(void)
+{
+    extern uint32_t g_fixed_updates;
+    static uint32_t last_fu, total_fu;
+    const uint32_t fu = g_fixed_updates;
+    total_fu += fu >= last_fu ? fu - last_fu : fu;
+    last_fu = fu;
+    if (total_fu < 60)
+        return;
+    const double n = total_fu;
+    rt_log("[tower] per fixed update (%u): UpdateApplyPositionRemapping %.2f calls %.0f instructions; whole set %.2f calls (%.2f with no shift) %.0f instr.;"
+           " bit 6 %.1f calls (%.1f moved) %.0f instr. (RefreshWorldTransform %.0f, skew %.0f); 0x20c %.1f %.0f instr.; others %.1f %.0f instr.;"
+           " Composite %.1f, UpdateBounds %.1f; Update: nothing moved %.2f (%.0f instr.), moved %.2f (%.0f instr.)\n",
+           total_fu, g_ts[TS_UAPR] / n, g_ts[TS_UAPR_I] / n, g_ts[TS_SET] / n, g_ts[TS_SHIFT0] / n, g_ts[TS_SET_I] / n,
+           g_ts[TS_B6] / n, g_ts[TS_B6_MOVED] / n, g_ts[TS_B6_I] / n, g_ts[TS_RWT_I] / n, g_ts[TS_SKEW_I] / n, g_ts[TS_COMMON] / n,
+           g_ts[TS_COMMON_I] / n, g_ts[TS_OTHER] / n, g_ts[TS_OTHER_I] / n, g_ts[TS_COMP] / n, g_ts[TS_BOUNDS] / n,
+           g_ts[TS_UPD_HIT] / n, g_ts[TS_UPD_HIT_I] / n, g_ts[TS_UPD_MISS] / n, g_ts[TS_UPD_MISS_I] / n);
+    rt_log("[tower]   Update: %.1f UpdateRenderFrame calls (%.0f instructions), %.1f palette sets (%.0f instructions); bit 6: position %.0f "
+           "instructions, IsA %.1f calls %.0f instructions\n", g_ts[20] / n, g_ts[23] / n, g_ts[21] / n, g_ts[22] / n, g_ts[24] / n,
+           g_ts[26] / n, g_ts[25] / n);
+    if (g_ts[27] + g_ts[28])
+        rt_log("[tower]   Update's calls where something moved: the game's %.2f (%.0f instructions of its own a call), native %.2f (%.0f)\n",
+               g_ts[27] / n, g_ts[27] ? (double)g_ts[29] / g_ts[27] : 0.0, g_ts[28] / n, g_ts[28] ? (double)g_ts[30] / g_ts[28] : 0.0);
+    { extern uint32_t tf_double; rt_log("[tower]   anims given a new frame twice in a row in one Update (the frame search, then the quarter): %.1f\n", tf_double / n); tf_double = 0; }
+    rt_log("[tower]   skew memo (all calls since the start): remap %u of %u hits, anims %u of %u, worker %u of %u\n", sk_hits[0], sk_calls[0],
+           sk_hits[1], sk_calls[1], sk_hits[2], sk_calls[2]);
+    for (int i = 0; i < 32 && ts_comp[i].n; i++)
+        rt_log("[tower]   component RecalcWorldTransform 0x1%08x: %.1f calls, %.0f instructions\n", ts_comp[i].k - 0x1000000u,
+               ts_comp[i].n / n, ts_comp[i].ins / n);
+    for (int i = 0; i < 32 && ts_fl[i].n; i++)
+        rt_log("[tower]   other flags %#x: %.1f calls, %.0f instructions\n", ts_fl[i].k, ts_fl[i].n / n, ts_fl[i].ins / n);
+    memset(ts_comp, 0, sizeof ts_comp);
+    memset(ts_fl, 0, sizeof ts_fl);
+    memset(g_ts, 0, sizeof g_ts);
+    total_fu = 0;
+}
+void f_71fab4_orig(Ctx *c);
+void nat__ZN16TowerScrollingBg28UpdateApplyPositionRemappingEP20ycUpdateQueueContext(Ctx *c)
+{
+    if (!ts_on()) {
+        f_71fab4_orig(c);
+        return;
+    }
+    ts_report();
+    const uint64_t i0 = v3k_icount();
+    f_71fab4_orig(c);
+    g_ts[TS_UAPR]++;
+    g_ts[TS_UAPR_I] += v3k_icount() - i0;
+}
+void f_720d98_orig(Ctx *c);
+void nat__ZN16TowerScrollingBg22ApplyPositionRemappingERK6ycVec3b(Ctx *c)
+{
+    if (!ts_on()) {
+        f_720d98_orig(c);
+        return;
+    }
+    GM_BEGIN;
+    extern uint32_t g_composites, g_bounds;
+    const uint32_t c0 = g_composites, b0 = g_bounds;
+    const uint32_t V = (uint32_t)c->x[1];
+    if (!f2u(ldf(V)) && !f2u(ldf(V + 4)) && !f2u(ldf(V + 8)))
+        g_ts[TS_SHIFT0]++;
+    const uint64_t i0 = v3k_icount();
+    f_720d98_orig(c);
+    g_ts[TS_SET]++;
+    g_ts[TS_SET_I] += v3k_icount() - i0;
+    g_ts[TS_COMP] += g_composites - c0;
+    g_ts[TS_BOUNDS] += g_bounds - b0;
+}
 static void remap_b6(Ctx *c)
 {
     GM_BEGIN;
@@ -342,7 +569,10 @@ static void remap_b6(Ctx *c)
     const uint64_t sp = c->sp - 0xc0;
     const uint32_t T = lp(C + 16);
     float xn, y2, z2;
+    const uint64_t ip = g_ts_on > 0 ? v3k_icount() : 0;
     rm_pos(gm_, c, &xn, &y2, &z2);
+    if (g_ts_on > 0)
+        g_ts[24] += v3k_icount() - ip;
     uint64_t r0 = c->x[0], r1 = c->x[1];
     if (!(ldf(T + 220) == xn)) {
         stf(T + 160, y2);
@@ -352,7 +582,15 @@ static void remap_b6(Ctx *c)
         c->x[1] = C;
         c->sp = sp;
         g_rwt_tag = "TowerScrollingBg::ApplyPositionRemapping (native)";
+        const uint64_t i0 = g_ts_on > 0 ? v3k_icount() : 0;
+        if (g_ts_on > 0)
+            g_ts_rwt = 1;
         f_1cb43c(c);
+        g_ts_rwt = 0;
+        if (g_ts_on > 0) {
+            g_ts[TS_B6_MOVED]++;
+            g_ts[TS_RWT_I] += v3k_icount() - i0;
+        }
         g_rwt_tag = NULL;
         r0 = c->x[0];
         r1 = c->x[1];
@@ -371,7 +609,10 @@ static void remap_b6(Ctx *c)
     c->x[6] = sp + 27;
     c->v[0] = (V128){ 0 };
     c->sp = sp;
+    const uint64_t i1 = g_ts_on > 0 ? v3k_icount() : 0;
     f_721a4c(c);
+    if (g_ts_on > 0)
+        g_ts[TS_SKEW_I] += v3k_icount() - i1;
     r0 = c->x[0];
     r1 = c->x[1];
     uint32_t fl = rt_ld32(GP(F));
@@ -383,7 +624,12 @@ static void remap_b6(Ctx *c)
         if (a) {
             c->x[0] = a;
             c->x[1] = 0x9e39a155e35e877eull;
+            const uint64_t ia = g_ts_on > 0 ? v3k_icount() : 0;
             rm_call(c, sp, lp(lp(a) + 24), 0, &r0, &r1);
+            if (g_ts_on > 0) {
+                g_ts[25] += v3k_icount() - ia;
+                g_ts[26]++;
+            }
             const uint32_t a2 = lp(C + 176);
             if ((uint32_t)r0 != 0 && a2) {
                 rt_st32(GP(a2 + 488), (uint32_t)side);
@@ -667,12 +913,22 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
         }
         return;
     }
+    const uint64_t ti = g_ts_on > 0 ? v3k_icount() : 0;
     if (b6) {
         remap_b6(c);
+        if (g_ts_on > 0) {
+            g_ts[TS_B6]++;
+            g_ts[TS_B6_I] += v3k_icount() - ti;
+        }
         return;
     }
     if (!common) {
         f_721200_orig(c);
+        if (g_ts_on > 0) {
+            g_ts[TS_OTHER]++;
+            g_ts[TS_OTHER_I] += v3k_icount() - ti;
+            ts_k(ts_fl, fl, v3k_icount() - ti);
+        }
         return;
     }
     const uint64_t sp = c->sp - 0xc0;
@@ -703,6 +959,10 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
     }
     c->x[0] = x0;
     c->x[1] = x1;
+    if (g_ts_on > 0) {
+        g_ts[TS_COMMON]++;
+        g_ts[TS_COMMON_I] += v3k_icount() - ti;
+    }
 }
 
 /* ycPaletteTexture::Set(char const*) (0x1001b4914): the original, counted while MINA_VERIFY_TOWER
@@ -710,11 +970,23 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
 void f_1b4914_orig(Ctx *c);
 extern int g_tw_trace_on;
 extern uint32_t g_tw_pal_n;
+extern int g_tw_stub, g_tw_rec;
+void tw_stub_ev(uint32_t k, uint32_t a, uint32_t b, uint32_t c3, uint32_t d, uint32_t e);
 void nat__ZN16ycPaletteTexture3SetEPKc(Ctx *c)
 {
+    if (__builtin_expect(g_tw_stub | g_tw_rec, 0)) {
+        tw_stub_ev('S', (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)(c->x[0] >> 32), (uint32_t)(c->x[1] >> 32), 0);
+        if (g_tw_stub)
+            return;
+    }
     if (__builtin_expect(g_tw_trace_on, 0))
         g_tw_pal_n++;
+    extern int g_ts_on;
+    extern uint64_t g_ts[32];
+    const uint64_t i0 = g_ts_on > 0 && g_tw_trace_on ? v3k_icount() : 0;
     f_1b4914_orig(c);
+    if (g_ts_on > 0 && g_tw_trace_on)
+        g_ts[22] += v3k_icount() - i0;
 }
 
 /* ycPaletteComponent::Set / SetDefault (0x1001b2c80 / 0x1001b2c38): the originals, recorded while
