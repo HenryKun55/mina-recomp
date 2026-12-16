@@ -824,16 +824,25 @@ static uint32_t objc_new_object_(Class *k)
         o->host = malloc(hs);
         memset(o->host, 0, hz && hz < hs ? hz : hs);
     }
+    /* the table's entry and a tagged object's range in one hold of objc_lock (two before: both
+     * are only written under it, back to back; objc_obj_tagged reads the range without it, as
+     * before). MINA_LK_AB bit 64: two holds */
+    LK_CNT(4);
     pthread_mutex_lock(&objc_lock);
     map_put(&objects, a, o);
-    pthread_mutex_unlock(&objc_lock);
-    if (tagged) {
+    if (tagged && (g_lk_old & 64)) {
+        pthread_mutex_unlock(&objc_lock);
+        LK_CNT(4);
         pthread_mutex_lock(&objc_lock);
+    }
+    if (tagged) {
         if (a < g_obj_lo)
             g_obj_lo = a;
         if (a > g_obj_hi)
             g_obj_hi = a;
-        pthread_mutex_unlock(&objc_lock);
+    }
+    pthread_mutex_unlock(&objc_lock);
+    if (tagged) {
         uint64_t p = (uint64_t)(uintptr_t)o;
         memcpy(G(a + 8), &p, 8);
         rt_st32(G(a + 16), obj_tag(a, o));
