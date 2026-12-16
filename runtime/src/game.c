@@ -10,6 +10,7 @@
 
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
+#include <psp2/io/stat.h>
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
 #else
 #include <time.h>
@@ -819,8 +820,36 @@ static void rate_frame(uint64_t update_us)
     sum_us = max_us = 0;
 }
 
+/* MINA_FREEZE=1 (a test: images compared with MINA_GXD_AB's MINA_GXD_TAG): while ux0:data/mina/freeze.txt is there (looked for
+ * every 30 updates), the game's time stands still: no fixed updates and Game::Update with dt 0, so
+ * each frame draws the same picture */
+volatile int g_frozen;
+static int freeze_poll(void)
+{
+    static int on = -1;
+    static uint32_t n;
+    if (on < 0)
+        on = getenv("MINA_FREEZE") != NULL;
+    if (!on)
+        return 0;
+    if (n++ % 30 == 0) {
+#if defined(__vita__)
+        SceIoStat st;
+        const int f = sceIoGetstat("ux0:data/mina/freeze.txt", &st) >= 0;
+#else
+        const int f = 0;
+#endif
+        if (f != g_frozen)
+            rt_log("[freeze] the game's time %s\n", f ? "stands still" : "runs again");
+        g_frozen = f;
+    }
+    return g_frozen;
+}
+
 void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 {
+    if (g_frozen)
+        return;
     Spk spk;
     const int spk_ = spk_on();
     if (spk_)
@@ -876,6 +905,8 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 void f_9a0638_orig(Ctx *c);
 void nat__ZN4Game6UpdateEf(Ctx *c)
 {
+    if (freeze_poll())
+        c->v[0].f[0] = 0.0f;                    /* dt */
     gt_frame(c);
     GtMark gm;
     gt_in(c, &gm);

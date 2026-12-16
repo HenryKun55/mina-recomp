@@ -169,9 +169,29 @@ if(VITA)
     message(WARNING "deps/vitaGL/libvitaGL.a not found: linking the SDK's vitaGL (run tools/build_vitagl.sh)")
   endif()
   set(MINA_VITAGL_LIB "${MINA_VITAGL_DEFAULT}" CACHE STRING "vitaGL library to link (name or path)")
+  # MINA_GXD (runtime/src/gxd.c): vitaGL's sceGxm setters that repeat what the context holds left
+  # out; its archive linked with those references renamed to gxd_* (runtime/gxd.syms)
+  option(MINA_GXD "vitaGL's redundant sceGxm setters left out (runtime/src/gxd.c)" ON)
+  if(MINA_GXD AND EXISTS "${MINA_VITAGL_LIB}")
+    set(GXD_LIB ${CMAKE_BINARY_DIR}/libvitaGL-gxd.a)
+    add_custom_command(OUTPUT ${GXD_LIB}
+      COMMAND ${CMAKE_OBJCOPY} --redefine-syms=${CMAKE_SOURCE_DIR}/runtime/gxd.syms
+              ${MINA_VITAGL_LIB} ${GXD_LIB}
+      DEPENDS ${MINA_VITAGL_LIB} ${CMAKE_SOURCE_DIR}/runtime/gxd.syms)
+    add_custom_target(vitagl_gxd DEPENDS ${GXD_LIB})
+    add_dependencies(mina vitagl_gxd)
+    set(MINA_VITAGL_LINK ${GXD_LIB})
+    target_compile_definitions(mina PRIVATE MINA_GXD=1)
+    # our own uploads change what a texture holds: what gxd.c remembers of textures forgotten
+    target_link_options(mina PRIVATE -Wl,--wrap=glTexSubImage2D
+      -Wl,--wrap=glTexImage2D -Wl,--wrap=glCompressedTexImage2D -Wl,--wrap=glGenerateMipmap
+      -Wl,--wrap=glDeleteTextures)
+  else()
+    set(MINA_VITAGL_LINK ${MINA_VITAGL_LIB})
+  endif()
   target_include_directories(mina PRIVATE "$ENV{VITASDK}/arm-vita-eabi/include/SDL2")
   target_link_libraries(mina PRIVATE
-    SDL2 ${MINA_VITAGL_LIB} vitashark SceShaccCgExt mathneon taihen_stub
+    SDL2 ${MINA_VITAGL_LINK} vitashark SceShaccCgExt mathneon taihen_stub
     SceShaccCg_stub SceKernelDmacMgr_stub SceCtrl_stub SceTouch_stub SceHid_stub SceMotion_stub
     SceAudio_stub SceAudioIn_stub SceDisplay_stub SceGxm_stub SceCommonDialog_stub SceSysmodule_stub
     ScePower_stub SceAppMgr_stub SceAppUtil_stub SceIme_stub SceLibKernel_stub SceProcessmgr_stub
