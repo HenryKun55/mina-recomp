@@ -9,7 +9,7 @@
  *
  * MINA_VORBIS=0: the game's code for both. MINA_VERIFY_VORBIS=1: both run, the native first, the
  * state restored, then the game's (whose result stays); compared: the return value and the
- * bitstream state (decode_packed_entry_number), the return value, the vorbis_block, every
+ * bitstream state (decode_packed_entry_number), the vorbis_block, every
  * channel's n PCM floats and the block's local store used by the call (mapping0_inverse). */
 #include "runtime.h"
 
@@ -33,6 +33,46 @@ static int vorbis_mode(void)           /* 0: the game's, 1: native, 2: native an
                mode == 0 ? "the game's" : mode == 1 ? "native" : "native, checked");
     }
     return mode;
+}
+
+/* MINA_VORBIS_AB=1: the calls alternate between the game's code and the native, and each side's
+ * guest instructions are summed (our Vita3K fork, Vita3K-icount.app: sceKernelGetThreadCpuAffinityMask
+ * answers the UID 0x56334B21 with the calling thread's executed instructions, as v3k_icount in
+ * e5b5c7b; 0 elsewhere, and no count is asked for unless the probe answers) */
+#if defined(__vita__)
+extern uint64_t vb_affinity_call(int32_t uid, uint32_t arg) __asm__("sceKernelGetThreadCpuAffinityMask");
+static uint64_t vb_icount(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = (uint32_t)vb_affinity_call(0x56334B21, 0x50524F42) == 0x56334B21u;
+    return on ? vb_affinity_call(0x56334B21, 0) : 0;
+}
+#else
+static uint64_t vb_icount(void) { return 0; }
+#endif
+static int vorbis_ab(void)
+{
+    static int ab = -1;
+    if (ab < 0)
+        ab = getenv("MINA_VORBIS_AB") && atoi(getenv("MINA_VORBIS_AB"));
+    return ab;
+}
+typedef struct { uint64_t ins[2], calls[2], turn; } AB;
+static AB ab_dpen, ab_m0;
+/* side 0 the game's, 1 the native; the sums are only touched with atomics (several decoder threads) */
+static int ab_side(AB *a) { return (int)(__atomic_fetch_add(&a->turn, 1, __ATOMIC_RELAXED) & 1); }
+static void ab_add(AB *a, const char *name, int side, uint64_t ins, uint32_t every)
+{
+    __atomic_add_fetch(&a->ins[side], ins, __ATOMIC_RELAXED);
+    const uint64_t n = __atomic_add_fetch(&a->calls[side], 1, __ATOMIC_RELAXED);
+    if (side == 1 && n % every == 0) {
+        const uint64_t g = __atomic_load_n(&a->ins[0], __ATOMIC_RELAXED), gc = __atomic_load_n(&a->calls[0], __ATOMIC_RELAXED);
+        const uint64_t m = __atomic_load_n(&a->ins[1], __ATOMIC_RELAXED);
+        rt_log("[vorbis-ab] %s: the game's %llu instructions / %llu calls (%.1f a call), native %llu / %llu (%.1f a call)\n",
+               name, (unsigned long long)g, (unsigned long long)gc, gc ? (double)g / gc : 0.0,
+               (unsigned long long)m, (unsigned long long)n, (double)m / n);
+    }
 }
 
 static inline uint64_t ld64(uint64_t a) { return rt_ld64((const uint8_t *)G(a)); }
@@ -144,6 +184,16 @@ static uint32_t dpen_checked, dpen_differ;
 void nat_decode_packed_entry_number(Ctx *c)
 {
     const int mode = vorbis_mode();
+    if (mode == 1 && vorbis_ab()) {
+        const int side = ab_side(&ab_dpen);
+        const uint64_t i0 = vb_icount();
+        if (side)
+            RET(dpen_native(A0, A1));
+        else
+            f_8c24c_orig(c);
+        ab_add(&ab_dpen, "decode_packed_entry_number", side, vb_icount() - i0, 1u << 20);
+        return;
+    }
     if (mode == 1) {
         RET(dpen_native(A0, A1));
         return;
@@ -593,6 +643,18 @@ static uint32_t m0_checked, m0_differ, m0_skipped;
 void nat_mapping0_inverse(Ctx *c)
 {
     const int mode = vorbis_mode();
+    if (mode == 1 && vorbis_ab()) {
+        /* the floor and residue it calls are the game's either way (their decode_packed_entry_number
+         * calls alternate on their own) */
+        const int side = ab_side(&ab_m0);
+        const uint64_t i0 = vb_icount();
+        if (side)
+            m0_native(c);
+        else
+            f_8e6b0_orig(c);
+        ab_add(&ab_m0, "mapping0_inverse", side, vb_icount() - i0, 1024);
+        return;
+    }
     if (mode == 1) {
         m0_native(c);
         return;
@@ -645,13 +707,14 @@ void nat_mapping0_inverse(Ctx *c)
         /* the local store grew (a new chunk malloc'ed): its addresses differ between the runs */
         __atomic_add_fetch(&m0_skipped, 1, __ATOMIC_RELAXED);
     } else {
-        /* where: 1 the return value, 2 the vorbis_block (byte at), 3 a channel's PCM (float at),
+        /* where: 2 the vorbis_block (byte at), 3 a channel's PCM (float at),
          * 4 the local store (byte at) */
         int bad = 0, badch = -1;
         long at = -1;
         const uint8_t *vg = (const uint8_t *)G(vb);
-        if (rn != c->x[0])
-            bad = 1;
+        /* no return value compared: the game's code leaves a pointer in x0 (clang knew it
+         * returns 0 and dropped it), and its only caller (_fetch_and_process_packet's bl at
+         * 0x10009e880) overwrites x0 before reading it */
         for (int k = 0; k < VB_SIZE && !bad; k++)
             if (vbn[k] != vg[k])
                 bad = 2, at = k;
