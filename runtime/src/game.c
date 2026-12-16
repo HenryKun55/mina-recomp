@@ -8986,13 +8986,354 @@ static void pu_flush(Ctx *c, uint64_t F)
                    par_by_worker);
     }
 }
+/* MINA_UQ_ICOUNT=1 (Vita3K-icount.app): ycUpdateQueue::Update's own work in guest instructions
+ * (v3k_icount), item by item, with the fast paths on. Each queue run is cut into segments between
+ * counter reads: the queue's setup, each item's part before its callback and after it (by the
+ * item's kind), the transforms waiting for two cores (pu_flush), the removals and the end; one
+ * read's own instructions (measured at the start: the least of back-to-back reads) taken off each
+ * segment. Callbacks counted apart, nested queues inside them. Reported every 100 frames, by fixed
+ * update. */
+enum { UQI_SKIP, UQI_PU_NOOP, UQI_PU_DEFER, UQI_PU_CALL, UQI_GA_UPD, UQI_CC_UPD, UQI_IC, UQI_SETUP,
+       UQI_FLUSH, UQI_TAIL, UQI_N };
+static const char *const uqi_name[UQI_N] = { "removed (skipped)", "PostUpdate, nothing to do", "PostUpdate, to two cores",
+                                             "PostUpdate, called", "GameAnim::Update", "CombatCore::Update",
+                                             "other (call cache)", "queue setup", "pu_flush", "removals + end" };
+static int uqi_on = -1;
+static uint64_t uqi_k, uqi_seg[UQI_N], uqi_n[UQI_N], uqi_cb[UQI_N], uqi_runs, uqi_pages, uqi_icmiss;
+static uint32_t uqi_frame0, uqi_fixed0;
+static void uqi_init(void)
+{
+    uqi_on = getenv("MINA_UQ_ICOUNT") && v3k_icount_on();
+    if (!uqi_on)
+        return;
+    uint64_t k = ~0ull;
+    for (int i = 0; i < 64; i++) {
+        const uint64_t a = v3k_icount(), b = v3k_icount();
+        if (b - a < k)
+            k = b - a;
+    }
+    uqi_k = k;
+    rt_log("[uqi] ycUpdateQueue::Update in guest instructions; one counter read: %llu instructions\n",
+           (unsigned long long)k);
+}
+static void uqi_report(void)
+{
+    const uint32_t fx = g_fixed_mono - uqi_fixed0;
+    if (!fx)
+        return;
+    uint64_t items = 0, own = 0;
+    for (int i = 0; i < UQI_N; i++) {
+        own += uqi_seg[i];
+        if (i <= UQI_IC)
+            items += uqi_n[i];
+    }
+    rt_log("[uqi] %u fixed updates: %.1f queue runs, %.1f pages, %.1f items, the queue's own %.0f instructions a fixed update (%.1f an item); call cache misses %.1f\n",
+           fx, (double)uqi_runs / fx, (double)uqi_pages / fx, (double)items / fx, (double)own / fx,
+           items ? (double)own / items : 0.0, (double)uqi_icmiss / fx);
+    for (int i = 0; i < UQI_N; i++)
+        if (uqi_n[i] || uqi_seg[i])
+            rt_log("[uqi]   %-26s %7.1f a fixed update, own %8.0f instr (%.1f each)%s%.0f%s\n", uqi_name[i],
+                   (double)uqi_n[i] / fx, (double)uqi_seg[i] / fx, uqi_n[i] ? (double)uqi_seg[i] / uqi_n[i] : 0.0,
+                   uqi_cb[i] ? ", callbacks " : "", uqi_cb[i] ? (double)uqi_cb[i] / fx : 0.0, uqi_cb[i] ? " instr" : "");
+    memset(uqi_seg, 0, sizeof uqi_seg);
+    memset(uqi_n, 0, sizeof uqi_n);
+    memset(uqi_cb, 0, sizeof uqi_cb);
+    uqi_runs = uqi_pages = uqi_icmiss = 0;
+    uqi_fixed0 = g_fixed_mono;
+    uqi_frame0 = g_frames_mono;
+}
+/* a segment ends: its instructions to kind k */
+#define UQI_MARK(k)                                         \
+    do {                                                    \
+        if (iq) {                                           \
+            const uint64_t n_ = v3k_icount();               \
+            uqi_seg[k] += n_ - ilast - uqi_k;               \
+            ilast = n_;                                     \
+        }                                                   \
+    } while (0)
+#define UQI_CB(k)                                           \
+    do {                                                    \
+        if (iq) {                                           \
+            const uint64_t n_ = v3k_icount();               \
+            uqi_cb[k] += n_ - ilast - uqi_k;                \
+            ilast = n_;                                     \
+        }                                                   \
+    } while (0)
+#define UQI_SET(k)                                          \
+    do {                                                    \
+        if (iq) {                                           \
+            icat = (k);                                     \
+            uqi_n[icat]++;                                  \
+        }                                                   \
+    } while (0)
+/* ---- ycUpdateQueue::Update's loop, leaner (the fast paths on, no MINA_UQ_STATS or timed
+ * breakdown): the item read once as six words, its target found with 32-bit compares, a
+ * PostUpdate with nothing to do left before the registers are set (nothing is called: x0/x1/x8
+ * are the caller's scratch registers), the prefetch tables written only with the prefetch on, the
+ * items counted once a run (MINA_CALLS), and no breakdown reads in the loop. The same callbacks in
+ * the same order with the same x0, x1, x8 and sp; the same transforms put off and done at the same
+ * points (pu_flush). MINA_UQ_OLD=1: the loop before. MINA_VERIFY_UQ_SEQ=1: at each item, what the
+ * loop before would do from the same state (skip, nothing to do, put off, call; a pu_flush first;
+ * the target and its registers) worked out first and compared with what this loop does. */
+static int uq_old = -1, uq_vseq;
+enum { UQA_SKIP, UQA_NOOP, UQA_DEFER, UQA_CALL };
+typedef struct {
+    int act, flush;
+    uint64_t fn, x0, x1;
+} UqRef;
+static uint64_t uqv_checked, uqv_bad, uqv_calls, uqv_noop, uqv_defer, uqv_skip, uqv_flush;
+/* the loop before, its decision for the item at `it` (reads only) */
+static void uq_ref(uint8_t *gm_, uint64_t Q, uint64_t it, UqRef *r)
+{
+    memset(r, 0, sizeof *r);
+    if (L64(it + 0x18)) {
+        r->act = UQA_SKIP;
+        return;
+    }
+    const uint64_t obj = L64(it), mp = L64(it + 8), adj = L64(it + 0x10);
+    const uint64_t x0 = obj + (uint64_t)((int64_t)adj >> 1);
+    const uint64_t fn = (adj & 1) ? L64(L64(x0) + (uint32_t)mp) : mp;
+    r->fn = fn;
+    r->x0 = x0;
+    r->x1 = L64(Q + 0x38);
+    if (pu_n && fn != 0x19a7b04ull)
+        r->flush = 1;
+    r->act = UQA_CALL;
+    if (fn == 0x19a7b04ull) {
+        const uint32_t af = rt_ld32(GP(x0 + 0x1e4));
+        if (gameanim_uq_off != 0 || (af & 0x0c000030u) != 0) {
+            if (pu_par > 0 && gameanim_uq_off == 0 && pu_eligible(gm_, x0, af)) {
+                r->act = UQA_DEFER;
+                r->flush = pu_n + 1 == PU_MAX ? 2 : 0;
+            } else if (pu_n)
+                r->flush = 1;
+        } else
+            r->act = UQA_NOOP;
+    }
+}
+static void uq_check(const UqRef *r, int act, int flush, const Ctx *c, uint64_t F)
+{
+    uqv_checked++;
+    switch (act) {
+    case UQA_SKIP: uqv_skip++; break;
+    case UQA_NOOP: uqv_noop++; break;
+    case UQA_DEFER: uqv_defer++; break;
+    default: uqv_calls++; break;
+    }
+    if (flush)
+        uqv_flush++;
+    int bad = r->act != act || r->flush != flush;
+    if (!bad && act == UQA_CALL)
+        bad = c->x[0] != r->x0 || c->x[1] != r->x1 || c->x[8] != r->fn || c->sp != F;
+    if (bad && uqv_bad++ < 10)
+        rt_log("[verify] ycUpdateQueue::Update's loop differs: act %d/%d flush %d/%d fn %#llx/%#llx x0 %#llx/%#llx x1 %#llx/%#llx\n",
+               act, r->act, flush, r->flush, (unsigned long long)c->x[8], (unsigned long long)r->fn,
+               (unsigned long long)c->x[0], (unsigned long long)r->x0, (unsigned long long)c->x[1],
+               (unsigned long long)r->x1);
+    if ((uqv_checked & 0x3ffff) == 0)
+        rt_log("[verify] ycUpdateQueue::Update's loop: %llu items checked (%llu calls, %llu nothing to do, %llu put off, %llu removed, %llu pu_flush first), %llu differ\n",
+               (unsigned long long)uqv_checked, (unsigned long long)uqv_calls, (unsigned long long)uqv_noop,
+               (unsigned long long)uqv_defer, (unsigned long long)uqv_skip, (unsigned long long)uqv_flush,
+               (unsigned long long)uqv_bad);
+}
 static void uq_update(Ctx *c);
+/* MINA_UQ_AB=1 (Vita3K-icount.app): the loop before and the lean one by turns of a frame (picked
+ * by a hash of its number), each queue run's loop in guest instructions with its callbacks and the
+ * transforms put off (pu_flush) taken off: each call between two counter reads, the same code
+ * around the calls in both loops (a flag tested at each call). The loops' own instructions an
+ * item for each, logged every 1000 frames. */
+static int uq_ab = -1, uqx_on;
+static uint64_t uqx_cb, uqx_calls;             /* the run under way: its calls' instructions, calls */
+static uint64_t uqx_own[2], uqx_items[2], uqx_ncalls[2], uqx_runs[2], uqx_k;
+static uint32_t uqx_frame = ~0u, uqx_frame0;
+#define CBX(x)                                                    \
+    do {                                                          \
+        if (uqx_on) {                                             \
+            const uint64_t a_ = v3k_icount();                     \
+            x;                                                    \
+            uqx_cb += v3k_icount() - a_;                          \
+            uqx_calls++;                                          \
+        } else                                                    \
+            x;                                                    \
+    } while (0)
+static void uqx_report(void)
+{
+    if (!uqx_items[0] || !uqx_items[1])
+        return;
+    const double a = (double)uqx_own[1] / uqx_items[1], b = (double)uqx_own[0] / uqx_items[0];
+    rt_log("[uqab] the loops' own instructions an item: before %.1f (%llu runs, %llu items, %llu calls), lean %.1f (%llu runs, %llu items, %llu calls): %+.1f (%+.1f%%)\n",
+           a, (unsigned long long)uqx_runs[1], (unsigned long long)uqx_items[1], (unsigned long long)uqx_ncalls[1],
+           b, (unsigned long long)uqx_runs[0], (unsigned long long)uqx_items[0], (unsigned long long)uqx_ncalls[0],
+           b - a, 100.0 * (b - a) / a);
+    memset(uqx_own, 0, sizeof uqx_own);
+    memset(uqx_items, 0, sizeof uqx_items);
+    memset(uqx_ncalls, 0, sizeof uqx_ncalls);
+    memset(uqx_runs, 0, sizeof uqx_runs);
+}
 void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
 {
     const uint32_t uq = rwt_uq_fn;
     uq_update(c);
     rwt_uq_fn = uq;
 }
+static const GuestFunc *uq_ic[256];     /* the callbacks' call cache (both loops) */
+/* the lean loop's calls: with xq, bracketed for MINA_UQ_AB */
+#define UQ_CB_(x)              \
+    do {                       \
+        if (xq)                \
+            CBX(x);            \
+        else                   \
+            x;                 \
+    } while (0)
+#define UQ_FLUSH_() UQ_CB_(pu_flush(c, F))
+#define UQ_IC_(t, slot) UQ_CB_(RT_CALL_IC(c, (t), (slot)))
+/* the lean loop, made for each combination of MINA_UQ_ICOUNT and MINA_VERIFY_UQ_SEQ (constants
+ * here: none of their code in the plain one) */
+static inline __attribute__((always_inline)) void uq_loop(Ctx *c, uint8_t *gm_, uint64_t Q, uint64_t F, const int iq,
+                                                          const int vq, const int xq, uint64_t *ilastp, int *icatp)
+{
+    const int ahead = g_ahead;
+    uint64_t ilast = *ilastp;
+    int icat = *icatp;
+    UqRef ref;
+    int fl = 0;
+    uint32_t nitems = 0;
+    for (uint64_t page = L64(Q + 0x28); page; page = L64(page + 8)) {
+        if (iq)
+            uqi_pages++;
+        const uint8_t *const pcnt = GP(page + 0x10);
+        uint64_t it = page + 0x18;
+        for (uint32_t i = 0;; i++, it += 0x28) {
+            const uint64_t cnt = rt_ld64(pcnt);
+            if ((uint64_t)i >= cnt)
+                break;
+            UQI_MARK(icat);
+            icat = UQI_SKIP;
+            const uint8_t *const ip = GP(it);
+            if (ahead) {
+                AHEAD(ip + 0x28 * 6);
+                if ((uint64_t)i + 2 < cnt)
+                    uq_ahead(gm_, it + 0x28 * 2);
+            }
+            if (vq) {
+                uq_ref(gm_, Q, it, &ref);
+                fl = 0;
+            }
+            if (rt_ld64(ip + 0x18)) {
+                if (iq)
+                    uqi_n[UQI_SKIP]++;
+                if (vq)
+                    uq_check(&ref, UQA_SKIP, 0, c, F);
+                continue;
+            }
+            nitems++;
+            const uint64_t obj = rt_ld64(ip), mp = rt_ld64(ip + 8), adj = rt_ld64(ip + 0x10);
+            const uint64_t x0 = obj + (uint64_t)((int64_t)adj >> 1);
+            const uint64_t fn = (adj & 1) ? L64(L64(x0) + (uint32_t)mp) : mp;
+            const uint32_t fnl = (uint32_t)fn, fnh = (uint32_t)(fn >> 32);
+            if (ahead) {
+                uq_kind_mp[(uint32_t)mp >> 2 & 63] = (uint32_t)mp;
+                uq_kind_fn[(uint32_t)mp >> 2 & 63] = fnl;
+            }
+            if (fnh == 0 && fnl == 0x19a7b04u) {
+                /* GameAnim::PostUpdate */
+                rwt_uq_fn = fnl;    /* (MINA_RWT_REPEAT's origin, also for the transforms put off) */
+                const uint32_t af = rt_ld32(GP(x0 + 0x1e4));
+                const int off = gameanim_uq_off;
+                if (off == 0 && (af & 0x0c000030u) == 0) {
+                    UQI_SET(UQI_PU_NOOP);   /* (nothing to do: not called) */
+                    if (vq)
+                        uq_check(&ref, UQA_NOOP, 0, c, F);
+                    continue;
+                }
+                if (pu_par > 0 && off == 0 && pu_eligible(gm_, x0, af)) {
+                    pu_obj[pu_n++] = (uint32_t)x0;      /* (done with the next ones: pu_flush) */
+                    UQI_SET(UQI_PU_DEFER);
+                    if (pu_n == PU_MAX) {
+                        if (vq)
+                            fl = 2;
+                        UQI_MARK(icat);
+                        UQ_FLUSH_();
+                        UQI_MARK(UQI_FLUSH);
+                    }
+                    if (vq)
+                        uq_check(&ref, UQA_DEFER, fl, c, F);
+                    continue;
+                }
+                UQI_SET(UQI_PU_CALL);
+                if (pu_n) {
+                    if (vq)
+                        fl = 1;
+                    UQI_MARK(icat);
+                    UQ_FLUSH_();
+                    UQI_MARK(UQI_FLUSH);
+                }
+                c->x[0] = x0;
+                c->x[1] = L64(Q + 0x38);
+                c->x[8] = fn;
+                c->sp = F;
+                if (vq)
+                    uq_check(&ref, UQA_CALL, fl, c, F);
+                const uint64_t t = g_pu_timed ? now_us() : 0;
+                UQI_MARK(icat);
+                UQ_CB_(nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(c));
+                UQI_CB(icat);
+                if (g_pu_timed) {
+                    g_pu_us += now_us() - t;
+                    g_pu_n++;
+                }
+                continue;
+            }
+            if (pu_n) {
+                if (vq)
+                    fl = 1;
+                UQI_MARK(UQI_FLUSH);
+                UQ_FLUSH_();         /* (the transforms waiting are done before any other callback) */
+                UQI_MARK(UQI_FLUSH);
+            }
+            c->x[0] = x0;
+            c->x[1] = L64(Q + 0x38);
+            c->x[8] = fn;
+            c->sp = F;
+            rwt_uq_fn = fnl;
+            if (vq)
+                uq_check(&ref, UQA_CALL, fl, c, F);
+            if (fnh == 0 && fnl == 0x19a7af0u) {
+                UQI_SET(UQI_GA_UPD);
+                UQI_MARK(icat);
+                UQ_CB_(nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(c));
+                UQI_CB(icat);
+            } else if (fnh == 0 && fnl == 0x1981fc4u) {
+                UQI_SET(UQI_CC_UPD);
+                UQI_MARK(icat);
+                UQ_CB_(nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(c));
+                UQI_CB(icat);
+            } else {
+                /* the callback through a cache of the last target per hash of its address */
+                UQI_SET(UQI_IC);
+                UQI_MARK(icat);
+                if (iq && (!uq_ic[fnl >> 2 & 255] || uq_ic[fnl >> 2 & 255]->addr != fn))
+                    uqi_icmiss++;
+                UQ_IC_(fn, uq_ic[fnl >> 2 & 255]);
+                UQI_CB(icat);
+            }
+        }
+    }
+    g_calls[11] += nitems;
+    *ilastp = ilast;
+    *icatp = icat;
+}
+#define UQ_LOOP_FN(name, iq, vq, xq)                                                      \
+    static __attribute__((noinline)) void name(Ctx *c, uint8_t *gm_, uint64_t Q, uint64_t F, uint64_t *il, int *ic) \
+    {                                                                                     \
+        uq_loop(c, gm_, Q, F, iq, vq, xq, il, ic);                                        \
+    }
+UQ_LOOP_FN(uq_loop_plain, 0, 0, 0)
+UQ_LOOP_FN(uq_loop_iq, 1, 0, 0)
+UQ_LOOP_FN(uq_loop_vq, 0, 1, 0)
+UQ_LOOP_FN(uq_loop_iqvq, 1, 1, 0)
+UQ_LOOP_FN(uq_loop_xq, 0, 0, 1)
+
 static void uq_update(Ctx *c)
 {
     if (g_pu_timed < 0)
@@ -9021,6 +9362,15 @@ static void uq_update(Ctx *c)
         }
     }
     GM_BEGIN;
+    if (uqi_on < 0)
+        uqi_init();
+    const int iq = uqi_on && !on;
+    uint64_t ilast = iq ? v3k_icount() : 0;
+    int icat = UQI_SETUP;
+    if (iq && g_frames_mono - uqi_frame0 >= 100)
+        uqi_report();
+    if (iq)
+        uqi_runs++;
     const int bdt = bd_s && bd_depth < 3 && !on, bdl = bd_depth;
     BdQ *const bq = &bd_q[bd_fine][bdt ? bdl : 0];
     const int bdc = bdt && bd_fine;     /* callback by callback */
@@ -9066,9 +9416,66 @@ static void uq_update(Ctx *c)
     memcpy(f + 8, &s8, 4);
     memcpy(f, &Q, 8);
     memcpy(GP(Q + 0x38), &F, 8);
+    if (uq_old < 0) {
+        uq_old = getenv("MINA_UQ_OLD") != NULL;
+        uq_vseq = getenv("MINA_VERIFY_UQ_SEQ") != NULL;
+        rt_log("[uq] ycUpdateQueue::Update's loop: %s%s\n", uq_old ? "the one before (MINA_UQ_OLD)" : "lean",
+               uq_vseq && !uq_old ? " (verified against the one before)" : "");
+    }
+    if (uq_ab < 0) {
+        uq_ab = getenv("MINA_UQ_AB") && v3k_icount_on();
+        if (uq_ab) {
+            uint64_t k = ~0ull;
+            for (int i = 0; i < 64; i++) {
+                const uint64_t a = v3k_icount(), b = v3k_icount();
+                if (b - a < k)
+                    k = b - a;
+            }
+            uqx_k = k;
+            rt_log("[uqab] the two loops by turns of a frame; one counter read: %llu instructions\n", (unsigned long long)k);
+        }
+    }
+    const int xab = uq_ab && !on && !bdt && !iq && !uq_vseq;
+    uint64_t x_cb0 = 0, x_calls0 = 0, x_i0 = 0, x_items = 0;
+    int x_m = 0, x_on0 = 0;
+    if (xab) {
+        if (g_frames_mono != uqx_frame) {
+            uqx_frame = g_frames_mono;
+            uq_old = (g_frames_mono * 0x9e3779b1u) >> 31;
+            if (g_frames_mono - uqx_frame0 >= 1000) {
+                uqx_report();
+                uqx_frame0 = g_frames_mono;
+            }
+        }
+        x_m = uq_old;
+        for (uint64_t page = L64(Q + 0x28); page; page = L64(page + 8))
+            x_items += L64(page + 0x10);
+        x_cb0 = uqx_cb;
+        x_calls0 = uqx_calls;
+        x_on0 = uqx_on;
+        uqx_cb = uqx_calls = 0;
+        uqx_on = 1;
+        x_i0 = v3k_icount();
+    }
+    if (!on && !bdt && !uq_old) {
+        if (xab)
+            uq_loop_xq(c, gm_, Q, F, &ilast, &icat);
+        else if (!iq && !uq_vseq)
+            uq_loop_plain(c, gm_, Q, F, &ilast, &icat);
+        else if (!uq_vseq)
+            uq_loop_iq(c, gm_, Q, F, &ilast, &icat);
+        else if (!iq)
+            uq_loop_vq(c, gm_, Q, F, &ilast, &icat);
+        else
+            uq_loop_iqvq(c, gm_, Q, F, &ilast, &icat);
+    } else
     for (uint64_t page = L64(Q + 0x28); page; page = L64(page + 8)) {
+        if (iq)
+            uqi_pages++;
         for (uint64_t i = 0; i < L64(page + 0x10); i++) {
             const uint64_t it = page + 0x18 + 0x28 * i;
+            UQI_MARK(icat);
+            icat = UQI_SKIP;
             if (g_ahead) {
                 AHEAD(GP(it + 0x28 * 6));
                 if (i + 2 < L64(page + 0x10))
@@ -9076,15 +9483,21 @@ static void uq_update(Ctx *c)
             }
             if (bdt)
                 bq->items++;
-            if (L64(it + 0x18))
+            if (L64(it + 0x18)) {
+                if (iq)
+                    uqi_n[UQI_SKIP]++;
                 continue;
+            }
             const uint64_t obj = L64(it), mp = L64(it + 8), adj = L64(it + 0x10);
             const uint64_t x0 = obj + (uint64_t)((int64_t)adj >> 1);
             const uint64_t fn = (adj & 1) ? L64(L64(x0) + (uint32_t)mp) : mp;
             uq_kind_mp[(uint32_t)mp >> 2 & 63] = (uint32_t)mp;
             uq_kind_fn[(uint32_t)mp >> 2 & 63] = (uint32_t)fn;
-            if (pu_n && fn != 0x19a7b04ull)
-                pu_flush(c, F);         /* (the transforms waiting are done before any other callback) */
+            if (pu_n && fn != 0x19a7b04ull) {
+                UQI_MARK(UQI_FLUSH);
+                CBX(pu_flush(c, F));         /* (the transforms waiting are done before any other callback) */
+                UQI_MARK(UQI_FLUSH);
+            }
             c->x[0] = x0;
             c->x[1] = L64(Q + 0x38);
             c->x[8] = fn;
@@ -9092,46 +9505,67 @@ static void uq_update(Ctx *c)
             rwt_uq_fn = (uint32_t)fn;    /* (MINA_RWT_REPEAT's origin) */
             if (!on) {
                 /* the callback through a cache of the last target per hash of its address */
-                static const GuestFunc *ic[256];
+                const GuestFunc **const ic = uq_ic;
                 CALLS(11);
                 const uint64_t tcb = bdc ? bd_now() : 0, sc0 = bd_stamps, fl0 = bq->flush_us, fs0 = bq->flush_stamps;
                 uint32_t bfn = (uint32_t)fn;
                 /* the most called callbacks straight to their natives */
-                if (fn == 0x19a7af0ull)
-                    nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(c);
-                else if (fn == 0x19a7b04ull) {
+                if (fn == 0x19a7af0ull) {
+                    UQI_SET(UQI_GA_UPD);
+                    UQI_MARK(icat);
+                    CBX(nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(c));
+                    UQI_CB(icat);
+                } else if (fn == 0x19a7b04ull) {
                     /* PostUpdate with nothing to do (no transform asked for, not leaving its
                      * queue; bit 5 already clear): ~85% of its 700 calls a step */
                     const uint32_t af = rt_ld32(GP(x0 + 0x1e4));
                     if (gameanim_uq_off != 0 || (af & 0x0c000030u) != 0) {
                         if (pu_par > 0 && gameanim_uq_off == 0 && pu_eligible(gm_, x0, af)) {
                             pu_obj[pu_n++] = (uint32_t)x0;      /* (done with the next ones: pu_flush) */
-                            if (pu_n == PU_MAX)
-                                pu_flush(c, F);
+                            UQI_SET(UQI_PU_DEFER);
+                            if (pu_n == PU_MAX) {
+                                UQI_MARK(icat);
+                                CBX(pu_flush(c, F));
+                                UQI_MARK(UQI_FLUSH);
+                            }
                             if (bdt)
                                 bq->defer++;
                             continue;
                         }
+                        UQI_SET(UQI_PU_CALL);
                         if (pu_n) {
-                            pu_flush(c, F);
+                            UQI_MARK(icat);
+                            CBX(pu_flush(c, F));
+                            UQI_MARK(UQI_FLUSH);
                             c->x[0] = x0;
                             c->x[1] = L64(Q + 0x38);
                             c->x[8] = fn;
                             c->sp = F;
                         }
                         const uint64_t t = g_pu_timed ? now_us() : 0;
-                        nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(c);
+                        UQI_MARK(icat);
+                        CBX(nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(c));
+                        UQI_CB(icat);
                         if (g_pu_timed) {
                             g_pu_us += now_us() - t;
                             g_pu_n++;
                         }
-                    } else
+                    } else {
                         bfn = 1;        /* (nothing to do: not called) */
+                        UQI_SET(UQI_PU_NOOP);
+                    }
                 }
-                else if (fn == 0x1981fc4ull)
-                    nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(c);
-                else
-                    RT_CALL_IC(c, fn, ic[(uint32_t)fn >> 2 & 255]);
+                else if (fn == 0x1981fc4ull) {
+                    UQI_SET(UQI_CC_UPD);
+                    UQI_MARK(icat);
+                    CBX(nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(c));
+                    UQI_CB(icat);
+                } else {
+                    UQI_SET(UQI_IC);
+                    UQI_MARK(icat);
+                    CBX(RT_CALL_IC(c, fn, ic[(uint32_t)fn >> 2 & 255]));
+                    UQI_CB(icat);
+                }
                 if (bdc) {
                     const uint64_t us = bd_now() - tcb - (bq->flush_us - fl0), st = bd_stamps - sc0 - (bq->flush_stamps - fs0);
                     bd_cur = bdl;       /* (back from a callback running a queue of its own) */
@@ -9149,8 +9583,23 @@ static void uq_update(Ctx *c)
             uq_note((uint32_t)fn, now_us() - t);
         }
     }
-    if (pu_n)
+    if (xab) {
+        const uint64_t tot = v3k_icount() - x_i0;
+        /* (each bracketed call: one read inside its bracket, one outside; the end's read) */
+        uqx_own[x_m] += tot - uqx_cb - uqx_calls * uqx_k - uqx_k;
+        uqx_items[x_m] += x_items;
+        uqx_ncalls[x_m] += uqx_calls;
+        uqx_runs[x_m]++;
+        uqx_cb = x_cb0;
+        uqx_calls = x_calls0;
+        uqx_on = x_on0;
+    }
+    UQI_MARK(icat);
+    if (pu_n) {
         pu_flush(c, F);
+        UQI_MARK(UQI_FLUSH);
+    }
+    icat = UQI_TAIL;
     const uint64_t ttail = bdt ? bd_now() : 0;
     c->sp = F;
     const int batched = uq_remove_marked(c, Q, F);
@@ -9176,6 +9625,7 @@ static void uq_update(Ctx *c)
     c->sp = F;
     f_1e5e34(c);
     c->sp = saved_sp;
+    UQI_MARK(icat);
     if (bdt) {
         const uint64_t t = bd_now();
         bq->tail_us += t - ttail;
