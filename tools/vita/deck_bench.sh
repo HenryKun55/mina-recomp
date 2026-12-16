@@ -42,7 +42,7 @@ fi
 alive
 # KEYS="left:1 x ...": played first (tools/vita/vkey.sh), e.g. to start the fire on the deck
 [ -n "${KEYS:-}" ] && "$ROOT/tools/vita/vkey.sh" "" $KEYS
-cp "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/deck-base.txt"
+"$ROOT/tools/vita/profile_snap.sh" "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/deck-base.txt"
 n0=$(/usr/bin/grep -ac "" "$DATA/mina.log")
 if [ -n "${SHOTS:-}" ]; then
     # SHOTS=5: a screenshot every 5 s of the window (build-vita/shot-<s>.png)
@@ -55,7 +55,7 @@ else
     sleep "$SECS"
 fi
 alive
-cp "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/deck-end.txt"
+"$ROOT/tools/vita/profile_snap.sh" "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/deck-end.txt"
 "$ROOT/tools/vita/vkey.sh" "$ROOT/build-vita/deck.png"
 # a frame that is (nearly) all black above the HUD: the scene is not drawn
 lum=$(magick "$ROOT/build-vita/deck.png" -alpha off -crop 100%x70%+0+64 +repage -colorspace Gray -format "%[fx:mean]" info: 2>/dev/null)

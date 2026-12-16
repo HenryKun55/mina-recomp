@@ -1009,13 +1009,18 @@ static void buf_track(MBuffer *b, int add)
 }
 
 /* MINA_MEMSTAT (any build): the live buffers' guest memory by kind */
+/* the textures with GL memory and the bytes they asked for (MINA_MEMSTAT's [mtl] line) */
+static uint64_t tex_gl_bytes;
+static uint32_t tex_gl_count;
 void metal_buffers_summary(void)
 {
     pthread_mutex_lock(&bufs_lock);
-    uint64_t shared = 0, kept = 0, given = 0, saved = 0;
+    uint64_t shared = 0, kept = 0, given = 0, saved = 0, gl = 0;
     int nshared = 0, nbig = 0, ngiven = 0, nprivate = 0;
     for (int i = 0; i < nlive_bufs; i++) {
         const MBuffer *b = live_bufs[i];
+        if (b->gl)
+            gl += b->gl_size;
         if (b->gpu_only) {
             nprivate++;
             continue;
@@ -1033,8 +1038,10 @@ void metal_buffers_summary(void)
         }
     }
     rt_log("[mtl] %d buffers: %d with guest memory %.1f MiB (%d of 512 KiB+, %.1f MiB kept), %d given back (%.1f MiB "
-           "saved), %d private\n", nlive_bufs, nshared, shared / 1048576.0, nbig, kept / 1048576.0, ngiven,
-           saved / 1048576.0, nprivate);
+           "saved), %d private (GL buffers %.1f MiB); %u textures with GL memory %.1f MiB\n", nlive_bufs, nshared,
+           shared / 1048576.0, nbig, kept / 1048576.0, ngiven, saved / 1048576.0, nprivate, gl / 1048576.0,
+           __atomic_load_n(&tex_gl_count, __ATOMIC_RELAXED),
+           __atomic_load_n(&tex_gl_bytes, __ATOMIC_RELAXED) / 1048576.0);
     pthread_mutex_unlock(&bufs_lock);
 }
 
@@ -1591,6 +1598,12 @@ int metal_texlog(void)
     return on;
 }
 static void fbo_forget(GLuint gl);
+static void tex_gl_made(MTexture *t, uint64_t bytes)
+{
+    t->gl_bytes = (uint32_t)bytes;
+    __atomic_add_fetch(&tex_gl_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tex_gl_count, 1, __ATOMIC_RELAXED);
+}
 static void tex_dealloc(void *h)
 {
     MTexture *t = h;
@@ -1599,6 +1612,10 @@ static void tex_dealloc(void *h)
         rt_log("[tex] delete %ux%u fmt %u gl %u fbo %u\n", t->width, t->height, t->format, t->gl, t->fbo_cache);
     metal_fold_forget(t);
     fbo_forget(t->gl);
+    if (t->gl) {
+        __atomic_sub_fetch(&tex_gl_bytes, t->gl_bytes, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&tex_gl_count, 1, __ATOMIC_RELAXED);
+    }
     if (t->gl && t->is_rb) glDeleteRenderbuffers(1, &t->gl);
     else if (t->gl) glDeleteTextures(1, &t->gl);
     if (t->fbo_cache) glDeleteFramebuffers(1, &t->fbo_cache);
@@ -1628,6 +1645,7 @@ static void tex_create_gl(MTexture *t)
         glBindRenderbuffer(GL_RENDERBUFFER, t->gl);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)t->width, (GLsizei)t->height);
         t->is_rb = 1;
+        tex_gl_made(t, (uint64_t)t->width * t->height * 4);
         if (t->usage & 1) {      /* MTLTextureUsageShaderRead: shaders read the depth */
             void vglTexImageRenderbufferDepth(GLuint rb, GLsizei width, GLsizei height);   /* deps/vitaGL patch */
             glGenTextures(1, &t->depth_tex);
@@ -1643,6 +1661,7 @@ static void tex_create_gl(MTexture *t)
     glBindTexture(target, t->gl);
     if (target == GL_TEXTURE_2D_MULTISAMPLE) {
         glTexImage2DMultisample(target, (GLsizei)t->samples, f.internal, (GLsizei)t->width, (GLsizei)t->height, GL_TRUE);
+        tex_gl_made(t, (uint64_t)t->width * t->height * (uint32_t)f.bpp * t->samples);
         return;
     }
     if (target == GL_TEXTURE_2D_ARRAY)
@@ -1656,6 +1675,7 @@ static void tex_create_gl(MTexture *t)
     if (t->shift)
         rt_log("[tex] %ux%u texture (format %u) kept at 1/%u\n", t->width, t->height, t->format, 1u << t->shift);
 #endif
+    uint64_t bytes = 0;
     for (uint32_t level = 0; level < t->mips; level++) {
         uint32_t lw = t->width >> t->shift, lh = t->height >> t->shift;
         GLsizei w = (GLsizei)(lw >> level ? lw >> level : 1);
@@ -1666,11 +1686,14 @@ static void tex_create_gl(MTexture *t)
             if (f.block_bytes) {
                 GLsizei size = ((w + 3) / 4) * ((h + 3) / 4) * f.block_bytes;
                 glCompressedTexImage2D(tt, (GLint)level, f.internal, w, h, 0, size, NULL);
+                bytes += (uint64_t)size;
             } else {
                 glTexImage2D(tt, (GLint)level, (GLint)f.internal, w, h, 0, f.format, f.type, NULL);
+                bytes += (uint64_t)w * h * (uint32_t)f.bpp;
             }
         }
     }
+    tex_gl_made(t, bytes);
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)(t->mips - 1));
     glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -2793,6 +2816,16 @@ static void tex_upload(MTexture *t, uint32_t x, uint32_t y, uint32_t w, uint32_t
     gl_format(t->format, &f);
     GLenum target = tex_target(t);
     GLenum tt = target == GL_TEXTURE_CUBE_MAP ? (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + slice) : target;
+    t->chash_ok = 0;
+    if (!f.block_bytes && f.bpp && level == 0 && !x && !y && w == t->width && h == t->height && t->depth <= 1 &&
+        (uint64_t)w * h <= 4096) {
+        uint64_t hsh = 1469598103934665603ull ^ t->format ^ (uint64_t)w << 20 ^ (uint64_t)h << 40;
+        for (uint32_t row = 0; row < h; row++)
+            for (uint32_t k = 0; k < w * (uint32_t)f.bpp; k++)
+                hsh = (hsh ^ src[(size_t)row * bpr + k]) * 1099511628211ull;
+        t->chash = hsh;
+        t->chash_ok = 1;
+    }
     glBindTexture(target, t->gl);
     if (f.block_bytes) {
         GLsizei size = (GLsizei)(((w + 3) / 4) * ((h + 3) / 4) * (uint32_t)f.block_bytes);
@@ -3325,6 +3358,17 @@ void metal_present(uint64_t drawable)
         extern int g_present_frames;
         g_present_frames = frames;
         {
+            void lk_ab_frame(int frames);
+            lk_ab_frame(frames);
+        }
+        {   /* MINA_PFLOG=1: a line per presented frame (a profile window's frames, from the log) */
+            static int pfl = -1;
+            if (pfl < 0)
+                pfl = getenv("MINA_PFLOG") != NULL;
+            if (pfl)
+                rt_log("[pf] %d\n", frames);
+        }
+        {
             void ains_snapshot(int k);
             ains_snapshot(1);
         }
@@ -3602,6 +3646,14 @@ void metal_present(uint64_t drawable)
                                "depth bias %u, texture %u (%u of them in a binding past the first), sampler %u\n", g_key_why[0] / frames,
                                g_key_why[1] / frames, g_key_why[2] / frames, g_key_why[3] / frames, g_key_why[4] / frames,
                                g_key_why[5] / frames, g_key_why[7] / frames, g_key_why[6] / frames);
+                    {
+                        extern uint32_t g_key_same[3];
+                        if (g_key_why[7])
+                            rt_log("[fps]   key breaks past the first binding: %u with the same bytes in every differing one, "
+                                   "%u with other bytes, %u not known (not uploaded whole)\n",
+                                   g_key_same[0] / frames, g_key_same[1] / frames, g_key_same[2] / frames);
+                        memset(g_key_same, 0, sizeof g_key_same);
+                    }
                     memset(g_key_why, 0, sizeof g_key_why);
                     extern uint32_t g_empty_passes[2];
                     rt_log("[fps]   empty passes: %u skipped, %u drawn (their clears) per frame\n",
@@ -3850,4 +3902,73 @@ void metal_buffer_describe(void *host, uint32_t *len, const char **fn)
     const MBuffer *b = host;
     *len = b->length;
     *fn = b->maker_fn;
+}
+
+/* MINA_LK_AB=bits (cpu.c's g_lk_old): the turns, and the guest instructions of each presented frame
+ * on this thread and of each fixed update on the game thread (v3k_icount, Vita3K-icount.app) */
+int g_lk_ab;
+static uint64_t lk_ic[2][2], lk_n[2][2];
+/* the pieces' own calls and instructions (any thread), and the locks they took, by turn */
+#define LK_M 8
+static const char *const lk_mname[LK_M] = {"rt_log", "objc_sel", "ycSysAllocator::Free", "gmalloc", "gfree",
+                                           "objc_new_object", "dealloc", "host_tls"};
+static const char *const lk_cname[5] = {"small blocks' size locks", "pool_lock", "objc_sel's objc_lock",
+                                        "scratch_lock", "objc_lock for a new object"};
+static uint64_t lk_mn[2][LK_M], lk_mi[2][LK_M], lk_c[2][5];
+void lk_meas(int m, uint64_t i0)
+{
+    extern int g_lk_old;
+    const uint64_t i = v3k_icount();
+    const int t = g_lk_old != 0;
+    __atomic_add_fetch(&lk_mn[t][m], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&lk_mi[t][m], i - i0, __ATOMIC_RELAXED);
+}
+void lk_cnt(int k)
+{
+    extern int g_lk_old;
+    __atomic_add_fetch(&lk_c[g_lk_old != 0][k], 1, __ATOMIC_RELAXED);
+}
+void lk_ab_game(uint64_t n)
+{
+    extern int g_lk_old;
+    const int t = g_lk_old != 0;
+    lk_ic[1][t] += n;
+    lk_n[1][t]++;
+}
+void lk_ab_frame(int frames)
+{
+    static int bits = -1;
+    static uint64_t i0;
+    extern int g_lk_old;
+    if (bits < 0) {
+        const char *v = getenv("MINA_LK_AB");
+        bits = v ? (int)strtol(v, NULL, 0) : 0;
+        g_lk_ab = bits && v3k_icount_on();
+        if (g_lk_ab)
+            rt_log("[lkab] pieces as before by turns: %#x\n", bits);
+    }
+    if (!g_lk_ab)
+        return;
+    const uint64_t i = v3k_icount();
+    if (i0) {
+        lk_ic[0][g_lk_old != 0] += i - i0;
+        lk_n[0][g_lk_old != 0]++;
+    }
+    g_lk_old = ((frames >> 5) & 1) ? bits : 0;
+    i0 = v3k_icount();
+    if ((frames & 511) == 0 && lk_n[0][0] && lk_n[0][1] && lk_n[1][0] && lk_n[1][1])
+        rt_log("[lkab] instructions per presented frame (this thread): new %.0f, as before %.0f; per fixed update "
+               "(game thread): new %.0f, as before %.0f\n",
+               (double)lk_ic[0][0] / lk_n[0][0], (double)lk_ic[0][1] / lk_n[0][1], (double)lk_ic[1][0] / lk_n[1][0],
+               (double)lk_ic[1][1] / lk_n[1][1]);
+    if ((frames & 511) == 0 && lk_n[0][0] && lk_n[0][1]) {
+        for (int m = 0; m < LK_M; m++)
+            if (lk_mn[0][m] && lk_mn[1][m])
+                rt_log("[lkab]   %s: new %.1f calls per presented frame, %.1f instructions each; as before %.1f, %.1f\n",
+                       lk_mname[m], (double)lk_mn[0][m] / lk_n[0][0], (double)lk_mi[0][m] / lk_mn[0][m],
+                       (double)lk_mn[1][m] / lk_n[0][1], (double)lk_mi[1][m] / lk_mn[1][m]);
+        for (int k = 0; k < 5; k++)
+            rt_log("[lkab]   %s taken per presented frame: new %.1f, as before %.1f\n", lk_cname[k],
+                   (double)lk_c[0][k] / lk_n[0][0], (double)lk_c[1][k] / lk_n[0][1]);
+    }
 }

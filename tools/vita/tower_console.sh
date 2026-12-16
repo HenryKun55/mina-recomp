@@ -15,15 +15,25 @@
 #        BUILD  Vita build directory (default build-vita-hot)
 #        TIMERS the analyses on (default: frame times, log times, the world step's parts,
 #               GameAnim::PostUpdate, physics queries; none of them turns a fast path off)
+#        BREAKDOWN=1  MINA_BREAKDOWN too (the game thread's time by part, with timers of its
+#               own: a run of its own, not the one whose fps is quoted)
+#        TOWER_TEST=1 MINA_TOWER_TEST too (the climb starts by itself at the tower's device and
+#               the log marks it, "[tower] device state 6": the summary's climb stretch)
+# prepare stops if the console's eboot is not this build's (its size against $BUILD/eboot.bin:
+# tools/vita/deploy_ftp.sh IP eboot first). finish puts back exactly the saves the console had (a
+# test file it did not have is deleted), deletes a warp.txt left untaken, and prints
+# tools/vita/console_summary.py of the log (the steady and the climb stretches).
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-[ $# -eq 2 ] || { sed -n 2,16p "$0" >&2; exit 1; }
+[ $# -eq 2 ] || { sed -n 2,26p "$0" >&2; exit 1; }
 IP=$1
 URL="ftp://$IP:1337"
 SAVES=${SAVES:-$(dirname "$ROOT")/mina-saves}
 LEVEL=${LEVEL:-levels/extra/tower_septemburg}
 BUILD=${BUILD:-$ROOT/build-vita-hot}
 TIMERS=${TIMERS:-MINA_FPS MINA_LOG_TIME MINA_ZONES MINA_PU_TIME MINA_PHYS_STATS}
+[ "${BREAKDOWN:-0}" = 1 ] && TIMERS="$TIMERS MINA_BREAKDOWN"
+[ "${TOWER_TEST:-0}" = 1 ] && TIMERS="$TIMERS MINA_TOWER_TEST"
 SAVEDIR="ux0:/data/Yacht%20Club%20Games/Mina%20the%20Hollower%20(recomp)"
 FILES="saveData.yc saveData.bak.yc gamePrefs.yc"
 TMP=$(mktemp -d)
@@ -36,9 +46,17 @@ put() {     # put LOCAL REMOTE: and its size checked
 }
 nc -z -G 3 "$IP" 1337 > /dev/null 2>&1 || { echo "no FTP at $IP:1337 (VitaShell, SELECT)" >&2; exit 1; }
 
+del() {     # del REMOTE: deleted if there (DELE in its directory)
+    ftp -Q "-DELE ${1##*/}" "$URL/${1%/*}/" > /dev/null 2>&1 || true
+}
+
 case $2 in
 prepare)
     [ -f "$SAVES/tower-test/saveData.yc" ] || { echo "no $SAVES/tower-test/saveData.yc" >&2; exit 1; }
+    want=$(wc -c < "$BUILD/eboot.bin" | tr -d ' ')
+    have=$(size "ux0:/app/MINA00001/eboot.bin")
+    [ "$have" = "$want" ] || { echo "the console's eboot is ${have:-missing} bytes, $BUILD/eboot.bin $want: BUILD=$BUILD tools/vita/deploy_ftp.sh $IP eboot" >&2; exit 1; }
+    echo "the console's eboot: $have bytes, this build's"
     keep="$SAVES/vita-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$keep"
     for f in $FILES; do
@@ -70,18 +88,22 @@ finish)
     ftp "$URL/ux0:/data/mina/mina.log" -o "$log"
     echo "log -> $log"
     grep -a -E '\[boot\]|\[warp\]|menus.sndbnk.yc: 103' "$log" || true
-    awk '/\[warp\]/ { on = 1 } on && /\[fps\] [0-9]/ { n++; fps += $3; for (i = 1; i <= NF; i++) if ($i == "fixed" && $(i + 1) == "updates") { split($(i + 2), a, "("); fu += substr(a[2], 1); } }
-         END { if (n) printf "after the warp: %d reports, %.1f fps on average, %.1f ms of fixed updates a frame\n", n, fps / n, fu / n }' "$log"
+    python3 -I "$ROOT/tools/vita/console_summary.py" "$log" | tee "${log%.log}-summary.txt"
     keep=$(ls -d "$SAVES"/vita-* 2> /dev/null | tail -1)
     [ -n "$keep" ] || { echo "no saved copy of the console's saves in $SAVES" >&2; exit 1; }
     for f in $FILES; do
-        [ -f "$keep/$f" ] && put "$keep/$f" "$SAVEDIR/$f"
+        if [ -f "$keep/$f" ]; then
+            put "$keep/$f" "$SAVEDIR/$f"
+        else    # the console had none: the test's copy goes (a backup save of the test's is no backup)
+            del "$SAVEDIR/$f"
+        fi
     done
     [ -f "$SAVES/env.console" ] && put "$SAVES/env.console" "ux0:/data/mina/env.txt"
+    del "ux0:/data/mina/warp.txt"
     echo "the console's saves put back from $keep"
     ;;
 *)
-    sed -n 2,16p "$0" >&2
+    sed -n 2,26p "$0" >&2
     exit 1
     ;;
 esac

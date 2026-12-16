@@ -945,7 +945,13 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     g_fixed_mono++;
     g_in_fixed = 1;
     g_game_stage = 2;
+    extern int g_lk_ab;
+    const uint64_t lk_i0 = g_lk_ab ? v3k_icount() : 0;
     f_99f430_orig(c);
+    if (g_lk_ab) {
+        void lk_ab_game(uint64_t n);
+        lk_ab_game(v3k_icount() - lk_i0);
+    }
     g_game_stage = 0;
     g_in_fixed = 0;
     rate_step_us = now_us() - t0;
@@ -1488,6 +1494,19 @@ int rt_native_off(const char *name)
 {
     const char *v = getenv("MINA_NO_NATIVES");
     int off = 0;
+    /* ycAudio::FileManager::LoadEvents / CacheEvents and ycAudio::Decoder::ycOggRead are not
+     * speed-ups but part of the lazy banks (libc.c): LoadEvents' and CacheEvents' lazy_fixup moves
+     * a bank's Ogg pointers into its window on the card, ycOggRead reads that window (no memory)
+     * from the card. Recompiled, the decoders read and wrote past the bank's 1 MiB prefix in the
+     * heap (MINA_NO_NATIVES=1: the guest heap corrupted within seconds of the boot, "block has no
+     * header", invalid accesses in t_remove) and the window itself (invalid reads in memcpy).
+     * They stay native while the banks are lazy (MINA_LAZY_BANKS=0: switchable like the rest). */
+    if ((strstr(name, "ycAudio11FileManager") && (strstr(name, "10LoadEvents") || strstr(name, "11CacheEvents"))) ||
+        strstr(name, "ycAudio7Decoder9ycOggRead")) {
+        const char *lz = getenv("MINA_LAZY_BANKS");
+        if (!(lz && *lz == '0'))
+            return 0;
+    }
     {   /* MINA_KEEP_NATIVES=a,b: those stay native whatever MINA_NO_NATIVES says */
         const char *k = getenv("MINA_KEEP_NATIVES");
         if (k) {
@@ -2605,6 +2624,7 @@ typedef struct RpuThr {
     uint64_t slots;
     SortMemo memo[32];
     uint64_t oa[RPU_MAXN], pa[RPU_MAXN], pb[RPU_MAXN];
+    uint32_t *vbox, vbox_cap;    /* the view's visible boxes in scan order (rpu_view: a NaN's bounds again) */
 } RpuThr;
 static RpuThr rpu_thr[2];
 static CamCache *cam_cache_find(RpuThr *T, const void *ab)
@@ -2640,58 +2660,89 @@ static void make_plane(Plane *p, float x, float y, float z, float w)
     p->z = z * inv;
     p->w = w * -inv;
 }
-/* bounds (center, extent) grown by a box: as the game does it */
-static void grow_bounds(float *bc, float *be, const float *box)
+/* bounds (center, extent) grown by a box, exactly as the game does it, NaNs included: each
+ * operation one VFP instruction in the game's operand order (vadd/vsub/vmul in asm: GCC may swap a
+ * commutative operation's operands, and with two NaN operands the first one is the result), so a
+ * NaN in a box comes out with its sign and payload as on arm64 (FPCR.DN=0) and in the recompiled
+ * code. NEON (grow4) cannot: ARMv7 Advanced SIMD always gives the default NaN 7fc00000. Used only
+ * when grow4's bounds came out NaN (bounds_exact_pages, bounds_exact_list). vis: the visible
+ * bounds' order (hi = extent + center), else the bounds of all objects' (hi = center + extent) */
+static inline float vf_add(float a, float b) { float r; __asm__("vadd.f32 %0, %1, %2" : "=t"(r) : "t"(a), "t"(b)); return r; }
+static inline float vf_sub(float a, float b) { float r; __asm__("vsub.f32 %0, %1, %2" : "=t"(r) : "t"(a), "t"(b)); return r; }
+static inline float vf_mul(float a, float b) { float r; __asm__("vmul.f32 %0, %1, %2" : "=t"(r) : "t"(a), "t"(b)); return r; }
+static void grow_bounds_exact(float *bc, float *be, const float *box, const int vis)
 {
-    float lo_z = bc[2] - be[2];
-    const float blo_z = box[2] - box[5];
-    lo_z = lo_z < blo_z ? lo_z : blo_z;
-    float hi_z = bc[2] + be[2];
-    const float bhi_z = box[2] + box[5];
-    hi_z = hi_z < bhi_z ? bhi_z : hi_z;
-    const float ez = (hi_z - lo_z) * 0.5f;
-    const float cz = lo_z + ez;
-    float lo[2], hi[2];
-    for (int i = 0; i < 2; i++) {
-        lo[i] = bc[i] - be[i];
-        const float blo = box[i] - box[3 + i];
-        lo[i] = blo > lo[i] ? lo[i] : blo;
-        hi[i] = bc[i] + be[i];
-        const float bhi = box[i] + box[3 + i];
-        hi[i] = bhi > hi[i] ? bhi : hi[i];
+    for (int i = 0; i < 3; i++) {
+        float lo = vf_sub(bc[i], be[i]);
+        const float blo = vf_sub(box[i], box[3 + i]);
+        lo = blo > lo ? lo : blo;                     /* (z: lo < blo ? lo : blo, the same) */
+        float hi = vis ? vf_add(be[i], bc[i]) : vf_add(bc[i], be[i]);
+        const float bhi = vf_add(box[i], box[3 + i]);
+        hi = bhi > hi ? bhi : hi;
+        be[i] = vf_mul(vf_sub(hi, lo), 0.5f);
+        bc[i] = vf_add(lo, be[i]);
     }
-    for (int i = 0; i < 2; i++) {
-        be[i] = (hi[i] - lo[i]) * 0.5f;
-        bc[i] = lo[i] + be[i];
-    }
-    be[2] = ez;
-    bc[2] = cz;
 }
-/* the visible bounds grow the same way, with the additions in another order */
-static void grow_bounds_vis(float *bc, float *be, const float *box)
+/* grow4's bounds (center, extent: lanes 0..2) with a NaN in them. Bounds that are not NaN never
+ * met a NaN (hi = NaN never loses to a box's hi, so a NaN stays), and NEON gave the same bits
+ * then; with a NaN: grown again from empty, exactly, over the same boxes in the same order.
+ * MINA_BOUNDS_NEON=1 (tests): NEON's bounds kept, the default NaN (as before) */
+static uint32_t g_bounds_nan;          /* (bounds grown again) */
+static int bounds_neon_only(void)
 {
-    float lo_z = bc[2] - be[2];
-    const float blo_z = box[2] - box[5];
-    lo_z = lo_z < blo_z ? lo_z : blo_z;
-    const float hi_z0 = be[2] + bc[2];
-    float hi_z = box[2] + box[5];
-    hi_z = hi_z0 < hi_z ? hi_z : hi_z0;
-    const float dz = hi_z - lo_z;
-    float lo[2], hi[2];
-    for (int i = 0; i < 2; i++) {
-        lo[i] = bc[i] - be[i];
-        const float blo = box[i] - box[3 + i];
-        lo[i] = blo > lo[i] ? lo[i] : blo;
-        const float h0 = be[i] + bc[i];
-        hi[i] = box[i] + box[3 + i];
-        hi[i] = hi[i] > h0 ? hi[i] : h0;
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_BOUNDS_NEON") != NULL;
+    return on;
+}
+static inline int nan3(float32x4_t c, float32x4_t e)
+{
+    const uint32x4_t ok = vandq_u32(vceqq_f32(c, c), vceqq_f32(e, e));
+    const uint32x2_t m = vand_u32(vget_low_u32(ok), vget_high_u32(ok) | vcreate_u32(0xffffffff00000000ull));
+    return (vget_lane_u32(m, 0) & vget_lane_u32(m, 1)) != 0xffffffffu && !bounds_neon_only();
+}
+static void bounds_exact_pages(uint8_t *gm_, const uint64_t RP, float32x4_t *c, float32x4_t *e)
+{
+    float bc[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, be[4];
+    be[0] = be[1] = be[2] = be[3] = hexf(0xfe7fffff);
+    const uint32_t np = (uint32_t)lp(RP + 0x138);
+    for (uint32_t pg = 0; pg < np; pg++) {
+        const uint32_t pages = (uint32_t)lp(RP + 0x130);
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        for (uint32_t j = 0; left; j++) {
+            const uint32_t obj = (uint32_t)lp(page + 8 * j);
+            if (!obj)
+                continue;
+            left--;
+            const uint32_t *bb = GP(page + 0x4800 + 0x18 * j);
+            static uint32_t logged;            /* (the first 16 boxes with a NaN or an infinity) */
+            if (logged < 16)
+                for (int q = 0; q < 6; q++)
+                    if ((bb[q] & 0x7f800000u) == 0x7f800000u) {
+                        logged++;
+                        rt_log("[rpu] pass %#llx: object %#x (vtable %#x) has a box %08x %08x %08x %08x %08x %08x\n",
+                               (unsigned long long)RP, obj, (uint32_t)lp(obj), bb[0], bb[1], bb[2], bb[3], bb[4], bb[5]);
+                        break;
+                    }
+            grow_bounds_exact(bc, be, (const float *)bb, 0);
+        }
     }
-    for (int i = 0; i < 2; i++) {
-        be[i] = (hi[i] - lo[i]) * 0.5f;
-        bc[i] = lo[i] + be[i];
-    }
-    be[2] = dz * 0.5f;
-    bc[2] = lo_z + be[2];
+    *c = vld1q_f32(bc);
+    *e = vld1q_f32(be);
+    g_bounds_nan++;
+}
+static void bounds_exact_list(uint8_t *gm_, const uint32_t *boxes, const uint32_t n, float32x4_t *c, float32x4_t *e)
+{
+    float bc[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, be[4];
+    be[0] = be[1] = be[2] = be[3] = hexf(0xfe7fffff);
+    for (uint32_t i = 0; i < n; i++)
+        grow_bounds_exact(bc, be, GP(boxes[i]), 1);
+    *c = vld1q_f32(bc);
+    *e = vld1q_f32(be);
+    g_bounds_nan++;
 }
 
 /* grow_bounds and grow_bounds_vis for x, y, z at once: the same operations per
@@ -3434,11 +3485,20 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
             memcpy((uint8_t *)keyl + 4 * (size_t)n, &key, 4);
             const uint64_t o64 = obj;
             memcpy(objl + 8 * (size_t)n, &o64, 8);
+            if (__builtin_expect(n >= T->vbox_cap, 0)) {
+                T->vbox_cap = n < 2048 ? 4096 : 2 * n;
+                T->vbox = realloc(T->vbox, 4 * (size_t)T->vbox_cap);
+            }
+            T->vbox[n] = boxa;
             n++;
             grow4(&vcc, &vce, vld1q_f32(box), vld1q_f32(box + 3));   /* (read again, as the game does) */
         }
         T->slots += j;
     }
+    if (__builtin_expect(nan3(abc, abe), 0))
+        bounds_exact_pages(gm_, RP, &abc, &abe);
+    if (__builtin_expect(nan3(vcc, vce), 0))
+        bounds_exact_list(gm_, T->vbox, n, &vcc, &vce);
     float ab[8];
     vst1q_f32(ab, abc);
     vst1q_f32(ab + 4, abe);
@@ -3622,6 +3682,8 @@ static void rps_allbounds(uint8_t *gm_)
             grow4(&abc, &abe, vld1q_f32(box), vld1q_f32(box + 3));
         }
     }
+    if (__builtin_expect(nan3(abc, abe), 0))
+        bounds_exact_pages(gm_, RP, &abc, &abe);
     vst1q_f32(S->ab, abc);
     vst1q_f32(S->ab + 4, abe);
 }
@@ -3798,6 +3860,15 @@ static void rps_join(Ctx *c, uint8_t *gm_)
         }
         N += C->n_vis;
         rpu_thr[0].slots += C->slots;
+    }
+    if (__builtin_expect(nan3(vcc, vce), 0)) {   /* (a NaN: again, exactly, chunk after chunk) */
+        float bc[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, be[4] = { neg_max, neg_max, neg_max, neg_max };
+        for (int ci = 0; ci < RPS_CH; ci++)
+            for (uint32_t i = 0; i < S->ch[ci].n_vis; i++)
+                grow_bounds_exact(bc, be, GP(S->ch[ci].vis_box[i]), 1);
+        vcc = vld1q_f32(bc);
+        vce = vld1q_f32(be);
+        g_bounds_nan++;
     }
     {
         float ab[8];
@@ -4478,8 +4549,8 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
         t_sum += d;
         t_max = d > t_max ? d : t_max;
         if (++t_n == 120) {
-            rt_log("[rpu] Game::Update's 26 passes: %.3f ms a frame (worst %.3f); views by the worker %u of %u\n",
-                   t_sum / 120000.0, t_max / 1000.0, rpu_by_worker, rpu_units_all);
+            rt_log("[rpu] Game::Update's 26 passes: %.3f ms a frame (worst %.3f); views by the worker %u of %u; bounds grown again (a NaN) %u\n",
+                   t_sum / 120000.0, t_max / 1000.0, rpu_by_worker, rpu_units_all, g_bounds_nan);
             rt_log("[rpu]   memos and passes done here first %.3f ms, views here %.3f, waiting %.3f, memos kept %.3f\n",
                    rpu_t_pre / 120000.0, rpu_t_mine / 120000.0, rpu_t_wait / 120000.0, rpu_t_post / 120000.0);
             rpu_by_worker = rpu_units_all = 0;
@@ -4491,8 +4562,34 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
     if (verify_xform()) {
         /* the pass and the view lists it writes */
         static uint8_t before[0x260], mine[0x260];
-        static uint32_t checked, bad;
+        static uint32_t checked, bad, nb_n;
         const uint64_t RP = c->x[0];
+        /* MINA_VERIFY_NANBOX=1 (with MINA_VERIFY_XFORM): every 8th call one value of the first
+         * object's box (the first page's) made a NaN or an infinity, by turns: negative and positive
+         * quiet NaNs with payloads, a signaling NaN, +-inf (inf - inf), both of a center and its
+         * extent; put back after the two runs */
+        static int nbt = -1;
+        if (nbt < 0)
+            nbt = getenv("MINA_VERIFY_NANBOX") != NULL;
+        uint8_t *const gm_ = g_mem;
+        uint32_t nb_at = 0, nb_old[6];
+        if (nbt && (checked & 7) == 0 && lp(RP + 0x138)) {
+            const uint32_t page = (uint32_t)lp(lp(RP + 0x130));
+            for (uint32_t j = 0; j < 256 && !nb_at; j++)
+                if (lp(page + 8 * j))
+                    nb_at = page + 0x4800 + 0x18 * j;
+            if (nb_at) {
+                static const uint32_t val[] = { 0xffc00000u, 0x7fc00000u, 0xffc12345u, 0x7fc00abcu, 0xff800001u,
+                                                0x7f800000u, 0xff800000u };
+                static uint32_t turn;
+                uint32_t *b = (uint32_t *)G(nb_at);
+                memcpy(nb_old, b, 24);
+                const uint32_t t = turn++;
+                b[t % 6] = val[t / 6 % 7];
+                if (t % 5 == 0)                  /* (and another one of the same axis: two NaNs) */
+                    b[(t % 6 + 3) % 6] = val[(t / 6 + 2) % 7];
+            }
+        }
         memcpy(before, G(RP), sizeof before);
         Ctx save = *c;
         render_pass_update(c);
@@ -4511,11 +4608,18 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
             }
         }
         /* the lists grew (reallocated): the game's code would free them again */
-        if (memcmp(before + 0x1f0, mine + 0x1f0, 0x60) != 0)
+        if (memcmp(before + 0x1f0, mine + 0x1f0, 0x60) != 0) {
+            if (nb_at)
+                memcpy(G(nb_at), nb_old, 24);
             return;
+        }
         memcpy(G(RP), before, sizeof before);
         *c = save;
         f_1e13ac_orig(c);
+        if (nb_at) {
+            memcpy(G(nb_at), nb_old, 24);
+            nb_n++;
+        }
         checked++;
         int diff = memcmp(mine, G(RP), sizeof mine) != 0;
         for (int v = 0; v < 5 && !diff; v++)
@@ -4535,7 +4639,7 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
             }
         }
         if ((checked & 0x3ff) == 0)
-            rt_log("[verify] RenderPass::Update: %u calls checked, %u differ\n", checked, bad);
+            rt_log("[verify] RenderPass::Update: %u calls checked, %u differ (%u with a NaN or inf put in a box)\n", checked, bad, nb_n);
         return;
     }
     render_pass_update(c);
@@ -8156,6 +8260,7 @@ static void pin_to_core(int core, const char *what)
 #endif
 }
 void f_1ced98_orig(Ctx *c);
+void rt_tslot_set(int k, int on);     /* (memory.c: this thread's slot for its own caches) */
 void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
 {
     pin_to_core(0, "game thread");
@@ -8163,6 +8268,7 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
         void hle_set_thread(int k);
         hle_set_thread(1);
     }
+    rt_tslot_set(1, 1);
     {
         extern uint32_t g_game_tid;
         g_game_tid = c->thread_id;
@@ -8189,6 +8295,7 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
             rt_log("[thread] frame semaphore %#llx starts at %d\n", (unsigned long long)sem, n);
     }
     f_1ced98_orig(c);
+    rt_tslot_set(1, 0);
 }
 void f_1dfccc_orig(Ctx *c);
 void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
@@ -8198,7 +8305,9 @@ void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
         void hle_set_thread(int k);
         hle_set_thread(0);
     }
+    rt_tslot_set(0, 1);
     f_1dfccc_orig(c);
+    rt_tslot_set(0, 0);
 }
 void f_d033c_orig(Ctx *c);
 void nat__ZN7ycAudio5Mixer10ThreadMainEPv(Ctx *c)
@@ -13893,6 +14002,19 @@ void f_1e4b5c_orig(Ctx *c);
 #define SCRATCH_POOL 16
 static uint32_t scratch_known[SCRATCH_POOL], scratch_free[SCRATCH_POOL];
 static int nscratch_known, nscratch_free;
+/* (Free, every call, any size: scratch_known only grows, an entry written before the count that
+ * shows it (release store, acquire load): an address not among the known ones is the game's
+ * Free's without the lock; a known one is taken back under it as before. A scratch block is
+ * known before Alloc hands it out, so a Free of it never races its own entry. MINA_LK_AB bit 4:
+ * the lock every time) */
+static int scratch_is_known(uint32_t a)
+{
+    const int n = __atomic_load_n(&nscratch_known, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (scratch_known[i] == a)
+            return 1;
+    return 0;
+}
 static pthread_mutex_t scratch_lock = PTHREAD_MUTEX_INITIALIZER;
 void nat__ZN14ycSysAllocator5AllocEyy11ycAllocInfoPKcjy(Ctx *c)
 {
@@ -13918,15 +14040,36 @@ void nat__ZN14ycSysAllocator5AllocEyy11ycAllocInfoPKcjy(Ctx *c)
     f_1e4b08_orig(c);
     if (scratch && c->x[0]) {
         pthread_mutex_lock(&scratch_lock);
-        if (nscratch_known < SCRATCH_POOL)
-            scratch_known[nscratch_known++] = (uint32_t)c->x[0];
+        if (nscratch_known < SCRATCH_POOL) {
+            scratch_known[nscratch_known] = (uint32_t)c->x[0];
+            __atomic_store_n(&nscratch_known, nscratch_known + 1, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&scratch_lock);
     }
 }
+static void ycsys_free(Ctx *c);
 void nat__ZN14ycSysAllocator4FreeEPvy(Ctx *c)
 {
+    extern int g_lk_ab;
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        void lk_meas(int m, uint64_t i0);
+        const uint64_t i0 = v3k_icount();
+        ycsys_free(c);
+        lk_meas(2, i0);
+        return;
+    }
+    ycsys_free(c);
+}
+static void ycsys_free(Ctx *c)
+{
     const uint32_t a = (uint32_t)c->x[1];
-    if (a) {
+    extern int g_lk_old;
+    if (a && ((g_lk_old & 4) || scratch_is_known(a))) {
+        extern int g_lk_ab;
+        if (g_lk_ab) {
+            void lk_cnt(int k);
+            lk_cnt(3);
+        }
         pthread_mutex_lock(&scratch_lock);
         for (int i = 0; i < nscratch_known; i++)
             if (scratch_known[i] == a) {

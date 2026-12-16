@@ -49,6 +49,17 @@
 static int gxd_mode = -1;                       /* 0 every call, 1 left out, 2 by turns, 3 verify */
 static uint32_t gxd_turn = 32;
 uint32_t g_gxd_frame;                           /* the renderer's presents (metal.c) */
+static int turn_bit;                            /* g_gxd_frame's A/B turn (0, 1), set after each present */
+static int fast_ab;                             /* MINA_GXD_FAST_AB: gxd_SetFragmentTexture's own path by turns */
+static int fast_verify;                         /* MINA_VERIFY_FAST */
+/* runtime/vitagl/vprog-memo.patch: on in this frame (set after each present), checked; its entries'
+ * generation (vitaGL's links and shader releases, and here a program unregistered) */
+int mina_vpm_on, mina_vpm_verify;
+uint32_t g_gxd_vpm_gen;
+static int vpm_mode = -1, vpm_ab;
+static uint64_t vpm_checked, vpm_bad;
+static uint64_t fv_left, fv_bad;
+int g_gxd_count;                                /* MINA_VGLCOUNT on (scenelog.c): gxd counts the streams */
 uint32_t g_gxd_skipped;
 uint64_t g_gxd_ic[2], g_gxd_frames[2], g_gxd_other_us[2];
 static void init(void)
@@ -58,16 +69,22 @@ static void init(void)
     gxd_mode = v && *v && *v != '0' ? 3 : e && *e && *e != '0' ? 0 : ab && *ab && *ab != '0' ? 2 : 1;
     if (t && atoi(t) > 0)
         gxd_turn = (uint32_t)atoi(t);
+    const char *fab = getenv("MINA_GXD_FAST_AB");
+    fast_ab = fab && *fab && *fab != '0';
+    fast_verify = gxd_mode == 1 && getenv("MINA_VERIFY_FAST") != NULL;
     static const char *const what[] = { "all made (MINA_NO_GXD)", "left out", "left out by turns (MINA_GXD_AB)",
                                         "all made, checked (MINA_VERIFY_GXD)" };
-    rt_log("[gxd] redundant sceGxm setters %s; turns of %u frames\n", what[gxd_mode], (unsigned)gxd_turn);
+    rt_log("[gxd] redundant sceGxm setters %s; turns of %u frames%s\n", what[gxd_mode], (unsigned)gxd_turn,
+           fast_ab ? "; sceGxmSetFragmentTexture's own path by turns (MINA_GXD_FAST_AB)" : "");
+    if (fast_verify)
+        rt_log("[gxd] MINA_VERIFY_FAST: each setter left out checked against the calls made\n");
 }
 /* 1 when this frame leaves calls out */
 static inline int on(void)
 {
     if (gxd_mode < 0)
         init();
-    return gxd_mode == 1 || (gxd_mode == 2 && (g_gxd_frame / gxd_turn & 1));
+    return gxd_mode == 1 || (gxd_mode == 2 && turn_bit);
 }
 int gxd_frame_leaves_out(void)
 {
@@ -85,13 +102,32 @@ int gxd_turn_of(uint32_t frame)
  * turn before and after it is of that turn's frames). Called by metal.c after each present. */
 void gxd_turn_tag(void)
 {
+    if (gxd_mode < 0)
+        init();
+    turn_bit = (int)(g_gxd_frame / gxd_turn & 1);
     static int tag = -1;
     if (tag < 0)
         tag = getenv("MINA_GXD_TAG") != NULL;
-    if (!tag || gxd_mode != 2 || g_gxd_frame % gxd_turn)
+    int mina_pack_mode(void);
+    extern int g_pack_ab;
+    (void)mina_pack_mode();
+    if (vpm_mode < 0) {
+        const char *e = getenv("MINA_NO_VPM"), *ab = getenv("MINA_VPM_AB");
+        vpm_ab = ab && *ab && *ab != '0';
+        vpm_mode = e && *e && *e != '0' ? 0 : 1;
+        mina_vpm_verify = getenv("MINA_VERIFY_VPM") != NULL;
+        rt_log("[vpm] glDrawElements' vertex program %s%s\n",
+               !vpm_mode ? "asked of vitaGL each draw (MINA_NO_VPM)" : vpm_ab ? "kept by turns (MINA_VPM_AB)" : "kept per program",
+               mina_vpm_verify ? "; checked (MINA_VERIFY_VPM)" : "");
+    }
+    mina_vpm_on = vpm_mode && (!vpm_ab || turn_bit);
+    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab && !vpm_ab) || g_gxd_frame % gxd_turn)
         return;
     char b[48];
-    int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn), on() ? "leftout" : "made");
+    int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn),
+                     vpm_ab ? (mina_vpm_on ? "leftout" : "made")
+                     : fast_ab ? (turn_bit ? "leftout" : "made")
+                     : g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");
     SceUID fd = sceIoOpen("ux0:data/mina/gxd_turn.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
         sceIoWrite(fd, b, n);
@@ -142,20 +178,26 @@ static inline void same_ctx(SceGxmContext *c)
         memset(R.ok, 0, sizeof R.ok);
     }
 }
-static inline int holds(const State *s, int slot, const uint32_t *a, int n)
+static inline __attribute__((always_inline)) int holds(const State *s, int slot, const uint32_t *a, int n)
 {
-    return s->ok[slot] && !memcmp(s->v[slot], a, (size_t)n * 4);
+    if (!s->ok[slot])
+        return 0;
+    for (int k = 0; k < n; k++)
+        if (s->v[slot][k] != a[k])
+            return 0;
+    return 1;
 }
-static inline void put(State *s, int slot, const uint32_t *a, int n, int good)
+static inline __attribute__((always_inline)) void put(State *s, int slot, const uint32_t *a, int n, int good)
 {
     if (good) {
-        memcpy(s->v[slot], a, (size_t)n * 4);
+        for (int k = 0; k < n; k++)
+            s->v[slot][k] = a[k];
         s->ok[slot] = 1;
     } else
         s->ok[slot] = 0;
 }
 /* before a setter: 1 to leave it out */
-static int left_out(int slot, const uint32_t *a, int n, int *would)
+static inline __attribute__((always_inline)) int left_out(int slot, const uint32_t *a, int n, int *would)
 {
     *would = holds(&K, slot, a, n);
     if (*would && on()) {
@@ -165,7 +207,7 @@ static int left_out(int slot, const uint32_t *a, int n, int *would)
     return 0;
 }
 /* after a setter made (good: it succeeded) */
-static void after_made(int slot, const uint32_t *a, int n, int good, int would)
+static inline __attribute__((always_inline)) void after_made(int slot, const uint32_t *a, int n, int good, int would)
 {
     if (verifying()) {
         if (!would)
@@ -174,23 +216,62 @@ static void after_made(int slot, const uint32_t *a, int n, int good, int would)
     } else
         put(&K, slot, a, n, good);
 }
+/* MINA_VERIFY_FAST (with gxd's calls left out, by turns of its own path or not): R records every
+ * setter made (all of vitaGL's pass here, and a reserve makes its slot unknown: what the context
+ * holds); each one left out has to find there the words it was given */
+static void fast_check(int slot, const uint32_t *w, int n)
+{
+    fv_left++;
+    if (!holds(&R, slot, w, n) && fv_bad++ < 8)
+        rt_log("[verify] fast: slot %d left out with words %08x %08x the context does not hold\n", slot, (unsigned)w[0],
+               n > 1 ? (unsigned)w[1] : 0u);
+    if ((fv_left & 65535) == 0)
+        rt_log("[verify] fast: %llu setters left out checked, %llu differ\n", (unsigned long long)fv_left,
+               (unsigned long long)fv_bad);
+}
+/* gxd's own path: calls left out, nothing checked (gxd_mode 1; MINA_GXD_FAST_AB=1: in one turn of
+ * two): SETTER's decision and record without the mode tests */
+static inline __attribute__((always_inline)) int fast_path(void)
+{
+    return gxd_mode == 1 && (!fast_ab || turn_bit);
+}
 #define SETTER(slot, n, call, ret, ...)                                                            \
     do {                                                                                           \
         const uint32_t a_[] = { __VA_ARGS__ };                                                     \
-        int would_;                                                                                \
-        if (left_out(slot, a_, n, &would_))                                                        \
-            return ret;                                                                            \
-        call;                                                                                      \
-        after_made(slot, a_, n, good_, would_);                                                          \
+        if (fast_path()) {                                                                         \
+            if (holds(&K, slot, a_, n)) {                                                          \
+                g_gxd_skipped++;                                                                   \
+                if (fast_verify)                                                                   \
+                    fast_check(slot, a_, n);                                                       \
+                return ret;                                                                        \
+            }                                                                                      \
+            call;                                                                                  \
+            put(&K, slot, a_, n, good_);                                                           \
+        } else {                                                                                   \
+            int would_;                                                                            \
+            if (left_out(slot, a_, n, &would_))                                                    \
+                return ret;                                                                        \
+            call;                                                                                  \
+            after_made(slot, a_, n, good_, would_);                                                \
+        }                                                                                          \
+        if (fast_verify)                                                                           \
+            put(&R, slot, a_, n, good_);                                                           \
     } while (0)
 
+uint64_t g_gxd_streams[4];                      /* the streams vitaGL asks for, made: by A/B turn (scenelog.c) */
+static const void *pk_stream[SCE_GXM_MAX_VERTEX_STREAMS];   /* MINA_VERIFY_PACK: what the context holds */
+static const SceGxmVertexProgram *pk_vprog;
 int gxd_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p)
 {
     same_ctx(c);
+    if (i < SCE_GXM_MAX_VERTEX_STREAMS)
+        pk_stream[i] = p;
+    if (g_gxd_count)
+        g_gxd_streams[turn_bit]++;
     if (i >= SCE_GXM_MAX_VERTEX_STREAMS)
         return sceGxmSetVertexStream(c, i, p);
     int r, good_;
-    SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0), 0, (uint32_t)p);
+    SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0, g_gxd_count ? (void)g_gxd_streams[2 + turn_bit]++ : (void)0), 0, (uint32_t)p);
     return r;
 }
 static inline void tex_words(uint32_t *w, const SceGxmTexture *t)
@@ -202,6 +283,27 @@ int gxd_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture
     same_ctx(c);
     if (i >= SCE_GXM_MAX_TEXTURE_UNITS || !t)
         return sceGxmSetFragmentTexture(c, i, t);
+    if (fast_path()) {
+        /* left out, nothing checked: SETTER's work with the words read once and no mode tests
+         * (~3 a draw; MINA_GXD_FAST_AB=1: by turns, SETTER's in the others) */
+        const uint32_t *tw = (const uint32_t *)t;
+        const int slot = S_FTEX + (int)i;
+        uint32_t *k = K.v[slot];
+        if (K.ok[slot] && k[0] == tw[0] && k[1] == tw[1] && k[2] == tw[2] && k[3] == tw[3]) {
+            g_gxd_skipped++;
+            if (fast_verify)
+                fast_check(slot, tw, 4);
+            return 0;
+        }
+        const int r = sceGxmSetFragmentTexture(c, i, t);
+        if (r == 0)
+            k[0] = tw[0], k[1] = tw[1], k[2] = tw[2], k[3] = tw[3], K.ok[slot] = 1;
+        else
+            K.ok[slot] = 0;
+        if (fast_verify)
+            put(&R, slot, tw, 4, r == 0);
+        return r;
+    }
     uint32_t w[4];
     tex_words(w, t);
     int r, good_;
@@ -222,6 +324,7 @@ int gxd_SetVertexTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture *
 void gxd_SetVertexProgram(SceGxmContext *c, const SceGxmVertexProgram *p)
 {
     same_ctx(c);
+    pk_vprog = p;
     int good_;
     SETTER(S_VPROG, 1, (sceGxmSetVertexProgram(c, p), good_ = p != NULL), , (uint32_t)p);
 }
@@ -272,6 +375,108 @@ int gxd_EndScene(SceGxmContext *c, const SceGxmNotification *v, const SceGxmNoti
     forget();
     return sceGxmEndScene(c, v, fr);
 }
+/* The packed stream (runtime/vitagl/packed-stream.patch, vitaGL's draws): attributes that vitaGL
+ * reads from one buffer at one stride through a stream each (each set to the same address) read
+ * through stream 0 alone, one sceGxmSetVertexStream a draw. mina_pack_mode(): 1 one stream;
+ * MINA_NO_PACK=1 0 (vitaGL's way); MINA_PACK_AB=1 by turns of MINA_GXD_TURN frames (a stream each,
+ * one stream). MINA_VERIFY_PACK=1: at each of those draws vitaGL tells (mina_pack_ref) what each
+ * attribute would read a stream an attribute (the address, the stride, the index source, its
+ * format, size and register); at sceGxmDraw that is compared with what it reads: the attributes and
+ * streams the bound vertex program was made with (kept at sceGxmShaderPatcherCreateVertexProgram)
+ * and the addresses the streams were set to. */
+int g_pack_ab;
+int mina_pack_verify;
+static int pack_mode_ = -1;
+uint32_t g_pack_draws, g_pack_one;              /* the draws that told, those with one stream */
+int mina_pack_mode(void)
+{
+    if (pack_mode_ < 0) {
+        const char *e = getenv("MINA_NO_PACK"), *ab = getenv("MINA_PACK_AB");
+        mina_pack_verify = getenv("MINA_VERIFY_PACK") != NULL;
+        g_pack_ab = ab && *ab && *ab != '0';
+        pack_mode_ = e && *e && *e != '0' ? 0 : 1;
+        if (gxd_mode < 0)
+            init();
+        rt_log("[pack] packed attributes %s%s\n", !pack_mode_ ? "a stream each (MINA_NO_PACK)" : g_pack_ab ? "by turns (MINA_PACK_AB: a stream each, one)" : "through one stream",
+               mina_pack_verify ? "; checked (MINA_VERIFY_PACK)" : "");
+    }
+    if (pack_mode_ && g_pack_ab)
+        return turn_bit;
+    return pack_mode_;
+}
+/* the vertex programs' layouts, by address */
+enum { PL = 512 };
+typedef struct {
+    const SceGxmVertexProgram *p;
+    SceGxmShaderPatcherId id;
+    uint8_t na, ns;
+    SceGxmVertexAttribute at[16];
+    SceGxmVertexStream st[16];
+} Layout;
+static Layout pl[PL];
+static Layout *pl_find(const SceGxmVertexProgram *p, int add)
+{
+    uint32_t h = ((uint32_t)p >> 4) * 2654435761u >> 23;      /* 9 bits */
+    for (int k = 0; k < PL; k++, h = (h + 1) & (PL - 1)) {
+        if (pl[h].p == p)
+            return &pl[h];
+        if (!pl[h].p)
+            return add ? &pl[h] : NULL;
+    }
+    return NULL;
+}
+typedef struct {
+    uint32_t addr, stride, src, fmt, comps, reg;
+} Fetch;
+static Fetch pk_ref[16];
+static int pk_ref_n = -1;
+static uint64_t pk_checked, pk_attrs, pk_bad, pk_unknown;
+void mina_pack_ref(const SceGxmVertexAttribute *at, const SceGxmVertexStream *st, int n, void *const *bases)
+{
+    g_pack_draws++;
+    if (n > 16)
+        n = 16;
+    for (int i = 0; i < n; i++)
+        pk_ref[i] = (Fetch){ (uint32_t)bases[i] + at[i].offset, st[i].stride, st[i].indexSource, at[i].format,
+                             at[i].componentCount, at[i].regIndex };
+    pk_ref_n = n;
+}
+static void pack_check(void)
+{
+    if (pk_ref_n < 0)
+        return;
+    const Layout *l = pl_find(pk_vprog, 0);
+    if (!l || l->na != pk_ref_n) {
+        if (pk_unknown++ < 4)
+            rt_log("[verify] pack: vertex program %p %s\n", (const void *)pk_vprog, l ? "with another attribute count" : "not seen made");
+    } else {
+        pk_checked++;
+        if (l->ns == 1)
+            g_pack_one++;
+        for (int i = 0; i < l->na; i++) {
+            const SceGxmVertexAttribute *a = &l->at[i];
+            const int s = a->streamIndex;
+            const Fetch f = { (uint32_t)pk_stream[s & 15] + a->offset, l->st[s & 15].stride, l->st[s & 15].indexSource,
+                              a->format, a->componentCount, a->regIndex };
+            pk_attrs++;
+            if (s >= l->ns || memcmp(&f, &pk_ref[i], sizeof f)) {
+                if (pk_bad++ < 8)
+                    rt_log("[verify] pack: draw %llu attribute %d reads %08x stride %u (stream %d), vitaGL's way %08x stride %u\n",
+                           (unsigned long long)pk_checked, i, (unsigned)f.addr, (unsigned)f.stride, s, (unsigned)pk_ref[i].addr,
+                           (unsigned)pk_ref[i].stride);
+            }
+        }
+    }
+    pk_ref_n = -1;
+    if ((pk_checked & 8191) == 0 && pk_checked)
+        rt_log("[verify] pack: %llu draws checked (%llu attributes, %llu with one stream), %llu differ; %llu with a program not known\n",
+               (unsigned long long)pk_checked, (unsigned long long)pk_attrs, (unsigned long long)g_pack_one,
+               (unsigned long long)pk_bad, (unsigned long long)pk_unknown);
+}
+/* The vertex programs: sceGxmShaderPatcherCreateVertexProgram's calls (vitaGL's table missed),
+ * the programs it gave (by address: [0] several streams, [1] one), those past the table (PL) */
+uint32_t g_vp_creates, g_vp_programs[2], g_vp_untracked;
+
 /* a program made or unregistered: another can now have a known one's address */
 static void forget_programs(void)
 {
@@ -282,7 +487,26 @@ int gxd_ShaderPatcherCreateVertexProgram(SceGxmShaderPatcher *sp, SceGxmShaderPa
                                          SceGxmVertexProgram **out)
 {
     forget_programs();
-    return sceGxmShaderPatcherCreateVertexProgram(sp, id, at, na, st, ns, out);
+    if (pack_mode_ < 0)
+        (void)mina_pack_mode();
+    const int r = sceGxmShaderPatcherCreateVertexProgram(sp, id, at, na, st, ns, out);
+    g_vp_creates++;
+    if (r == 0 && out && *out && na <= 16 && ns <= 16) {
+        Layout *l = pl_find(*out, 1);
+        if (!l)
+            g_vp_untracked++;
+        else {
+            if (l->p != *out)
+                g_vp_programs[ns == 1]++;
+            l->p = *out;
+            l->id = id;
+            l->na = (uint8_t)na;
+            l->ns = (uint8_t)ns;
+            memcpy(l->at, at, na * sizeof *at);
+            memcpy(l->st, st, ns * sizeof *st);
+        }
+    }
+    return r;
 }
 int gxd_ShaderPatcherCreateFragmentProgram(SceGxmShaderPatcher *sp, SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat of,
                                            SceGxmMultisampleMode ms, const SceGxmBlendInfo *bi, const SceGxmProgram *vp,
@@ -299,7 +523,20 @@ int gxd_ShaderPatcherCreateMaskUpdateFragmentProgram(SceGxmShaderPatcher *sp, Sc
 int gxd_ShaderPatcherForceUnregisterProgram(SceGxmShaderPatcher *sp, SceGxmShaderPatcherId id)
 {
     forget_programs();
+    g_gxd_vpm_gen++;
     return sceGxmShaderPatcherForceUnregisterProgram(sp, id);
+}
+/* MINA_VERIFY_VPM: at a draw the memo serves, what vitaGL picks all the same */
+void mina_vpm_check(const SceGxmVertexProgram *memo, int memo_one, const SceGxmVertexProgram *made, int made_one)
+{
+    vpm_checked++;
+    if ((memo != made || memo_one != made_one) && vpm_bad++ < 8)
+        rt_log("[verify] vpm: draw %llu: the memo's program %p (%s stream), vitaGL's %p (%s)\n",
+               (unsigned long long)vpm_checked, (const void *)memo, memo_one ? "one" : "a stream an attribute",
+               (const void *)made, made_one ? "one" : "a stream an attribute");
+    if ((vpm_checked & 65535) == 0)
+        rt_log("[verify] vpm: %llu draws checked, %llu differ\n", (unsigned long long)vpm_checked,
+               (unsigned long long)vpm_bad);
 }
 
 /* the fixed-function setters */
@@ -369,6 +606,8 @@ int gxd_Draw(SceGxmContext *c, SceGxmPrimitiveType pt, SceGxmIndexFormat it, con
         same_ctx(c);
         verify_draw();
     }
+    if (mina_pack_verify)
+        pack_check();
     return sceGxmDraw(c, pt, it, ix, n);
 }
 int gxd_DrawInstanced(SceGxmContext *c, SceGxmPrimitiveType pt, SceGxmIndexFormat it, const void *ix, unsigned int n,
@@ -378,6 +617,8 @@ int gxd_DrawInstanced(SceGxmContext *c, SceGxmPrimitiveType pt, SceGxmIndexForma
         same_ctx(c);
         verify_draw();
     }
+    if (mina_pack_verify)
+        pack_check();
     return sceGxmDrawInstanced(c, pt, it, ix, n, wrap);
 }
 

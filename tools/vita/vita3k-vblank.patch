@@ -1,0 +1,50 @@
+Vita3K: wait_vblank's lost wakeup. Applies on top of vita3k-icount.patch; Vita3K-vblank.app in the
+slots is the fork + vita3k-icount.patch + this (so it also answers v3k_icount), and
+tools/run_vita3k.sh takes it when the slot has it.
+
+wait_vblank() checks `status == run` under the waiting thread's mutex and then sleeps on
+status_cond; vblank_sync_thread() set the status to run and notified WITHOUT that mutex. A notify
+between the check and the sleep was lost, and the entry already erased from vblank_wait_infos:
+nothing woke the thread again. Seen as boots that never reached the title (2 of 39): the
+SceGxmDisplayQueue thread in wait_vblank for good, the renderer blocked pushing to the full
+display queue (the game's watchdog: "vitaGL swap stage 1 (display queue)"), the game log stopped.
+With this: 39 of 39 boots to the title.
+
+diff --git a/vita3k/display/src/display.cpp b/vita3k/display/src/display.cpp
+index 35383cd..28e1a4a 100644
+--- a/vita3k/display/src/display.cpp
++++ b/vita3k/display/src/display.cpp
+@@ -39,6 +39,12 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+     DisplayState &display = emuenv.display;
+
+     while (!display.abort.load()) {
++        // the threads whose vblank came: woken once display.mutex is released, each under its
++        // own mutex. wait_vblank checks its status under that mutex, then sleeps: a status set
++        // and notified without it, between the check and the sleep, was lost, and the thread
++        // (no longer in vblank_wait_infos) slept for good (a display queue that never moved).
++        // The waiter takes its mutex, then display.mutex: so not the other way round here.
++        std::vector<ThreadStatePtr> to_wake;
+         {
+             const std::lock_guard<std::mutex> guard(display.mutex);
+
+@@ -66,15 +72,17 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+             for (std::size_t i = 0; i < display.vblank_wait_infos.size();) {
+                 auto &vblank_wait_info = display.vblank_wait_infos[i];
+                 if (vblank_wait_info.target_vcount <= display.vblank_count) {
+-                    ThreadStatePtr target_wait = vblank_wait_info.target_thread;
+-
+-                    target_wait->update_status(ThreadStatus::run);
++                    to_wake.push_back(vblank_wait_info.target_thread);
+                     display.vblank_wait_infos.erase(display.vblank_wait_infos.begin() + i);
+                 } else {
+                     i++;
+                 }
+             }
+         }
++        for (auto &t : to_wake) {
++            const std::lock_guard<std::mutex> thread_guard(t->mutex);
++            t->update_status(ThreadStatus::run);
++        }
+         const auto time_ms = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+         const auto time_left = TARGET_MICRO_PER_FRAME - (time_ms % TARGET_MICRO_PER_FRAME);
+         std::this_thread::sleep_for(std::chrono::microseconds(time_left));

@@ -33,10 +33,10 @@ until grep -aq "device state 6" "$D/mina.log" 2> /dev/null; do
     [ $i -gt ${START_WAIT:-240} ] && { echo "the climb did not start" >&2; "$ROOT/tools/vita/stop.sh"; exit 1; }
 done
 "$ROOT/tools/vita/vkey.sh" "" up:2 left:1.2 left:0.6
-cp "$P" "$OUT/p0.txt"
+"$ROOT/tools/vita/profile_snap.sh" "$P" "$OUT/p0.txt"
 n0=$(wc -l < "$D/mina.log" | tr -d " ")
 "$ROOT/tools/vita/vkey.sh" "$OUT/ivy.png" left:0.8 "wait:${MEASURE:-6}"
-cp "$P" "$OUT/p1.txt"
+"$ROOT/tools/vita/profile_snap.sh" "$P" "$OUT/p1.txt"
 tail -n +"$n0" "$D/mina.log" | grep -a '^\[fps\]' > "$OUT/fps.txt"
 grep -a "player state" "$D/mina.log" | tail -1
 "$ROOT/tools/vita/stop.sh" > /dev/null 2>&1

@@ -1,0 +1,108 @@
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -495,6 +495,14 @@
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
+ 
++// Mina: MINA_VGLCOUNT's marks (runtime/src/scenelog.c: Vita3K's instruction count at each, the
++// instructions between two marks summed by the later one's number)
++extern int mina_vgl_marks;
++extern void mina_vgl_mark(int k);
++#define VGL_MARK(k) \
++	if (mina_vgl_marks) \
++		mina_vgl_mark(k);
++
+ // Mina: packed attributes read through one vertex stream (one sceGxmSetVertexStream a draw instead
+ // of one an attribute). The runtime's mina_pack_mode() says whether (runtime/src/gxd.c:
+ // MINA_NO_PACK, MINA_PACK_AB); with mina_pack_verify set, each draw tells the runtime what each
+@@ -1395,9 +1403,11 @@
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+ 	program *p = &progs[cur_program - 1];
++	VGL_MARK(0)
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+ 	setup_frag_program();
++	VGL_MARK(10)
+ 
+ 	// Uploading fragment textures on relative texture units
+ 	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
+@@ -1433,7 +1443,9 @@
+ 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+ 				tex->overridden = GL_FALSE;
+ 			}
++	VGL_MARK(11)
+ 			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
++	VGL_MARK(12)
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
+ 			if (info) {
+@@ -1538,6 +1550,7 @@
+ #endif
+ #endif
+ 
++	VGL_MARK(1)
+ 	// Aligning attributes
+ 	SceGxmVertexAttribute *attributes;
+ 	SceGxmVertexStream *streams;
+@@ -1586,6 +1599,7 @@
+ 		is_full_vbo = GL_FALSE;
+ #endif
+ 
++	VGL_MARK(2)
+ 	// Detecting highest index value
+ 	if (!is_full_vbo && !top_idx) {
+ 		if ((index_type & 1) == 0)
+@@ -1631,6 +1645,7 @@
+ 		}
+ 	}
+ #else
++	VGL_MARK(3)
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+@@ -1669,6 +1684,7 @@
+ 	handle_speedhack_attrib();
+ #endif
+ 
++	VGL_MARK(4)
+ #ifndef INDICES_SPEEDHACK
+ 	// Check if highest index is small enough for 16 bit usage and if so, downgrade to 16 bit vertex sources for faster emitted code
+ 	if (top_idx && top_idx < 0xFFFF) {
+@@ -1687,11 +1703,13 @@
+ 	}
+ #endif
+ 
++	VGL_MARK(5)
+ 	// Uploading new vertex program
+ #if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	if (mina_pack_verify)
+ 		pack_report(p, attributes, streams, is_packed, ptrs);
+ 	const int one_stream = is_packed && mina_pack_mode() && pack_one_stream(p, attributes, streams);
++	VGL_MARK(13)
+ 	if (one_stream)
+ 		patch_vertex_program(p->vshader->id, pack_attrs, p->attr_num, streams, 1, &p->vprog);
+ 	else
+@@ -1700,11 +1718,14 @@
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
+ #endif
++	VGL_MARK(14)
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
++	VGL_MARK(6)
+ 	// Uploading both fragment and vertex uniforms data
+ 	upload_uniforms();
+ 
++	VGL_MARK(7)
+ 	// Uploading vertex streams
+ 	for (int i = 0; i < p->attr_num; i++) {
+ 		uint8_t attr_idx = p->attr_map[i];
+@@ -1732,6 +1753,7 @@
+ 			}
+ 		}
+ 	}
++	VGL_MARK(8)
+ #ifdef HAVE_PROFILING
+ 	shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
+ 	shaders_draw_cnt++;

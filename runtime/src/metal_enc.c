@@ -8,6 +8,7 @@
 #include <psp2/kernel/processmgr.h>
 #endif
 #include "metal_gl.h"
+#include "mem_ne.h"
 
 #include <string.h>
 #include <time.h>
@@ -2303,6 +2304,7 @@ static void batch_key(BKey *k, REnc *e, MPipeline *p)
  * reference, cull/winding, viewport/scissor, depth bias, a texture, a sampler, a texture other
  * than the first binding: the palettes) */
 uint32_t g_key_why[8];
+uint32_t g_key_same[3];
 static void key_why(const BKey *a, const BKey *b)
 {
     if (a->ds != b->ds)
@@ -2325,6 +2327,20 @@ static void key_why(const BKey *a, const BKey *b)
     g_key_why[5] += tex;
     g_key_why[6] += samp;
     g_key_why[7] += later;
+    if (later && !(a->tex[0] != b->tex[0])) {
+        /* only bindings past the first differ: the same bytes in each (0), other bytes (1), unknown (2) */
+        int kind = 0;
+        for (int i = 1; i < 8 && kind < 2; i++) {
+            if (a->tex[i] == b->tex[i])
+                continue;
+            const MTexture *x = a->tex[i] ? objc_host(a->tex[i]) : NULL, *y = b->tex[i] ? objc_host(b->tex[i]) : NULL;
+            if (!x || !y || !x->chash_ok || !y->chash_ok)
+                kind = 2;
+            else if (x->chash != y->chash || x->format != y->format || x->width != y->width || x->height != y->height)
+                kind = 1;
+        }
+        g_key_same[kind]++;
+    }
     /* MINA_KEYLOG=K: each texture change of every K-th frame (the one after a MINA_FRAMELOG one) */
     static int keylog = -1;
     if (keylog < 0) {
@@ -2405,6 +2421,34 @@ static BPlan *batch_plan(MPipeline *p, MPipeline *bp)
     bp->bplan = pl;
     return pl;
 }
+/* ---- the draw path's "do these bytes differ": mem_ne.h. Out of line here: the MINA_DC_AB turns
+ * that run it as before (g_dc_old 4: the C library's memcmp; 8: a call to the NEON compare, its
+ * fixed cost, as before it was inlined) and the MINA_VERIFY_NE check */
+int g_verify_ne;
+void metal_dc_ne_init(void)
+{
+    static int done;
+    if (!done) {
+        done = 1;
+        g_verify_ne = getenv("MINA_VERIFY_NE") != NULL;
+    }
+}
+__attribute__((noinline)) int metal_dc_ne(const void *a, const void *b, uint32_t n)
+{
+    if (g_dc_old & 4)
+        return memcmp(a, b, n) != 0;
+    return mem_ne(a, b, n);
+}
+__attribute__((noinline)) void metal_ne_check(const void *a, const void *b, uint32_t n, int r)
+{
+    static uint32_t checked, bad, ne;
+    ne += r;
+    if (r != (memcmp(a, b, n) != 0) && bad++ < 10)
+        rt_log("[verify] mem_ne: %u bytes, %d, memcmp the other\n", n, r);
+    if ((++checked & 0xffff) == 0)
+        rt_log("[verify] mem_ne: %u checked (%u differ in memory), %u answers differ\n", checked, ne, bad);
+}
+
 /* The words of every constant buffer but vcb1 the shaders read, as
  * apply_uniforms sent them: into out (0: one read was not sent, so the draw
  * would read an older value), or compared with B.ub (cmp) */
@@ -2426,8 +2470,8 @@ static inline __attribute__((always_inline)) uint32_t batch_ub(REnc *e, MPipelin
                 return 0;
             if (cmp) {
                 const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
-                if (len >= 16) {             /* (equal or not: memcmp's 16 bytes a step) */
-                    if (memcmp(x, y, len))
+                if (len >= 16) {             /* (equal or not: 32 bytes a step) */
+                    if (dc_ne(x, y, len))
                         return 0;
                 } else {
                     for (uint32_t k = 0; k < len; k += 4)
@@ -2755,6 +2799,7 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
         }
         g_ub_ab = getenv("MINA_UB_AB") != NULL;
         g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
+        metal_dc_ne_init();
     }
     if (!batch_on || g_framelog || !e->pipeline
 #if defined(__vita__)

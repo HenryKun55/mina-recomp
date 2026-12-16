@@ -21,9 +21,9 @@ until grep -aq '^\[play\]' "$DATA/mina.log" 2>/dev/null; do
     [ $waited -lt 300 ] || { echo "no gameplay after 300 s" >&2; "$ROOT/tools/vita/stop.sh"; exit 1; }
 done
 sleep 10
-cp "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/play-base.txt"
+"$ROOT/tools/vita/profile_snap.sh" "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/play-base.txt"
 sleep "$PLAY"
-cp "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/play-end.txt"
+"$ROOT/tools/vita/profile_snap.sh" "$ROOT/build-vita/vita3k-profile.txt" "$ROOT/build-vita/play-end.txt"
 "$ROOT/tools/vita/stop.sh"
 sleep 2
 printf '\n' > "$DATA/env.txt"

@@ -7,7 +7,7 @@
 # on a Vita 1000 (scale 37), and the guest sampling profiler.
 #
 # usage: tools/run_vita3k.sh [seconds]     (default 120; then this Vita3K is closed)
-# env:   VITA3K   Vita3K binary (default the local source build)
+# env:   VITA3K   Vita3K binary (default the slot's Vita3K-vblank.app, else its Vita3K.app)
 #        MHZ      emulated CPU clock (default 444; 0 = full host speed, no speed mode)
 #        GPU_SCALE  GPU model scale (default 37; 0 = off)
 #        GPU_LOG  1 = GPU model per 60 frames, 2 = also each scene of a frame
@@ -21,7 +21,14 @@ SECS=${1:-120}
 BUILD=${BUILD:-$ROOT/build-vita}
 # MINA_VITA3K: this port's own Vita3K tree (Vita3K.app, config.yml, fs/ with the firmware)
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
-VITA3K=${VITA3K:-$V3/Vita3K.app/Contents/MacOS/Vita3K}
+# Vita3K-vblank.app when the slot has it (the fork + tools/vita/vita3k-icount.patch +
+# tools/vita/vita3k-vblank.patch: no boot stuck on a lost vblank wakeup), else Vita3K.app.
+# VITA3K=<slot>/Vita3K-icount.app/... is taken as the vblank one too (it counts instructions as well).
+VB=$V3/Vita3K-vblank.app/Contents/MacOS/Vita3K
+case "${VITA3K:-}" in
+    "" | */Vita3K-icount.app/Contents/MacOS/Vita3K)
+        if [ -x "$VB" ]; then VITA3K=$VB; else VITA3K=${VITA3K:-$V3/Vita3K.app/Contents/MacOS/Vita3K}; fi;;
+esac
 UX0="$V3/fs/ux0"
 APP="$UX0/app/MINA00001"
 DATA="$UX0/data/mina"
