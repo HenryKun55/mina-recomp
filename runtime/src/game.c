@@ -2836,55 +2836,89 @@ static void tower_hit(Ctx *c, uint32_t O, uint32_t quarter)
  * object (+0x1c8..+0x1d8, its +0xf8's object, its listeners' (+0x128 list, +0x18 next) objects
  * (+8) and theirs (+0x1c8..+0x1d8, +0xf8's)); the +0xa8 position (16); the barriers' anims
  * (0x300 each, from +0x48). */
-typedef struct { uint32_t at, len, off; } TwReg;
+typedef struct { uint32_t at, len, off, kind; } TwReg;
+static uint32_t tw_kind, tw_shared;
+enum { TW_TRACE = 4096 };
+static uint32_t tw_expect[TW_TRACE];
+int g_tw_trace_on;
+uint32_t g_tw_trace[TW_TRACE], g_tw_trace_n, g_tw_pal_n;
 static TwReg tw_reg[65536];
 static uint8_t *tw_buf[3];
 static uint32_t tw_cap, tw_used, tw_n, tw_bytes;
 static void tw_add(uint32_t at, uint32_t len)
 {
-    if (!at || tw_n >= 65536)
+    if (!guest_ptr_ok(at) || !guest_ptr_ok(at + len - 1) || tw_n >= 65536)
         return;
-    tw_reg[tw_n++] = (TwReg){ at, len, tw_used };
+    tw_reg[tw_n++] = (TwReg){ at, len, tw_used, tw_kind };
     tw_used += len;
+}
+/* kinds: 0 the tiles, 5 fields the game's tile loop stores itself, 6 memory only the functions it
+ * calls (UpdateRenderFrame, ycPaletteTexture::Set) write, 3 the +0xa8 position, 4 the barriers' anims */
+static void tw_obj248(uint32_t p)
+{
+    if (!guest_ptr_ok(p))
+        return;
+    tw_kind = 6;
+    tw_add(p, 0x48);
+    tw_kind = 5;
+    tw_add(p + 40, 16);
+    tw_add(p + 60, 4);
 }
 static uint32_t tower_regions(uint32_t O, uint32_t tiles, uint32_t ntiles)
 {
     tw_n = tw_used = 0;
+    tw_kind = 0;
     tw_add(tiles, ntiles * 0xc8u);
     for (uint32_t t = 0; t < ntiles; t++) {
         const uint32_t T = tiles + t * 0xc8u;
         const int32_t cnt = (int32_t)rt_ld32(G(T + 0xc0));
         for (int32_t s = 0; s < cnt && s < 6; s++) {
             const uint32_t e = (uint32_t)rt_ld64(G(T + 32 * s));
-            if (!e)
+            if (!guest_ptr_ok(e) || !guest_ptr_ok(e + 0x290))
                 continue;
+            tw_kind = 6;
             tw_add(e + 0x150, 0x140);
             tw_add((uint32_t)rt_ld64(G(e + 0x128)), 0x100);
-            tw_add((uint32_t)rt_ld64(G(e + 0xf8)), 0x48);
+            tw_kind = 5;
+            tw_add(e + 341, 1);
+            tw_add(e + 344, 40);
+            tw_add(e + 456, 16);
+            tw_add(e + 488, 4);
+            tw_add(e + 652, 1);
+            tw_obj248((uint32_t)rt_ld64(G(e + 0xf8)));
         }
         const uint32_t o = (uint32_t)rt_ld64(G(T + 0xa0));
-        if (o) {
+        if (guest_ptr_ok(o) && guest_ptr_ok(o + 0x1d8)) {
+            tw_kind = 5;
             tw_add(o + 0x1c8, 0x10);
-            tw_add((uint32_t)rt_ld64(G(o + 0xf8)), 0x48);
-            for (uint32_t l = (uint32_t)rt_ld64(G(o + 0x128)), guard = 0; l && guard < 256; l = (uint32_t)rt_ld64(G(l + 0x18)), guard++) {
+            tw_obj248((uint32_t)rt_ld64(G(o + 0xf8)));
+            for (uint32_t l = (uint32_t)rt_ld64(G(o + 0x128)), guard = 0; guest_ptr_ok(l) && guest_ptr_ok(l + 0x20) && guard < 256;
+                 l = (uint32_t)rt_ld64(G(l + 0x18)), guard++) {
                 const uint32_t a = (uint32_t)rt_ld64(G(l + 8));
-                if (!a)
+                if (!guest_ptr_ok(a) || !guest_ptr_ok(a + 0x10))
                     continue;
+                tw_kind = 5;
                 tw_add(a + 8, 8);
                 const uint32_t b = (uint32_t)rt_ld64(G(a));
-                if (b) {
+                if (guest_ptr_ok(b) && guest_ptr_ok(b + 0x1d8)) {
+                    tw_kind = 5;
                     tw_add(b + 0x1c8, 0x10);
-                    tw_add((uint32_t)rt_ld64(G(b + 0xf8)), 0x48);
+                    tw_obj248((uint32_t)rt_ld64(G(b + 0xf8)));
                 }
             }
         }
+        tw_kind = 3;
         tw_add((uint32_t)rt_ld64(G(T + 0xa8)), 16);
     }
+    tw_kind = 4;
     for (uint32_t i = 0; i < (uint32_t)rt_ld64(G(O + 0x7b8)); i++)
         for (uint32_t pass = 0; pass < 2; pass++) {
             const uint32_t B = (uint32_t)rt_ld64(G(O + 0x7b0)) + (pass ? 0x1d0u : 0x150u) + (i << 9), size = pass ? 8 : 32;
-            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G(B + 8)); j++)
-                tw_add((uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(B)) + j * size)) + 0x48, 0x300);
+            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G(B + 8)); j++) {
+                const uint32_t a = (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(B)) + j * size));
+                if (guest_ptr_ok(a))
+                    tw_add(a + 0x48, 0x300);
+            }
         }
     if (tw_cap < tw_used) {
         tw_cap = tw_used;
@@ -2907,14 +2941,6 @@ static void tower_take(uint32_t n, int k)
     if (k == 2)     /* (regions may overlap: the first ones' bytes put back last) */
         for (uint32_t i = n; i-- > 0;)
             memcpy(G(tw_reg[i].at), tw_buf[0] + tw_reg[i].off, tw_reg[i].len);
-}
-/* 0 when the same, else 1 + the first region that differs */
-static int tower_diff(uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++)
-        if (memcmp(G(tw_reg[i].at), tw_buf[1] + tw_reg[i].off, tw_reg[i].len))
-            return 1 + (int)i;
-    return 0;
 }
 void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
@@ -2979,12 +3005,24 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
     /* a state of the first tile: a tower made anew at an old one's place starts all clear */
     k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
     k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
-    TowerKey *m = &g_tower[(O >> 6) & 3];
+    /* this tower's entry (two towers whose addresses shared (O >> 6) & 3 used to push each
+     * other out on every call: none of the calls matched) */
+    TowerKey *m = NULL;
+    for (int i = 0; i < 4 && !m; i++)
+        if (g_tower[i].self == O)
+            m = &g_tower[i];
+    if (!m) {
+        static unsigned next;
+        m = &g_tower[next++ & 3];
+        memset(m, 0, sizeof *m);
+    }
     const uint32_t age = m->age;
     k.age = age;
     calls++;
     const int hit = !memcmp(m, &k, sizeof k) && (!refresh || age % refresh != refresh - 1);
     m->age = age + 1;
+    if (verify && calls % 256 == 0)
+        rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved, %u differ, %u bytes compared (last)\n", calls, hits, bad, tw_bytes);
     if (!hit) {
         f_721e44_orig(c);
         k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
@@ -2998,25 +3036,71 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
         tower_hit(c, O, k.quarter);
         return;
     }
-    /* verified: this call's way (the barriers) and the game's from the same memory, everything
-     * the game's could write compared */
+    /* verified: the game's Update runs (not this way too: the barriers' UpdateRenderFrame may
+     * allocate and free, it cannot run twice from the same memory); with nothing moved it must
+     * leave every region as it was but the barriers' anims (which both do the same way: the
+     * quarter at +0x158, 0 at +0x164, 1 at +0x174, then UpdateRenderFrame; those three checked) */
     const uint32_t n = tower_regions(O, k.tiles, k.map);
     tower_take(n, 0);
+    /* the anims the barriers' part calls UpdateRenderFrame on, in order */
+    uint32_t nexp = 0;
+    for (uint32_t i = 0; i < (uint32_t)rt_ld64(G(O + 0x7b8)); i++)
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            const uint32_t B = (uint32_t)rt_ld64(G(O + 0x7b0)) + (pass ? 0x1d0u : 0x150u) + (i << 9), size = pass ? 8 : 32;
+            for (uint32_t j = 0; j < (uint32_t)rt_ld64(G(B + 8)) && nexp < TW_TRACE; j++)
+                tw_expect[nexp++] = (uint32_t)rt_ld64(G((uint32_t)rt_ld64(G(B)) + j * size));
+        }
     const Ctx in = *c;
-    tower_hit(c, O, k.quarter);
-    tower_take(n, 1);
-    tower_take(n, 2);           /* back as before */
-    *c = in;
+    g_tw_trace_n = g_tw_pal_n = 0;
+    g_tw_trace_on = 1;
     f_721e44_orig(c);
+    g_tw_trace_on = 0;
     *c = in;
-    const int d = tower_diff(n);
+    /* the game's code called UpdateRenderFrame on the barriers' anims only, in that order, and
+     * set no palette: then all it wrote to the "via calls" memory came from the barriers' part,
+     * which this way does the same */
+    const int same_calls = g_tw_pal_n == 0 && g_tw_trace_n == nexp && !memcmp(g_tw_trace, tw_expect, nexp * 4);
+    uint32_t d = 0;
+    if (!same_calls) {
+        d = 1;
+        if (bad < 30)
+            rt_log("[verify] TowerScrollingBg::Update differs: call %u, tower %#x: the game's code made %u UpdateRenderFrame calls (%u expected) and %u palette sets\n",
+                   calls, O, g_tw_trace_n, nexp, g_tw_pal_n);
+    }
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < n && !d; i++) {
+        const TwReg *r = &tw_reg[i];
+        const uint8_t *g = G(r->at), *bf = tw_buf[0] + r->off;
+        if (r->kind == 4) {
+            const uint32_t A = r->at - 0x48;
+            nb++;
+            if (rt_ld32(G(A + 0x158)) != k.quarter || rt_ld32(G(A + 0x164)) != 0 || *(uint8_t *)G(A + 0x174) != 1) {
+                d = 1;
+                if (bad < 30)
+                    rt_log("[verify] TowerScrollingBg::Update differs: call %u, tower %#x, barrier anim %#x: %u %u %u (quarter %u)\n", calls, O, A,
+                           rt_ld32(G(A + 0x158)), rt_ld32(G(A + 0x164)), *(uint8_t *)G(A + 0x174), k.quarter);
+            }
+            continue;
+        }
+        if (!memcmp(g, bf, r->len))
+            continue;
+        if (r->kind == 6) {
+            tw_shared++;        /* written by the barriers' UpdateRenderFrame calls */
+            continue;
+        }
+        d = 1;
+        for (uint32_t j = 0; j < r->len; j++)
+            if (g[j] != bf[j]) {
+                if (bad < 30)
+                    rt_log("[verify] TowerScrollingBg::Update differs: call %u, tower %#x, region %u of %u (kind %u) at %#x +%#x: before %02x, the game's %02x\n",
+                           calls, O, i, n, r->kind, r->at, j, bf[j], g[j]);
+                break;
+            }
+    }
     bad += d;
-    if (d && bad <= 10)
-        rt_log("[verify] TowerScrollingBg::Update differs: tower %#x, region %u of %u at %#x\n", O, (uint32_t)(d - 1) & 0xffff, n,
-               tw_reg[(d - 1) & 0xffff].at);
-    if (calls % 512 == 0)
-        rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved (all checked: tiles, their anims, the barriers), %u differ, %u bytes compared\n",
-               calls, hits, bad, tw_bytes);
+    if (hits % 64 == 0)
+        rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved checked (tiles, their anims and objects, %u barrier anims), %u differ, %u bytes compared, %u regions written by the barriers' UpdateRenderFrame\n",
+               calls, hits, nb, bad, tw_bytes, tw_shared);
 }
 
 /* ---- ycCutterAnimComponent::UpdateRenderFrame: its indices checked ------------------------------
@@ -3030,6 +3114,8 @@ void f_d3d2c_orig(Ctx *c);
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
 {
     CALLS(3);
+    if (__builtin_expect(g_tw_trace_on, 0) && g_tw_trace_n < TW_TRACE)
+        g_tw_trace[g_tw_trace_n++] = (uint32_t)c->x[0];
     GM_BEGIN;
     const uint64_t O = c->x[0];
     const uint32_t an = rt_ld32(GP(O + 0x17c));

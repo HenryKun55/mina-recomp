@@ -309,8 +309,19 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
                 rt_log("[verify] tower remap differs: tower %#x thing %#x flags %#x: %d / %d\n", O, C, fl, mine, theirs);
         } else
             f_721200_orig(c);
-        if (all % 4096 == 0)
+        enum { N = 32 };
+        static uint32_t key[N], cnt[N];
+        for (int i = 0; i < N; i++)
+            if (cnt[i] == 0 || key[i] == fl) {
+                key[i] = fl;
+                cnt[i]++;
+                break;
+            }
+        if (all % 4096 == 0) {
             rt_log("[verify] tower remap: %u calls, %u of the 0x20c case checked, %u differ\n", all, checked, bad);
+            for (int i = 0; i < N && cnt[i]; i++)
+                rt_log("[tower] remap flags %#x: %u calls\n", key[i], cnt[i]);
+        }
         return;
     }
     if (!common) {
@@ -345,4 +356,16 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
     }
     c->x[0] = x0;
     c->x[1] = x1;
+}
+
+/* ycPaletteTexture::Set(char const*) (0x1001b4914): the original, counted while MINA_VERIFY_TOWER
+ * traces TowerScrollingBg::Update's calls (game.c) */
+void f_1b4914_orig(Ctx *c);
+extern int g_tw_trace_on;
+extern uint32_t g_tw_pal_n;
+void nat__ZN16ycPaletteTexture3SetEPKc(Ctx *c)
+{
+    if (__builtin_expect(g_tw_trace_on, 0))
+        g_tw_pal_n++;
+    f_1b4914_orig(c);
 }
