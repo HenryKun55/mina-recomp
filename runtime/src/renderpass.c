@@ -400,7 +400,8 @@ void rs_frame(uint64_t ins)
            (unsigned)rs_frames, rs_total / f, rs_passes_ins / f, rs_calls / f, objs / f, (rs_total - rs_passes_ins) / f);
     static const char *zn[16] = { "cutter Render", "", "cutter list entry", "cutter template copy", "cutter billboard",
                                   "cutter palette", "cutter matrix, snap, colours", "cutter skipped", "tile template copy", "tile palette",
-                                  "tile DrawCall" };
+                                  "tile DrawCall", "tile tests", "tile pipeline", "tile constants' memory",
+                                  "tile constants (matrix, snap, colours)", "tile draw call's fields" };
     for (int i = 0; i < 16; i++)
         if (g_rsz[i][0])
             rt_log("[render]   %s: %.1f calls, %.0f instructions\n", zn[i], g_rsz[i][0] / f, g_rsz[i][1] / f);
@@ -654,7 +655,7 @@ void nat__ZN12ycRenderPass6RenderEP15ycRenderCmdListPK16ycRenderDrawCally(Ctx *c
     }
     if (__builtin_expect(g_rs_on, 0)) {
         if (g_rs_on < 0)
-            g_rs_on = getenv("MINA_RENDER_STATS") != NULL;
+            g_rs_on = !getenv("MINA_RENDER_STATS") ? 0 : strcmp(getenv("MINA_RENDER_STATS"), "2") ? 1 : 2;
         if (g_rs_on) {
             const uint32_t key = ((uint32_t)c->x[0] & 0xfffffff) << 4 | ((uint32_t)c->x[3] & 15);
             const uint64_t g0 = v3k_icount();

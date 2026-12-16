@@ -6810,7 +6810,8 @@ static uint64_t cmdlist_alloc(Ctx *c, uint64_t L);
 static int cutter_direct = 1;     /* the draw call made in the command list's entry (0: on the stack, then copied) */
 extern int g_rs_on;
 extern uint64_t g_rsz[16][2];
-#define RSZ(i, stmt) do { if (__builtin_expect(g_rs_on > 0, 0)) { const uint64_t z0_ = v3k_icount(); stmt; \
+/* (zones: MINA_RENDER_STATS=1; =2: the totals only, without the zones' own instructions) */
+#define RSZ(i, stmt) do { if (__builtin_expect(g_rs_on == 1, 0)) { const uint64_t z0_ = v3k_icount(); stmt; \
     g_rsz[i][0]++; g_rsz[i][1] += v3k_icount() - z0_; } else { stmt; } } while (0)
 static void cutter_render_(Ctx *c);
 static void cutter_render(Ctx *c) { RSZ(0, cutter_render_(c)); }
@@ -7107,8 +7108,24 @@ void f_1df70c_orig(Ctx *c);
 static int cutter_capture;           /* 1, 2: the call that DrawCall records */
 static uint8_t cutter_dc[2][0x220], cutter_k[2][0x100];
 static uint64_t cutter_list[2];
+/* MINA_VERIFY_TILE (TileLevelRenderObject::Render): the original's draw calls recorded, not added */
+static int tile_capture, tile_cap_n;
+static uint8_t tile_cap_dc[2][0x220], tile_cap_k[2][0x100];
+static uint64_t tile_cap_list[2];
 void nat__ZN15ycRenderCmdList8DrawCallEPK16ycRenderDrawCall(Ctx *c)
 {
+    if (tile_capture) {
+        if (tile_cap_n < 2) {
+            const int k = tile_cap_n;
+            memcpy(tile_cap_dc[k], G(c->x[1]), 0x220);
+            uint64_t kp;
+            memcpy(&kp, tile_cap_dc[k] + 0x58, 8);
+            memcpy(tile_cap_k[k], G(kp), 0x100);
+            tile_cap_list[k] = c->x[0];
+        }
+        tile_cap_n++;
+        return;
+    }
     if (cutter_capture) {
         const int k = cutter_capture - 1;
         memcpy(cutter_dc[k], G(c->x[1]), 0x220);
@@ -7335,8 +7352,9 @@ void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c)
     rt_st32(GP(D + 0x1bc), 0x80000100u);
     uint32_t w = rt_ld32(GP(P + 0x30));
     const uint64_t tab = lp(0x60210c0);
+    uint64_t g = 0;
     if (!(w & 0x80000000u) && tab) {
-        const uint64_t g = pal_group_tex(gm_, tab, w);
+        g = pal_group_tex(gm_, tab, w);
         rt_st32(GP(D + 0x118), 0x200);
         memcpy(GP(D + 0x120), &g, 8);
         rt_st32(GP(D + 0x1c0), 0x80000100u);
@@ -7345,7 +7363,11 @@ void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c)
     stfp(out, 1.0f / (float)rt_ld32(GP(t + 8)));
     if ((w & 0x80000000u) || !tab)
         return;
-    stfp(out + 4, 1.0f / (float)rt_ld32(GP(pal_group_tex(gm_, tab, w) + 8)));
+    /* (the game looks the group's texture up again: the same entry, w read again, the table
+     * and the entry not written in between: the draw call and the constants are elsewhere) */
+    if (w != rt_ld32(GP(P + 0x30)) || !g)
+        g = pal_group_tex(gm_, tab, w);
+    stfp(out + 4, 1.0f / (float)rt_ld32(GP(g + 8)));
 }
 
 /* ---- AnimTile::UpdateLayerProps ----------------------------------------------------------------
@@ -11512,7 +11534,7 @@ void nat__ZN4Game6RenderEv(Ctx *c)
     extern int g_rs_on;
     if (__builtin_expect(g_rs_on != 0, 0)) {
         if (g_rs_on < 0)
-            g_rs_on = getenv("MINA_RENDER_STATS") != NULL;
+            g_rs_on = !getenv("MINA_RENDER_STATS") ? 0 : strcmp(getenv("MINA_RENDER_STATS"), "2") ? 1 : 2;
         if (g_rs_on > 0) {
             void rs_frame(uint64_t ins);
             extern uint64_t g_rs_start, g_rs_last;
@@ -11553,9 +11575,14 @@ void f_1b5b10(Ctx *c);
 void f_1df70c(Ctx *c);
 void f_701d88_orig(Ctx *c);
 static inline uint32_t rol32(uint32_t v, int r) { return v << r | v >> (32 - r); }
-void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
+/* MINA_RENDER_STATS: the parts of a call between marks (zones 11..15) */
+#define TZ_MARK(i) do { if (__builtin_expect(g_rs_on == 1, 0)) { const uint64_t u_ = v3k_icount(); g_rsz[i][0]++; \
+    g_rsz[i][1] += u_ - tz_; tz_ = v3k_icount(); } } while (0)
+#define TZ_SKIP() do { if (__builtin_expect(g_rs_on == 1, 0)) tz_ = v3k_icount(); } while (0)
+static void tile_render_old(Ctx *c)
 {
     GM_BEGIN;
+    uint64_t tz_ = g_rs_on == 1 ? v3k_icount() : 0;
     const uint64_t O = c->x[0], T = c->x[1] + 0xb0;
     if (!L8(O + 0xb4))
         return;
@@ -11566,7 +11593,9 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     }
     const uint64_t list = L64(c->x[1] + 0x10);
     const uint64_t saved_sp = c->sp, D = saved_sp - 0x270;
+    TZ_MARK(11);
     RSZ(8, copy_dc(GP(D), GP(T)));             /* NEON (memcpy: the library's, a call and a loop) */
+    TZ_SKIP();
     /* the pipeline */
     {
         const uint64_t pal = L64(O + 0x98);
@@ -11610,6 +11639,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         const uint64_t pipe = L64(0x5ea1670 + 8 * (uint64_t)pi);
         memcpy(GP(D), &pipe, 8);
     }
+    TZ_MARK(12);
     /* 256 bytes of constants */
     uint64_t al = L64(0x6039f88), blk = L64(al + 0x50), cur;
     if (blk && (blk - L64(blk + 8)) + 0x80000 > 0xff) {
@@ -11642,6 +11672,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         memcpy(GP(D + 0x58), &cur, 8);
         memcpy(GP(D + 0x60), GP(0x1d4e160), 8);
     }
+    TZ_MARK(13);
     {
         float *k = GP(cur);
         memcpy(k, GP(L64(O + 8)), 64);
@@ -11660,11 +11691,13 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
             k[31] = c8 > cc ? c8 : cc;
         }
     }
+    TZ_MARK(14);
     c->x[0] = L64(O + 0x98);
     c->x[1] = D;
     c->x[2] = cur + 0x60;
     c->sp = D;
     RSZ(9, f_1b5b10(c));
+    TZ_SKIP();
     uint8_t *d = GP(D);
     d[0x1e9] = 0;
     {
@@ -11708,9 +11741,287 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         c->x[0] = list;
         c->x[1] = D;
         c->sp = D;
+        TZ_MARK(15);
         RSZ(10, f_1df70c(c));
+        TZ_SKIP();
     }
+    TZ_MARK(15);
     c->sp = saved_sp;
+}
+
+/* The same in fewer instructions (MINA_NO_TILE_FAST=1: tile_render_old above). The draw call is
+ * made in the command list's entry (cmdlist_alloc, as ycRenderCmdList::DrawCall makes it, at the
+ * point the game's DrawCall would: after the constants' memory) instead of on the stack and then
+ * copied; a second index range: the next entry, a copy of the first with its range. The pipeline's
+ * hash of the key (a function of the key alone, 32 keys) from a table; the probing as the game's.
+ * The matrix copied with NEON. The snap's floorf inline (exact: |x| < 2^23 by truncation and a step down, else the library's;
+ * a zero as it is), the colours' / 255 from a table of (float)i / 255.0f. SetOnDrawCall native
+ * directly. MINA_VERIFY_TILE=1: each call made by both (this one, then the original with its
+ * draw calls recorded at DrawCall, not added), the draw calls (but their constants' block and
+ * address) and the constants compared; the native's stay in the list. */
+static uint32_t tile_hash[32];
+static float tile_inv255[256];
+static int tile_tabs;
+static inline float floor_exact(float x)
+{
+    if (!(fabsf(x) < 8388608.0f) || x == 0.0f)
+        return floorf(x);
+    float t = (float)(int32_t)x;
+    if (t > x)
+        t -= 1.0f;
+    return t;
+}
+void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c);
+static int tile_render_fast(Ctx *c, uint64_t ent[2])
+{
+    GM_BEGIN;
+    uint64_t tz_ = g_rs_on == 1 ? v3k_icount() : 0;
+    const uint64_t O = c->x[0], T = c->x[1] + 0xb0;
+    if (!L8(O + 0xb4))
+        return 0;
+    {
+        const uint64_t s = L64(O + 0x28);
+        if (ldfp(s + 0xc) < 0.0f || ldfp(s + 0x10) < 0.0f || ldfp(s + 0x14) < 0.0f)
+            return 0;
+    }
+    if (__builtin_expect(!tile_tabs, 0)) {
+        for (uint32_t key = 0; key < 32; key++) {
+            uint32_t a = 0xdeadc42cu, b = 0x8ef4c855u;
+            uint32_t w11 = ((key + a) ^ b) + 0x59bd5389u;
+            uint32_t w9 = w11 ^ a;
+            uint32_t w12 = w9 - rol32(w11, 25);
+            uint32_t w10 = (w12 ^ b) - rol32(w12, 16);
+            w11 = (w10 ^ w11) - rol32(w10, 4);
+            w12 = w11 ^ w12;
+            w11 = w12 - rol32(w11, 14);
+            tile_hash[key] = (w11 ^ w10) - (w11 >> 8);
+        }
+        for (int i = 0; i < 256; i++)
+            tile_inv255[i] = (float)i / 255.0f;
+        tile_tabs = 1;
+    }
+    const uint64_t list = L64(c->x[1] + 0x10);
+    const uint64_t saved_sp = c->sp, D0 = saved_sp - 0x270;
+    TZ_MARK(11);
+    /* the pipeline (reads only: before anything is written) */
+    uint64_t pipe;
+    {
+        const uint64_t pal = L64(O + 0x98);
+        const int lt = L64(0x60210c0) == 0 || (int32_t)L32(pal + 0x30) < 0;
+        uint32_t key = lt ? 8 : 0x18;
+        if (!(L32(O + 0xb0) == 0xffffffffu))
+            key |= 1;
+        if (ldfp(O + 0xc0) < ldfp(O + 0xc4))
+            key |= ldfp(O + 0xc8) > ldfp(O + 0xcc) ? 4 : 2;
+        const uint64_t tab = L64(0x60204b0);
+        uint32_t h = tile_hash[key];
+        int probes = 0;
+        while (L32(tab + (uint64_t)(h & 0xff) * 8) != key) {
+            h++;
+            if (++probes >= 256) {
+                c->x[0] = O;
+                c->x[1] = T - 0xb0;
+                tile_render_old(c);    /* (it logs the key and runs the original) */
+                return 0;
+            }
+        }
+        pipe = L64(0x5ea1670 + 8 * (uint64_t)L32(tab + (uint64_t)(h & 0xff) * 8 + 4));
+    }
+    TZ_MARK(12);
+    /* 256 bytes of constants */
+    uint64_t al = L64(0x6039f88), blk = L64(al + 0x50), cur;
+    if (blk && (blk - L64(blk + 8)) + 0x80000 > 0xff) {
+        cur = L64(blk + 8);
+    } else {
+        const uint64_t heap = L64(0x6039f60);
+        c->x[0] = heap;
+        c->x[1] = 0x80000;
+        c->x[2] = 0x100;
+        c->x[3] = 0;
+        c->x[4] = 0;
+        c->x[5] = 0;
+        c->sp = D0;
+        rt_call(c, L64(L64(heap)));
+        blk = c->x[0];
+        const uint64_t z = 0, end = blk + 0x100;
+        memcpy(GP(blk), &z, 8);
+        memcpy(GP(blk + 8), &end, 8);
+        memcpy(GP(blk + 0x10), &z, 8);
+        const uint64_t tail = L64(al + 0x50);
+        memcpy(GP(tail ? tail : al + 0x48), &blk, 8);
+        memcpy(GP(al + 0x50), &blk, 8);
+        cur = L64(blk + 8);
+        al = L64(0x6039f88);
+    }
+    const uint64_t nx = cur + 0x100, blk2 = L64(al + 0x50);
+    memcpy(GP(blk + 8), &nx, 8);
+    /* the draw call's place: the list's entry when there is a draw */
+    const uint16_t cnt0 = *(uint16_t *)GP(O + 0xd8);
+    uint64_t D = D0, e = 0;
+    c->sp = D0;
+    if (cnt0) {
+        e = cmdlist_alloc(c, list);
+        memcpy(GP(e), GP(0x1d4e3b8), 8);
+        D = e + 8;
+    }
+    TZ_MARK(13);
+    RSZ(8, copy_dc(GP(D), GP(T)));
+    TZ_SKIP();
+    uint8_t *d = GP(D);
+    memcpy(d, &pipe, 8);
+    memcpy(d + 0x50, &blk2, 8);
+    memcpy(d + 0x58, &cur, 8);
+    memcpy(d + 0x60, GP(0x1d4e160), 8);
+    {
+        float *k = GP(cur);
+        put_mat(k, GP(L64(O + 8)));      /* (NEON, the bytes as they are; memcpy: a word loop) */
+        const float s0 = ldfp(0x6039f5c), s1 = ldfp(0x6039f58);
+        k[12] = floor_exact(k[12] * s0 + 0.5f) * s1;
+        k[13] = floor_exact(k[13] * s0 + 0.5f) * s1;
+        const uint8_t *col = GP(O + 0xb0);
+        for (int i = 0; i < 4; i++)
+            k[16 + i] = tile_inv255[col[i]];
+        memset(&k[20], 0, 16);
+        const float c0 = ldfp(O + 0xc0), c4 = ldfp(O + 0xc4);
+        if (c0 < c4) {
+            k[28] = c0;
+            k[29] = c4;
+            const float c8 = ldfp(O + 0xc8), cc = ldfp(O + 0xcc);
+            k[30] = c8 < cc ? c8 : cc;
+            k[31] = c8 > cc ? c8 : cc;
+        }
+    }
+    TZ_MARK(14);
+    c->x[0] = L64(O + 0x98);
+    c->x[1] = D;
+    c->x[2] = cur + 0x60;
+    c->sp = D0;
+    RSZ(9, nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(c));
+    TZ_SKIP();
+    d = GP(D);
+    d[0x1e9] = 0;
+    {
+        const uint64_t z = 0, a8 = L64(0x603a548), a9 = L64(O + 0xa8), a28 = L64(0x604dc38);
+        memcpy(d + 0x18, &z, 8);
+        memcpy(d + 0x20, &a8, 8);
+        memcpy(d + 0x8, &a9, 8);
+        memcpy(d + 0x10, &z, 8);
+        memcpy(d + 0x28, &a28, 8);
+    }
+    const uint8_t stencil = L8(O + 0xbc);
+    if (stencil) {
+        const uint16_t two = 2, ff = 0xffff;
+        d[0x206] = 1;
+        memcpy(d + 0x1fe, &two, 2);
+        memcpy(d + 0x202, &two, 2);
+        memcpy(d + 0x1f9, &ff, 2);
+        d[0x1fb] = stencil;
+    }
+    int n = 0;
+    for (int r = 0; r < 2; r++) {
+        const uint64_t base = O + (r ? 0xe0 : 0xd0);
+        const uint32_t cnt = *(uint16_t *)GP(base + 8);
+        if (!cnt)
+            break;
+        if (r) {
+            const uint64_t e2 = cmdlist_alloc(c, list);
+            memcpy(GP(e2), GP(0x1d4e3b8), 8);
+            copy_dc(GP(e2 + 8), GP(D));
+            D = e2 + 8;
+            e = e2;
+        }
+        d = GP(D);
+        const uint32_t w200 = 0x200, one = 1, first = *(uint16_t *)GP(base + 0xa);
+        const uint64_t idxbuf = L64(base);
+        const uint16_t h1 = 1;
+        memcpy(d + 0xf8, &w200, 4);
+        memcpy(d + 0x100, &idxbuf, 8);
+        d[0x1b8] = L8(O + 0xbd) ^ 1;
+        memcpy(d + 0x1b9, &h1, 2);
+        d[0x1bb] = 0x80;
+        memcpy(d + 0x210, &first, 4);
+        memcpy(d + 0x214, &cnt, 4);
+        memcpy(d + 0x218, &one, 4);
+        uint32_t fl;
+        memcpy(&fl, d + 0x21c, 4);
+        fl |= 1;
+        memcpy(d + 0x21c, &fl, 4);
+        if (ent)
+            ent[n] = e;
+        n++;
+    }
+    TZ_MARK(15);
+    c->sp = saved_sp;
+    return n;
+}
+void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
+{
+    static int mode = -1;
+    if (__builtin_expect(mode < 0, 0)) {
+        mode = getenv("MINA_NO_TILE_FAST") ? 0 : getenv("MINA_VERIFY_TILE") ? 2 : 1;
+        rt_log("[tile] TileLevelRenderObject::Render: %s\n", mode == 0 ? "as before" : mode == 2 ? "in the list's entries (verified)" : "in the list's entries");
+    }
+    if (mode == 1) {
+        tile_render_fast(c, NULL);
+        return;
+    }
+    if (mode == 0) {
+        tile_render_old(c);
+        return;
+    }
+    GM_BEGIN;
+    static uint32_t checked, draws, bad;
+    const Ctx save = *c;
+    const uint64_t list = L64(c->x[1] + 0x10), O = c->x[0];
+    uint64_t ent[2] = { 0, 0 };
+    const int n = tile_render_fast(c, ent);
+    uint8_t mine[2][0x220], mk[2][0x100];
+    for (int i = 0; i < n && i < 2; i++) {
+        memcpy(mine[i], GP(ent[i] + 8), 0x220);
+        uint64_t kp;
+        memcpy(&kp, mine[i] + 0x58, 8);
+        memcpy(mk[i], GP(kp), 0x100);
+    }
+    const Ctx after = *c;
+    *c = save;
+    tile_capture = 1;
+    tile_cap_n = 0;
+    f_701d88_orig(c);
+    tile_capture = 0;
+    *c = after;
+    checked++;
+    draws += (uint32_t)n;
+    int differ = n != tile_cap_n;
+    const int krange = ldfp(O + 0xc0) < ldfp(O + 0xc4);
+    for (int i = 0; i < n && i < 2 && !differ; i++) {
+        uint8_t *a = mine[i], *b = tile_cap_dc[i], *ka = mk[i], *kb = tile_cap_k[i];
+        memset(a + 0x50, 0, 16);     /* the constants' block and address */
+        memset(b + 0x50, 0, 16);
+        memset(ka + 0x68, 0, 8);     /* written by neither */
+        memset(kb + 0x68, 0, 8);
+        if (!krange) {
+            memset(ka + 0x70, 0, 16);
+            memset(kb + 0x70, 0, 16);
+        }
+        memset(ka + 0x80, 0, 0x80);
+        memset(kb + 0x80, 0, 0x80);
+        if (memcmp(a, b, 0x220) || memcmp(ka, kb, 0x100) || tile_cap_list[i] != list) {
+            differ = 1;
+            int j = 0, m = 0;
+            while (j < 0x220 && a[j] == b[j])
+                j++;
+            while (m < 0x100 && ka[m] == kb[m])
+                m++;
+            if (bad < 10)
+                rt_log("[verify] tile render differs: object %#llx draw %d: draw call byte %#x (%#x/%#x), constants byte %#x\n",
+                       (unsigned long long)O, i, j, j < 0x220 ? a[j] : 0, j < 0x220 ? b[j] : 0, m);
+        }
+    }
+    if (differ && n != tile_cap_n && bad < 10)
+        rt_log("[verify] tile render differs: object %#llx: %d draw calls / %d\n", (unsigned long long)O, n, tile_cap_n);
+    bad += differ;
+    if ((checked & 0xfff) == 0)
+        rt_log("[verify] tile render: %u checked (%u draw calls), %u differ\n", checked, draws, bad);
 }
 
 /* ---- ycSysAllocator::Alloc / Free ------------------------------------------------------------
