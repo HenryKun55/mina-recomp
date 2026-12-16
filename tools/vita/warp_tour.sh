@@ -1,7 +1,7 @@
 #!/bin/sh
 # One session through several levels (the game's own warp from each to the next): room loads and
 # unloads, for crashes, leaks and the natives' checks. Stops at the first level that does not come up.
-# usage: [BUILD=dir] [STAY=30] tools/vita/warp_tour.sh "LEVEL ..." [ENV=VALUE ...]
+# usage: [BUILD=dir] [STAY=30] [SECS=3000 (Vita3K's limit)] tools/vita/warp_tour.sh "LEVEL ..." [ENV=VALUE ...]
 #        e.g. tools/vita/warp_tour.sh "overworld/hub core/mansion" MINA_VERIFY_UQ=1
 set -u
 [ -n "${MINA_VITA3K:-}" ] || { echo "$0: no MINA_VITA3K: run it through tools/vita/v3k_lock.sh (a Vita3K slot of its own)" >&2; exit 1; }
@@ -13,7 +13,7 @@ BUILD=${BUILD:-$ROOT/build-vita}; export BUILD
 { echo MINA_FPS=1; echo MINA_WARP=1; for kv in "$@"; do echo "$kv"; done; } > "$D/env.txt"
 "$ROOT/tools/vita/stop.sh"
 rm -f "$D/warp.txt" "$D/mina.log"
-(MHZ=${MHZ:-240} GPU_SCALE=0 "$ROOT/tools/run_vita3k.sh" 3000 > /dev/null 2>&1 &)
+(MHZ=${MHZ:-240} GPU_SCALE=0 "$ROOT/tools/run_vita3k.sh" "${SECS:-3000}" > "$BUILD/run.txt" 2>&1 &)
 # (a loaded machine starts Vita3K slowly: wait for its process, not a fixed time)
 pid=; t=0
 until [ -n "$pid" ] || [ $t -gt 180 ]; do

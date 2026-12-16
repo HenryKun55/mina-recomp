@@ -100,6 +100,10 @@ uint32_t rt_alloc(uint32_t size, uint32_t align)
     return guest_addr(p);
 }
 
+/* Only for the reports ([mem], [heapstat]): changed by every thread's gmalloc/gfree without a
+ * lock (an atomic on the hottest path for a log), so it drifts (+0.25 MiB a hub/mansion round
+ * trip on Vita3K while newlib's in-use, the slabs and the mid pools came back exactly). Decides
+ * nothing; mallinfo's uordblks is the exact figure. */
 static uint64_t heap_in_use;
 
 /* MINA_HEAPCHECK on the Vita: every block gets a header and 16 canary bytes

@@ -1488,6 +1488,19 @@ int rt_native_off(const char *name)
 {
     const char *v = getenv("MINA_NO_NATIVES");
     int off = 0;
+    /* ycAudio::FileManager::LoadEvents / CacheEvents and ycAudio::Decoder::ycOggRead are not
+     * speed-ups but part of the lazy banks (libc.c): LoadEvents' and CacheEvents' lazy_fixup moves
+     * a bank's Ogg pointers into its window on the card, ycOggRead reads that window (no memory)
+     * from the card. Recompiled, the decoders read and wrote past the bank's 1 MiB prefix in the
+     * heap (MINA_NO_NATIVES=1: the guest heap corrupted within seconds of the boot, "block has no
+     * header", invalid accesses in t_remove) and the window itself (invalid reads in memcpy).
+     * They stay native while the banks are lazy (MINA_LAZY_BANKS=0: switchable like the rest). */
+    if ((strstr(name, "ycAudio11FileManager") && (strstr(name, "10LoadEvents") || strstr(name, "11CacheEvents"))) ||
+        strstr(name, "ycAudio7Decoder9ycOggRead")) {
+        const char *lz = getenv("MINA_LAZY_BANKS");
+        if (!(lz && *lz == '0'))
+            return 0;
+    }
     {   /* MINA_KEEP_NATIVES=a,b: those stay native whatever MINA_NO_NATIVES says */
         const char *k = getenv("MINA_KEEP_NATIVES");
         if (k) {
