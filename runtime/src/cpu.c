@@ -324,9 +324,17 @@ static void log_write(const char *fmt, va_list ap)
     static int timed = -1;
     if (timed < 0)
         timed = getenv("MINA_LOG_TIME") != NULL;
+    /* MINA_LOG_ICOUNT=1 (with MINA_LOG_TIME, in Vita3K-icount.app): then the writing thread's id and
+     * its guest instructions so far, in millions (the boot's phases in instructions, not host time) */
+    static int icn = -1;
+    if (icn < 0)
+        icn = timed && getenv("MINA_LOG_ICOUNT") != NULL && v3k_icount_on();
     int at = 0;
     if (timed)
         at = snprintf(buf, sizeof buf, "%8.3f ", (double)sceKernelGetProcessTimeWide() / 1e6);
+    if (icn)
+        at += snprintf(buf + at, sizeof buf - at, "t%x %8.1fM ", (unsigned)sceKernelGetThreadId() & 0xfff,
+                       (double)v3k_icount() / 1e6);
     int n = vsnprintf(buf + at, sizeof buf - at, fmt, ap);
     if (n < 0)
         return;
@@ -364,16 +372,40 @@ void rt_log_flush(void) {}
 void rt_log_flush(void) {}
 #endif
 
+/* ---- locks and system calls the renderer and the game thread make each frame (MINA_LK_AB=bits:
+ * by turns of 32 presented frames, the odd ones with those pieces as before; set per presented
+ * frame by metal_present; both ways are right at any moment, so a turn's edge mixing them is
+ * harmless). Bits: 1 rt_log's copy to stderr, 2 objc_sel's lock, 4 ycSysAllocator::Free's lock,
+ * 8 small blocks' thread caches (memory.c), 16 objects' thread pools (objc.c), 32 host_tls's
+ * cache (threads.c), 64 a new object's two holds of objc_lock (objc.c) */
+int g_lk_old;
+
+/* (on the Vita stderr is newlib's: every line a write through its fd table, two lightweight
+ * mutex pairs and an IoWrite system call, to a descriptor nobody reads (not in Vita3K's log
+ * either); mina.log has the line. MINA_STDERR=1: the copy as before) */
 void rt_log(const char *fmt, ...)
 {
     va_list ap;
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
+#if defined(__vita__)
+    extern int g_lk_ab;
+    void lk_meas(int m, uint64_t i0);
+    const uint64_t lk_i0 = g_lk_ab ? v3k_icount() : 0;
+    static int err = -1;
+    if (err < 0)
+        err = getenv("MINA_STDERR") != NULL;
+    if (err || (g_lk_old & 1))
+#endif
+    {
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+    }
 #if defined(__vita__)
     va_start(ap, fmt);
     log_write(fmt, ap);
     va_end(ap);
+    if (g_lk_ab)
+        lk_meas(0, lk_i0);
 #endif
 }
 

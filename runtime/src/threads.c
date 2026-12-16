@@ -10,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "tslot.h"
 
 typedef struct GThread {
     pthread_t host;
@@ -39,7 +40,13 @@ static void tls_free(void *p)
 }
 static void tls_init(void) { pthread_key_create(&tls_key, tls_free); }
 
-HostTls *host_tls(void)
+/* The renderer's and the game thread's own HostTls kept by slot (tslot.h: only that thread reads
+ * or writes its slot): pthread_getspecific is a call to sceKernelGetTLSAddr (through newlib's
+ * __getreent_for_thread) and a walk of pthread-embedded's key list, on every host_tls. A thread's
+ * HostTls is the same from its first host_tls to its end (tls_free, after the thread has left its
+ * slot: rt_tslot_set clears this too). MINA_LK_AB bit 32: pthread_getspecific every time. */
+HostTls *g_tslot_host[2];
+static HostTls *host_tls_(int s)
 {
     pthread_once(&tls_once, tls_init);
     HostTls *t = pthread_getspecific(tls_key);
@@ -48,7 +55,25 @@ HostTls *host_tls(void)
         t->lazy_pending = -1;
         pthread_setspecific(tls_key, t);
     }
+    if (s >= 0)
+        g_tslot_host[s] = t;
     return t;
+}
+HostTls *host_tls(void)
+{
+    extern int g_lk_ab, g_lk_old;
+    if (__builtin_expect(g_lk_ab, 0)) {      /* (MINA_LK_AB: its instructions) */
+        void lk_meas(int m, uint64_t i0);
+        const uint64_t i0 = v3k_icount();
+        const int s = (g_lk_old & 32) ? -1 : rt_tslot();
+        HostTls *t = s >= 0 && g_tslot_host[s] ? g_tslot_host[s] : host_tls_(s);
+        lk_meas(7, i0);
+        return t;
+    }
+    const int s = rt_tslot();
+    if (s >= 0 && g_tslot_host[s])
+        return g_tslot_host[s];
+    return host_tls_(s);
 }
 #else
 static __thread Ctx *tl_ctx;

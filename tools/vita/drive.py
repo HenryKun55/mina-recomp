@@ -36,7 +36,7 @@ def gray(path):
 def in_play():
     try:
         with open(LOG, "rb") as f:
-            return b"\n[play]" in f.read()
+            return b"[play] gameplay" in f.read()   # (anywhere: MINA_LOG_TIME puts the time first)
     except OSError:
         return False
 
