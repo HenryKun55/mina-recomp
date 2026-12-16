@@ -1285,12 +1285,13 @@ static void rwt_replay(uint8_t *gm_, uint64_t O, const RwtEnt *e)
 }
 const char *guest_func_at_host(const void *pc);
 /* ---- MINA_RWT_REPEAT=1: who recalculates which object how often in a frame ----------------------
- * Each recalculation is counted under its origin: the guest function that called
- * ycEntity::RefreshWorldTransform (for the components it recalculates) or
- * GameAnim::RecalcWorldTransform, or a native's tag (natives' return addresses are no guest
- * function's). An object recalculated again in the same frame (Game::Update to the next) is a
+ * Each recalculation is counted under its origin: the update queue's callback under way (its guest
+ * address: 0x1b66874 is World::UpdateSpawnManager, 0x19a7b04 GameAnim::PostUpdate; the game's
+ * address is that + 0xff000000) and the host return address into the code that called
+ * ycEntity::RefreshWorldTransform or GameAnim::RecalcWorldTransform (resolve it with the ELF's
+ * symbols; tail calls skip frames), or a native's tag. An object recalculated again in the same frame (Game::Update to the next) is a
  * repeat: its memory (the object, its matrices, hook floats and boxes) is photographed before and
- * after that run; the same bytes after is a no-op (the call changed nothing). Logged every 300
+ * after that run; the same bytes after is a no-op (the call changed nothing). Logged every 100
  * frames: calls, objects and repeats a frame, by origin, and the pairs (the earlier call's origin ->
  * the repeat's). Counts are the game thread's: run with MINA_NO_PU_PAR=1 (else the worker's
  * recalculations are not counted). */
@@ -1300,7 +1301,8 @@ static const void *rwt_org_ra;    /* the origin of the recalculations under way 
 static const char *rwt_org_tag;
 static int rwt_in_refresh;
 enum { RWT_ORGS = 64, RWT_SEEN = 8192 };
-typedef struct { const void *ra; const char *tag; uint32_t calls, rep, noop; } RwtOrg;
+typedef struct { const void *ra; const char *tag; uint32_t uq, calls, rep, noop; } RwtOrg;
+static uint32_t rwt_uq_fn;        /* the update queue's callback under way (its guest address), or 0 */
 static RwtOrg rwt_org[RWT_ORGS];
 static int rwt_norg;
 static uint32_t rwt_pair[RWT_ORGS][RWT_ORGS], rwt_pair_noop[RWT_ORGS][RWT_ORGS];
@@ -1309,22 +1311,29 @@ static RwtSeen rwt_seen[RWT_SEEN];
 static uint32_t rwt_frame0, rwt_fixed0, rwt_n, rwt_objs, rwt_rep, rwt_noop, rwt_max;
 static int rwt_org_of(const void *ra, const char *tag)
 {
+    const uint32_t uq = rwt_uq_fn;
     for (int i = 0; i < rwt_norg; i++)
-        if (rwt_org[i].ra == ra && rwt_org[i].tag == tag)
+        if (rwt_org[i].ra == ra && rwt_org[i].tag == tag && rwt_org[i].uq == uq)
             return i;
     if (rwt_norg == RWT_ORGS)
         return RWT_ORGS - 1;
     rwt_org[rwt_norg].ra = ra;
     rwt_org[rwt_norg].tag = tag;
+    rwt_org[rwt_norg].uq = uq;
     return rwt_norg++;
 }
 static const char *rwt_org_name(int i)
 {
+    /* the update queue's callback (a guest address), then the tag or the host return address (resolve
+     * with the ELF's symbols; tail calls skip frames: the nearest caller that is not one) */
+    static char buf[4][160];
+    static int k;
+    char *o = buf[k++ & 3];
     if (rwt_org[i].tag)
-        return rwt_org[i].tag;
-    if (!rwt_org[i].ra)
-        return "(none)";
-    return guest_func_at_host(rwt_org[i].ra);
+        snprintf(o, sizeof buf[0], "uq %#x, %s", rwt_org[i].uq, rwt_org[i].tag);
+    else
+        snprintf(o, sizeof buf[0], "uq %#x, ra %p", rwt_org[i].uq, rwt_org[i].ra);
+    return o;
 }
 static void rwt_rep_log(void)
 {
@@ -1366,7 +1375,7 @@ static void rwt_rep_log(void)
 static void rwt_run_counted(Ctx *c)
 {
     const uint32_t O = (uint32_t)c->x[0], stamp = g_frames_mono + 1;   /* (0: an empty slot) */
-    if (g_frames_mono - rwt_frame0 >= 300 && rwt_n)
+    if (g_frames_mono - rwt_frame0 >= 100 && rwt_n)
         rwt_rep_log();
     const int org = rwt_org_of(rwt_org_ra, rwt_org_tag);
     rwt_n++;
@@ -8144,7 +8153,14 @@ static void pu_flush(Ctx *c, uint64_t F)
                    par_by_worker);
     }
 }
+static void uq_update(Ctx *c);
 void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
+{
+    const uint32_t uq = rwt_uq_fn;
+    uq_update(c);
+    rwt_uq_fn = uq;
+}
+static void uq_update(Ctx *c)
 {
     if (g_pu_timed < 0)
         g_pu_timed = getenv("MINA_PU_TIME") != NULL;
@@ -8228,6 +8244,7 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
             c->x[1] = L64(Q + 0x38);
             c->x[8] = fn;
             c->sp = F;
+            rwt_uq_fn = (uint32_t)fn;    /* (MINA_RWT_REPEAT's origin) */
             if (!on) {
                 /* the callback through a cache of the last target per hash of its address */
                 static const GuestFunc *ic[256];
