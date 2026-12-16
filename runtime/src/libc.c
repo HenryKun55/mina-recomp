@@ -401,9 +401,24 @@ static void log_big(Ctx *c, const char *what, uint64_t n)
     }
 }
 const void *g_malloc_ra;      /* (MINA_HEAPSTAT) the recompiled code that called malloc last */
+/* MINA_SPAWN_STATS (game.c): the allocations and frees inside the spawn manager's Spawn and Kill */
+extern int g_sp_in;
+void spx_note(int k, uint64_t t0);
+uint64_t spx_now(void);
+static void imp_malloc_(Ctx *c);
 static void imp_malloc(Ctx *c)
 {
     g_malloc_ra = __builtin_return_address(0);
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = spx_now();
+        imp_malloc_(c);
+        spx_note(0, t);
+        return;
+    }
+    imp_malloc_(c);
+}
+static void imp_malloc_(Ctx *c)
+{
 #if defined(MINA_PROFILE)
     {   /* MINA_BIGLOG: which recompiled function asks for 512 KiB blocks */
         static int on = -1, told;
@@ -429,7 +444,18 @@ static void imp_malloc(Ctx *c)
 static void imp_calloc(Ctx *c) { g_malloc_ra = __builtin_return_address(0); log_big(c, "calloc", A0 * A1); RET(gcalloc(A0, A1)); }
 static void imp_realloc(Ctx *c) { g_malloc_ra = __builtin_return_address(0); log_big(c, "realloc", A1); RET(grealloc((uint32_t)A0, A1)); }
 static int pak_is_kept(uint32_t a);
+static void imp_free_(Ctx *c);
 static void imp_free(Ctx *c)
+{
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = spx_now();
+        imp_free_(c);
+        spx_note(1, t);
+        return;
+    }
+    imp_free_(c);
+}
+static void imp_free_(Ctx *c)
 {
     if (pak_is_kept((uint32_t)A0)) {
         rt_log("[mem] a pak holding staging blocks is not freed\n");
@@ -1653,7 +1679,16 @@ static void imp_cxa_guard_abort(Ctx *c)
 static void imp_terminate(Ctx *c) { (void)c; rt_fatal("std::terminate"); }
 static void imp_pure_virtual(Ctx *c) { (void)c; rt_fatal("pure virtual call"); }
 static void imp_unwind_resume(Ctx *c) { (void)c; rt_fatal("_Unwind_Resume (C++ exception)"); }
-static void imp_operator_delete(Ctx *c) { gfree((uint32_t)A0); }
+static void imp_operator_delete(Ctx *c)
+{
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = spx_now();
+        gfree((uint32_t)A0);
+        spx_note(1, t);
+        return;
+    }
+    gfree((uint32_t)A0);
+}
 
 /* _Block_object_assign(dst, src, flags), called by block copy helpers.
  * __block variables (BYREF) move to the heap: {isa, forwarding, flags, size,
