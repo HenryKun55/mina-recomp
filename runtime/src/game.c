@@ -7764,6 +7764,7 @@ static void pin_to_core(int core, const char *what)
 #endif
 }
 void f_1ced98_orig(Ctx *c);
+void rt_tslot_set(int k, int on);     /* (memory.c: this thread's slot for its own caches) */
 void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
 {
     pin_to_core(0, "game thread");
@@ -7771,6 +7772,7 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
         void hle_set_thread(int k);
         hle_set_thread(1);
     }
+    rt_tslot_set(1, 1);
     {
         extern uint32_t g_game_tid;
         g_game_tid = c->thread_id;
@@ -7797,6 +7799,7 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
             rt_log("[thread] frame semaphore %#llx starts at %d\n", (unsigned long long)sem, n);
     }
     f_1ced98_orig(c);
+    rt_tslot_set(1, 0);
 }
 void f_1dfccc_orig(Ctx *c);
 void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
@@ -7806,7 +7809,9 @@ void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
         void hle_set_thread(int k);
         hle_set_thread(0);
     }
+    rt_tslot_set(0, 1);
     f_1dfccc_orig(c);
+    rt_tslot_set(0, 0);
 }
 void f_d033c_orig(Ctx *c);
 void nat__ZN7ycAudio5Mixer10ThreadMainEPv(Ctx *c)
