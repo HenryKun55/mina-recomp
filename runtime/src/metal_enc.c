@@ -139,10 +139,30 @@ typedef struct REnc {
     int sc[4];
 } REnc;
 
+/* MINA_BINDLAST=1: a binding's releases, and those that were the buffer's last reference (the
+ * game let go of it while bound: the binding kept it alive) */
+static int g_bindlast = -1;
+static uint32_t bl_n, bl_last;
+static void bind_last(uint64_t o, const char *where)
+{
+    if (g_bindlast < 0)
+        g_bindlast = getenv("MINA_BINDLAST") != NULL;
+    if (!g_bindlast)
+        return;
+    Obj *ob = objc_obj(o);
+    bl_n++;
+    if (ob && ob->refs == 1 && bl_last++ < 20)
+        rt_log("[bindlast] %#llx: its last reference, the binding's (%s)\n", (unsigned long long)o, where);
+    if ((bl_n & 0xffff) == 0)
+        rt_log("[bindlast] %u binding releases, %u of them the last reference\n", bl_n, bl_last);
+}
 static void bind_release(Binding *b)
 {
-    if (b->obj)
+    if (b->obj) {
+        if (__builtin_expect(g_bindlast != 0, 0))
+            bind_last(b->obj, "encoder freed");
         objc_release_obj(b->obj);
+    }
     if (b->bytes)                               /* (free(NULL) asks the C library for this thread's */
         free(b->bytes);                         /* state: an import call; 62 an encoder) */
     memset(b, 0, sizeof *b);
@@ -961,8 +981,11 @@ static void set_binding(Binding *b, uint64_t buf, uint32_t offset)
 {
     if (b->obj != buf) {
         objc_retain_obj(buf);
-        if (b->obj)
+        if (b->obj) {
+            if (__builtin_expect(g_bindlast != 0, 0))
+                bind_last(b->obj, "rebound");
             objc_release_obj(b->obj);
+        }
         b->obj = buf;
         b->buf = buf ? objc_host(buf) : NULL;
     }
@@ -981,8 +1004,11 @@ static void set_bytes(Binding *b, uint64_t src, uint32_t n)
         g_sb_n[n <= 128 ? 0 : n <= 256 ? 1 : n <= 512 ? 2 : n <= 1024 ? 3 : 4]++;
         g_sb_bytes += n;
     }
-    if (b->obj)
+    if (b->obj) {
+        if (__builtin_expect(g_bindlast != 0, 0))
+            bind_last(b->obj, "bytes instead");
         objc_release_obj(b->obj);
+    }
     b->obj = 0;
     b->buf = NULL;
     b->offset = 0;
