@@ -5255,6 +5255,115 @@ void f_981fc4_orig(Ctx *c);
 void f_982398(Ctx *c);          /* CombatCore::UpdateCoreDefenseData */
 void f_98245c(Ctx *c);          /* CombatCore::UpdateCoreAttackData */
 void f_982588(Ctx *c);          /* CombatCore::UpdateDamageDesc */
+/* CombatCore::UpdateDamageDesc (0x100982588) natively: the damage's direction (+0x1d8, +0x1dc of
+ * the core's +0xd0) turned to the side the owner (+0xf8) faces (its owner's +0x144 / +0x148, or
+ * its own +0x280 / +0x284 with flag 0x10 of +0x1e7 or no owner at +0x248) when +0x24e asks for
+ * it; then its position (+0x218..+0x220) = the entity's (+0xb0 +0x10 +0xdc, z +0xe4 plus +0x22c)
+ * or the owner's (+0x25c, z +0x22c + 0) plus the offset (+0x224). The game's compares (NaN) and
+ * order. MINA_NO_NATIVES=DamageDesc. MINA_VERIFY_DAMAGEDESC=1: each call checked against the
+ * game's (the 0x58 bytes from +0x1d8). */
+static inline uint64_t dd_facing(uint8_t *gm_, uint64_t F, uint32_t own_off, uint32_t self_off)
+{
+    const uint64_t q = rt_ld64(GP(F + 0x248));
+    if (q && !(LB8(F + 0x1e7) & 0x10))
+        return (uint32_t)q + own_off;
+    return F + self_off;
+}
+static void damage_desc(uint8_t *gm_, uint64_t O)
+{
+    uint64_t D = rt_ld64(GP(O + 0xd0));
+    if (!D)
+        return;
+    D = (uint32_t)D;
+    const uint64_t F0 = rt_ld64(GP(O + 0xf8));
+    if (F0 && LB8(O + 0x24e)) {
+        const uint64_t F = (uint32_t)F0;
+        const float x = ldfp(D + 0x1d8);
+        int neg = 0;
+        if (x < 0.0f && ldfp(dd_facing(gm_, F, 0x144, 0x280)) > 0.0f)
+            neg = 1;
+        else if (x > 0.0f && ldfp(dd_facing(gm_, F, 0x144, 0x280)) < 0.0f)
+            neg = 1;
+        int doy = 1;
+        if (neg) {
+            stfp(D + 0x1d8, -x);
+            doy = LB8(O + 0x24e) != 0;
+        }
+        if (doy) {
+            const uint64_t D2 = lp(O + 0xd0);
+            const float y = ldfp(D2 + 0x1dc);
+            const uint64_t F2 = lp(O + 0xf8);
+            if ((y < 0.0f && ldfp(dd_facing(gm_, F2, 0x148, 0x284)) > 0.0f) ||
+                (y > 0.0f && ldfp(dd_facing(gm_, F2, 0x148, 0x284)) < 0.0f))
+                stfp(D2 + 0x1dc, -y);
+        }
+    }
+    uint64_t p9, p10, Dp;
+    float s0;
+    const uint64_t X = rt_ld64(GP(O + 0xb0));
+    if (X) {
+        Dp = lp(O + 0xd0);
+        const uint64_t T = lp((uint32_t)X + 0x10);
+        p9 = T + 0xdc;
+        p10 = T + 0xe4;
+        s0 = ldfp(Dp + 0x22c);
+    } else {
+        const uint64_t F = rt_ld64(GP(O + 0xf8));
+        if (!F)
+            return;
+        Dp = lp(O + 0xd0);
+        p9 = (uint32_t)F + 0x25c;
+        p10 = Dp + 0x22c;
+        s0 = 0.0f;
+    }
+    const float ax = ldfp(p9), ay = ldfp(p9 + 4);
+    const float z = ldfp(p10) + s0;
+    const float bx = ldfp(Dp + 0x224), by = ldfp(Dp + 0x228);
+    stfp(Dp + 0x218, ax + bx);
+    stfp(Dp + 0x21c, ay + by);
+    stfp(Dp + 0x220, z);
+}
+static void core_damage_desc(Ctx *c, uint8_t *gm_, uint64_t O)
+{
+    static int off = -1, verify;
+    if (off < 0) {
+        off = rt_native_off("DamageDesc");
+        verify = getenv("MINA_VERIFY_DAMAGEDESC") != NULL;
+    }
+    if (off) {
+        c->x[0] = O;
+        f_982588(c);
+        return;
+    }
+    if (!verify) {
+        damage_desc(gm_, O);
+        c->x[0] = O; /* as the game's leaves it */
+        return;
+    }
+    static uint32_t checked, bad;
+    const uint64_t D = lp(O + 0xd0);
+    uint8_t b0[0x58], b1[0x58];
+    if (D)
+        memcpy(b0, GP(D + 0x1d8), sizeof b0);
+    damage_desc(gm_, O);
+    if (!D) {
+        c->x[0] = O;
+        f_982588(c);
+        return;
+    }
+    memcpy(b1, GP(D + 0x1d8), sizeof b1);
+    memcpy(GP(D + 0x1d8), b0, sizeof b0);
+    c->x[0] = O;
+    f_982588(c);
+    checked++;
+    if (memcmp(b1, GP(D + 0x1d8), sizeof b1) && bad++ < 10) {
+        unsigned i = 0;
+        while (b1[i] == ((uint8_t *)GP(D + 0x1d8))[i]) i++;
+        rt_log("[verify] UpdateDamageDesc differs at +%#x: %02x / %02x\n", 0x1d8 + i, b1[i], ((uint8_t *)GP(D + 0x1d8))[i]);
+    }
+    if ((checked & 0xffff) == 0)
+        rt_log("[verify] UpdateDamageDesc: %u checked, %u differ\n", checked, bad);
+}
 static int core_shape(Ctx *c, uint8_t *gm_, uint64_t O, uint32_t so, uint32_t names, uint32_t n, float dt)
 {
     const uint64_t sh = lp(O + so);
@@ -5408,8 +5517,7 @@ static void core_update(Ctx *c)
         CORE_IC(4);
     } else
         CORE_IC(3);
-    c->x[0] = O;
-    f_982588(c);
+    core_damage_desc(c, gm_, O);
     CORE_IC(5);
     if (g_core_ic)
         core_ic_log();
