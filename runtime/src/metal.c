@@ -3321,6 +3321,10 @@ void metal_present(uint64_t drawable)
         g_framelog = every > 0 && frames % every == 0 ? frames : 0;
         extern int g_present_frames;
         g_present_frames = frames;
+        {
+            void ains_snapshot(int k);
+            ains_snapshot(1);
+        }
 #if defined(__vita__)
         void scenelog_frame(int frame);
         scenelog_frame(frames);

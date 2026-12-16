@@ -33,8 +33,78 @@ void nat__ZN7ycAudio7Decoder9ycOggReadEPvmmS1_(Ctx *c)
  * on the card is read into a temporary buffer freed when the call returns. */
 void f_9b3a8_orig(Ctx *c);
 
+/* MINA_AUDIOINS=1: the decoder threads' guest instructions (v3k_icount, Vita3K-icount.app), every
+ * 2 s per presented frame: opening the Oggs (ov_open_callbacks: headers and codebooks) and the
+ * rest of DecodeCtx (decoding) */
+static int ains_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_AUDIOINS") != NULL && v3k_icount_on();
+    return on;
+}
+uint64_t a_now(void);
+static uint64_t ains_open, ains_dec, ains_out, ains_t0;
+/* the game thread (Game::FixedUpdate), the renderer (metal_present) and the game thread's worker
+ * (after each wake) store their own count here; the report takes the differences */
+static uint64_t ains_snap[3], ains_snap0[3];
+void ains_snapshot(int k)
+{
+    if (ains_on())
+        __atomic_store_n(&ains_snap[k], v3k_icount(), __ATOMIC_RELAXED);
+}
+/* per decoder thread (by guest thread id: __thread is not per thread here): its count when its
+ * last DecodeCtx returned, and its opens */
+static uint32_t ains_tid[8];
+static uint64_t ains_last[8], ains_open_th[8];
+static int ains_slot(uint32_t tid)
+{
+    for (int k = 0; k < 8; k++) {
+        const uint32_t t = __atomic_load_n(&ains_tid[k], __ATOMIC_RELAXED);
+        if (t == tid)
+            return k;
+        uint32_t z = 0;
+        if (!t && __atomic_compare_exchange_n(&ains_tid[k], &z, tid, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return k;
+        if (!t && __atomic_load_n(&ains_tid[k], __ATOMIC_RELAXED) == tid)
+            return k;
+    }
+    return 7;
+}
+static uint32_t ains_nopen, ains_ndec, ains_f0;
+static void ains_report(void)
+{
+    extern int g_present_frames;
+    const uint64_t now = a_now();
+    uint64_t t0 = __atomic_load_n(&ains_t0, __ATOMIC_RELAXED);
+    if (!t0) {
+        __atomic_store_n(&ains_t0, now, __ATOMIC_RELAXED);
+        ains_f0 = (uint32_t)g_present_frames;
+        return;
+    }
+    if (now - t0 < 2000000 || !__atomic_compare_exchange_n(&ains_t0, &t0, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    const uint32_t f = (uint32_t)g_present_frames, nf = f - ains_f0 ? f - ains_f0 : 1;
+    ains_f0 = f;
+    const uint64_t o = __atomic_exchange_n(&ains_open, 0, __ATOMIC_RELAXED), d = __atomic_exchange_n(&ains_dec, 0, __ATOMIC_RELAXED);
+    const uint64_t out = __atomic_exchange_n(&ains_out, 0, __ATOMIC_RELAXED);
+    double th[3];
+    for (int k = 0; k < 3; k++) {
+        const uint64_t v = __atomic_load_n(&ains_snap[k], __ATOMIC_RELAXED);
+        th[k] = ains_snap0[k] && v >= ains_snap0[k] ? (v - ains_snap0[k]) / 1e6 / nf : 0;
+        ains_snap0[k] = v;
+    }
+    rt_log("[audioins] %u frames, a frame: game thread %.2fM instructions, renderer %.2fM, its worker %.2fM\n",
+           nf, th[0], th[1], th[2]);
+    const uint32_t no = __atomic_exchange_n(&ains_nopen, 0, __ATOMIC_RELAXED), nd = __atomic_exchange_n(&ains_ndec, 0, __ATOMIC_RELAXED);
+    rt_log("[audioins] %u frames: opening %u Oggs %.2fM instructions (%.2fM a frame), decoding %u calls %.2fM (%.2fM a frame), "
+           "the decoder threads between their calls %.2fM (%.2fM a frame)\n",
+           nf, no, o / 1e6, o / 1e6 / nf, nd, d / 1e6, d / 1e6 / nf, out / 1e6, out / 1e6 / nf);
+}
+
 void nat_ov_open_callbacks(Ctx *c)
 {
+    const uint64_t ains0 = ains_on() ? v3k_icount() : 0;
     uint64_t initial = A2, ibytes = A3;
     static int dbg = -1, n;
     if (dbg < 0)
@@ -59,6 +129,12 @@ void nat_ov_open_callbacks(Ctx *c)
         gfree(tmp);
     } else
         f_9b3a8_orig(c);
+    if (ains_on()) {
+        const uint64_t di = v3k_icount() - ains0;
+        ains_open_th[ains_slot(c->thread_id)] += di;
+        __atomic_add_fetch(&ains_open, di, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&ains_nopen, 1, __ATOMIC_RELAXED);
+    }
     if (st && a_now() - t0 > 10000)
         rt_log("[audiostat] ov_open of %llu bytes%s: %.1f ms (reading %.1f)\n", (unsigned long long)ibytes,
                lz ? " from the card" : "", (a_now() - t0) / 1000.0, (t1 - t0) / 1000.0);
@@ -187,6 +263,20 @@ void nat__ZN7ycAudio7Decoder9DecodeCtxEPNS0_3CtxE(Ctx *c)
     static int on = -1;
     if (on < 0)
         on = getenv("MINA_AUDIOSTAT") != NULL;
+    if (ains_on()) {
+        const int sl = ains_slot(c->thread_id);
+        const uint64_t o0 = ains_open_th[sl], i0 = v3k_icount();
+        if (ains_last[sl])
+            __atomic_add_fetch(&ains_out, i0 - ains_last[sl], __ATOMIC_RELAXED);
+        f_cb964_orig(c);
+        /* minus the opens it did */
+        const uint64_t di = v3k_icount() - i0, od = ains_open_th[sl] - o0;
+        __atomic_add_fetch(&ains_dec, di > od ? di - od : 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&ains_ndec, 1, __ATOMIC_RELAXED);
+        ains_report();
+        ains_last[sl] = v3k_icount();
+        return;
+    }
     if (!on) {
         f_cb964_orig(c);
         return;
