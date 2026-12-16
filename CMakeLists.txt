@@ -181,12 +181,36 @@ if(VITA)
   # MINA_GXD (runtime/src/gxd.c): vitaGL's sceGxm setters that repeat what the context holds left
   # out; its archive linked with those references renamed to gxd_* (runtime/gxd.syms)
   option(MINA_GXD "vitaGL's redundant sceGxm setters left out (runtime/src/gxd.c)" ON)
+  # MINA_PACK (with MINA_GXD; runtime/vitagl/packed-stream.patch, its runtime in gxd.c): vitaGL's
+  # custom_shaders.c patched in a copy (build/vitagl/) and built with tools/build_vitagl.sh's flags
+  # (unpatched, that build's custom_shaders.o, instruction for instruction), put in a copy of the
+  # archive in place of its own; deps/vitaGL is left as it is
+  option(MINA_PACK "vitaGL's packed attributes through one vertex stream (runtime/vitagl/packed-stream.patch)" ON)
+  set(VGL_DIR ${CMAKE_SOURCE_DIR}/deps/vitaGL)
+  if(MINA_GXD AND MINA_PACK AND EXISTS "${VGL_DIR}/source/custom_shaders.c" AND EXISTS "${MINA_VITAGL_LIB}")
+    set(PACK_DIR ${CMAKE_BINARY_DIR}/vitagl)
+    set(PACK_LIB ${CMAKE_BINARY_DIR}/libvitaGL-pack.a)
+    add_custom_command(OUTPUT ${PACK_LIB}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${PACK_DIR}/source
+      COMMAND ${CMAKE_COMMAND} -E copy ${VGL_DIR}/source/custom_shaders.c ${PACK_DIR}/source/custom_shaders.c
+      COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch
+      COMMAND ${CMAKE_C_COMPILER} -g -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types
+              -Wno-stringop-overflow -mfp16-format=ieee "-DVGL_GIT_HASH=\"464876a\"" -I${VGL_DIR}/source
+              -DSKIP_SPLASHSCREEN -DDISABLE_CLIB -DHAVE_SHARK_LOG -DLOG_ERRORS -DSTORE_DEPTH_STENCIL -DHAVE_SHADER_CACHE
+              -c -o ${PACK_DIR}/custom_shaders.o ${PACK_DIR}/source/custom_shaders.c
+      COMMAND ${CMAKE_COMMAND} -E copy ${MINA_VITAGL_LIB} ${PACK_LIB}
+      COMMAND ${CMAKE_AR} r ${PACK_LIB} ${PACK_DIR}/custom_shaders.o
+      DEPENDS ${MINA_VITAGL_LIB} ${VGL_DIR}/source/custom_shaders.c ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch)
+    set(GXD_IN ${PACK_LIB})
+  else()
+    set(GXD_IN ${MINA_VITAGL_LIB})
+  endif()
   if(MINA_GXD AND EXISTS "${MINA_VITAGL_LIB}")
     set(GXD_LIB ${CMAKE_BINARY_DIR}/libvitaGL-gxd.a)
     add_custom_command(OUTPUT ${GXD_LIB}
       COMMAND ${CMAKE_OBJCOPY} --redefine-syms=${CMAKE_SOURCE_DIR}/runtime/gxd.syms
-              ${MINA_VITAGL_LIB} ${GXD_LIB}
-      DEPENDS ${MINA_VITAGL_LIB} ${CMAKE_SOURCE_DIR}/runtime/gxd.syms)
+              ${GXD_IN} ${GXD_LIB}
+      DEPENDS ${GXD_IN} ${CMAKE_SOURCE_DIR}/runtime/gxd.syms)
     add_custom_target(vitagl_gxd DEPENDS ${GXD_LIB})
     add_dependencies(mina vitagl_gxd)
     set(MINA_VITAGL_LINK ${GXD_LIB})
