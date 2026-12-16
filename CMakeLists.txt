@@ -136,6 +136,7 @@ set_source_files_properties(runtime/src/physupd.c PROPERTIES COMPILE_OPTIONS
   "-O3;-g0;-fno-var-tracking;-fno-var-tracking-assignments;-Wno-unused-label;-Wno-unused-variable;-Wno-unused-but-set-variable")
 set_source_files_properties(runtime/src/tower.c PROPERTIES COMPILE_OPTIONS "-O3")
 set_source_files_properties(runtime/src/anim.c PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(runtime/src/props.c PROPERTIES COMPILE_OPTIONS "-O3")
 if(MINA_MEMTRACE AND VITA)
   # the traced accesses' branches: Thumb's conditional branches no longer reach in the biggest functions
   target_compile_options(mina_gen PRIVATE -marm)
