@@ -732,51 +732,75 @@ static void new_stats(Class *k)
  * is far below zero (a stray release of a stale pointer never frees it). */
 #define POOL_MAX 256
 #define POOL_DEAD (-0x40000000)
+/* The renderer and the game thread keep up to TPOOL_MAX freed objects of a class in a pool of
+ * their own (Class.tpool[rt_tslot()], only that thread touches it: no lock), taken first when
+ * they make one; past it, or for any other thread, the class's pool under pool_lock as before.
+ * MINA_LK_AB bit 16 (cpu.c's g_lk_old): the shared pool only */
+#define TPOOL_MAX 64
+extern int g_lk_old;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static uint32_t objc_new_object_(Class *k);
 uint32_t objc_new_object(Class *k)
+{
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        const uint64_t i0 = v3k_icount();
+        const uint32_t a = objc_new_object_(k);
+        lk_meas(5, i0);
+        return a;
+    }
+    return objc_new_object_(k);
+}
+static uint32_t objc_new_object_(Class *k)
 {
     new_stats(k);
     uint32_t size = k->instance_size < 16 ? 16 : k->instance_size;
     int tagged = !k->guest && size <= 16;
     if (tagged)
         size = 24;
-    if (tagged && k->pool) {
+    Obj *o = NULL;
+    const int ts = tagged && !(g_lk_old & 16) ? rt_tslot() : -1;
+    if (ts >= 0 && k->tpool[ts]) {          /* this thread's own: no lock */
+        o = k->tpool[ts];
+        k->tpool[ts] = o->next;
+        k->tpooled[ts]--;
+    } else if (tagged && k->pool) {
+        LK_CNT(1);
         pthread_mutex_lock(&pool_lock);
-        Obj *o = k->pool;
+        o = k->pool;
         if (o) {
             k->pool = o->next;
             k->pooled--;
         }
         pthread_mutex_unlock(&pool_lock);
-        if (o) {
-            uint32_t a = o->addr;
-            rt_st64(G(a), k->obj);
-            o->refs = 1;
-            o->traced = 0;
-            o->weak = 0;
-            o->held = 0;
-            o->nrel = 0;
-            memset(o->rel, 0, sizeof o->rel);
-            o->next = NULL;
-            if (o->host) {
-                uint32_t hs = 0, hz = 0;
-                for (Class *c = k; c; c = c->super)
-                    if (!c->guest && c->host_size > hs) {
-                        hs = c->host_size;
-                        hz = c->host_zero;
-                    }
-                memset(o->host, 0, hz && hz < hs ? hz : hs);
-            }
-            uint64_t p = (uint64_t)(uintptr_t)o;
-            memcpy(G(a + 8), &p, 8);
-            rt_st32(G(a + 16), obj_tag(a, o));
-            return a;
+    }
+    if (o) {
+        uint32_t a = o->addr;
+        rt_st64(G(a), k->obj);
+        o->refs = 1;
+        o->traced = 0;
+        o->weak = 0;
+        o->held = 0;
+        o->nrel = 0;
+        memset(o->rel, 0, sizeof o->rel);
+        o->next = NULL;
+        if (o->host) {
+            uint32_t hs = 0, hz = 0;
+            for (Class *c = k; c; c = c->super)
+                if (!c->guest && c->host_size > hs) {
+                    hs = c->host_size;
+                    hz = c->host_zero;
+                }
+            memset(o->host, 0, hz && hz < hs ? hz : hs);
         }
+        uint64_t p = (uint64_t)(uintptr_t)o;
+        memcpy(G(a + 8), &p, 8);
+        rt_st32(G(a + 16), obj_tag(a, o));
+        return a;
     }
     uint32_t a = gcalloc(1, size);
     rt_st64(G(a), k->obj);
-    Obj *o = calloc(1, sizeof *o);
+    o = calloc(1, sizeof *o);
     o->addr = a;
     o->cls = k;
     o->refs = 1;
@@ -1167,7 +1191,18 @@ const char *objc_freed_info(uint64_t a, uint32_t *frames_ago)
     }
     return NULL;
 }
+static void m_dealloc_(Ctx *c);
 static void m_dealloc(Ctx *c)
+{
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        const uint64_t i0 = v3k_icount();
+        m_dealloc_(c);
+        lk_meas(6, i0);
+        return;
+    }
+    m_dealloc_(c);
+}
+static void m_dealloc_(Ctx *c)
 {
     uint64_t a = SELF;
     Obj *o = objc_obj(a);
@@ -1196,8 +1231,17 @@ static void m_dealloc(Ctx *c)
     int poolable = 0;
     for (Class *k = o->cls; k && !poolable && !no_pool; k = k->super)
         poolable = k->poolable;
+    const int ts = tagged && poolable && !o->cls->guest && !(g_lk_old & 16) ? rt_tslot() : -1;
+    if (ts >= 0 && o->cls->tpooled[ts] < TPOOL_MAX) {
+        o->refs = POOL_DEAD;
+        o->next = o->cls->tpool[ts];
+        o->cls->tpool[ts] = o;
+        o->cls->tpooled[ts]++;
+        return;
+    }
     if (tagged && poolable && o->cls->pooled < POOL_MAX && !o->cls->guest) {
         o->refs = POOL_DEAD;
+        LK_CNT(1);
         pthread_mutex_lock(&pool_lock);
         o->next = o->cls->pool;
         o->cls->pool = o;
@@ -1494,5 +1538,5 @@ void objc_census(void)
     for (int j = 0; j < nt; j++)
         if (t[j].n > 50)
             rt_log("[census] %s: %u objects (%u with one reference, %u held for the GPU), %u pooled\n", t[j].k->name,
-                   t[j].n, t[j].refs1, t[j].held, t[j].k->pooled);
+                   t[j].n, t[j].refs1, t[j].held, t[j].k->pooled + t[j].k->tpooled[0] + t[j].k->tpooled[1]);
 }
