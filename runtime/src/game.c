@@ -945,7 +945,13 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     g_fixed_mono++;
     g_in_fixed = 1;
     g_game_stage = 2;
+    extern int g_lk_ab;
+    const uint64_t lk_i0 = g_lk_ab ? v3k_icount() : 0;
     f_99f430_orig(c);
+    if (g_lk_ab) {
+        void lk_ab_game(uint64_t n);
+        lk_ab_game(v3k_icount() - lk_i0);
+    }
     g_game_stage = 0;
     g_in_fixed = 0;
     rate_step_us = now_us() - t0;
