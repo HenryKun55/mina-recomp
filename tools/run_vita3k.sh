@@ -58,6 +58,11 @@ while [ $waited -lt "$SECS" ]; do
         echo "Vita3K exited after ${waited}s (status $?)"
         break
     fi
+    # the game ended (a fatal ends the process: rt_fatal) and Vita3K went back to its app list
+    if grep -aq "Game closed:" "$BUILD/vita3k.log" 2> /dev/null; then
+        echo "the game ended after ${waited}s (Vita3K closed)"
+        break
+    fi
 done
 kill -9 "$vpid" 2> /dev/null
 echo "---- mina.log (tail) ----"

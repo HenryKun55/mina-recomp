@@ -3427,6 +3427,13 @@ void metal_present(uint64_t drawable)
                 window = t1;
             frames++;
             if (t1 - window >= 2000000) {
+                /* MINA_TEST_FATAL=n: rt_fatal at the n-th [fps] line (the way out of a fatal
+                 * with every other thread running, for tests) */
+                static int test_fatal = -1;
+                if (test_fatal < 0)
+                    test_fatal = getenv("MINA_TEST_FATAL") ? atoi(getenv("MINA_TEST_FATAL")) : 0;
+                if (test_fatal > 0 && --test_fatal == 0)
+                    rt_fatal("MINA_TEST_FATAL");
                 extern uint32_t g_fixed_updates, g_updates;
                 extern uint64_t g_fixed_us, g_update_us;
                 rt_log("[fps] %.1f fps, %.1f ms/frame (worst %.1f), %.1f ms of it waiting in swap; "
