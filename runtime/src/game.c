@@ -5938,9 +5938,14 @@ static void shapes_stats_done(int k, int fast)
                "to allocate %u, to free %u, null name %u, long name %u\n", shsl_done, shsl_bail[0], shsl_bail[1],
                shsl_bail[2], shsl_bail[3], shsl_bail[4], shsl_bail[5], shsl_bail[6]);
 }
+extern int g_core_vgame;
 void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
 {
     CALLS(5);
+    if (__builtin_expect(g_core_vgame, 0)) { /* MINA_VERIFY_CORE's second run: the game's code */
+        f_987cac_orig(c);
+        return;
+    }
     static int verify = -1;
     if (verify < 0)
         verify = getenv("MINA_VERIFY_SHAPES") != NULL;
@@ -7446,12 +7451,356 @@ static int core_shape(Ctx *c, uint8_t *gm_, uint64_t O, uint32_t so, uint32_t na
     return 0;
 }
 static void core_update(Ctx *c);
+/* MINA_VERIFY_CORE=1: each call run twice on the same state, this one then the game's whole code
+ * (CombatCore::Update's and, inside it, UpdateShapes' own: g_core_vgame), and everything either
+ * can write compared byte for byte. What the game's code writes (0x100981fc4 and its callees:
+ * UpdateShapes and what it calls, UpdateCoreDefenseData / UpdateCoreAttackData, UpdateDamageDesc):
+ *   the core (0x290 bytes, CombatCore::Init's allocation), its defense shape (+0xd8, 0x1c0) and
+ *   attack shape (+0xd0, 0x260), each shape's data block at +8 (0x28: Update*Data's stores), each
+ *   shape's list when it is not inside the shape (+0x178, capacity +0x188, 32 bytes an entry) and
+ *   its entries' data (0x18, entry +8); the +8 blocks of the cores below (+0x58 list, Update*Data
+ *   goes down it); the heap (data blocks, a list that grows, long names' strings).
+ * The heap through libc.c's record and replay (arec): the first run's allocations are made for
+ * real and its frees put off, the second run gets the same blocks back in the same order, so a
+ * pointer to a block made in the call is the same in both; the blocks made are compared too; a
+ * block both runs free is not (its bytes are dead). Any heap call that does not match, a heap call
+ * not through the hooked imports (g_arec_raw), or a table that overflows makes the call differ.
+ * MINA_VERIFY_CORE=2: no replay, each run allocates its own blocks (as the harness before
+ * did, without its faults): the differences classified, a pointer to the n-th block made in the
+ * call (the same n in both runs) apart from the rest. The game's outcome stays. */
+int g_core_vgame; /* the second run: UpdateShapes runs the game's code */
+typedef struct { uint64_t a; uint32_t len, kind, off; } CvReg;
+enum { CV_MAXR = 1024, CV_POOL = 1 << 20 };
+static CvReg cv_r[CV_MAXR];
+static int cv_n, cv_full;
+static uint32_t cv_used;
+static uint8_t cv_pre[CV_POOL], cv_mine[CV_POOL];
+static const char *const cv_kname[9] = { "core", "defense shape", "attack shape", "shape +8 block", "list",
+                                         "shape data", "new block", "child's +8 block", "?" };
+static void cv_add(uint64_t a, uint32_t len, uint32_t kind)
+{
+    if (!a || !len)
+        return;
+    for (int i = 0; i < cv_n; i++)
+        if (cv_r[i].a == a && cv_r[i].len == len)
+            return;
+    if (cv_n >= CV_MAXR || cv_used + len > CV_POOL) {
+        cv_full = 1;
+        return;
+    }
+    cv_r[cv_n++] = (CvReg){ a, len, kind, cv_used };
+    cv_used += len;
+}
+static void cv_shape(uint8_t *gm_, uint64_t S, uint32_t size, uint32_t kind)
+{
+    if (!S)
+        return;
+    cv_add(S, size, kind);
+    cv_add(lp(S + 8), 0x28, 3);
+    const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180)), cap = rt_ld64(GP(S + 0x188));
+    if (!tab)
+        return;
+    if (cap > 4096 || cnt > cap) {
+        cv_full = 1;
+        return;
+    }
+    if (!(tab >= S && tab < S + size))
+        cv_add(tab, (uint32_t)(32 * cap), 4);
+    for (uint64_t i = 0; i < cnt; i++)
+        cv_add(lp(tab + 32 * i + 8), 0x18, 5);
+}
+static void cv_children(uint8_t *gm_, uint64_t C, int depth)
+{
+    if (depth > 16) {
+        cv_full = 1;
+        return;
+    }
+    uint32_t k = 0;
+    for (uint64_t nd = lp(C + 0x58); nd; nd = lp(nd + 0x18)) {
+        if (++k > 256) {
+            cv_full = 1;
+            return;
+        }
+        const uint64_t K = lp(nd + 8);
+        if (!K)
+            continue;
+        for (int s = 0; s < 2; s++) {
+            const uint64_t sh = lp(K + (s ? 0xd0 : 0xd8));
+            if (sh)
+                cv_add(lp(sh + 8), 0x28, 7);
+        }
+        cv_children(gm_, K, depth + 1);
+    }
+}
+/* the index among list l's allocations of the block holding a (*off: a's offset in it; the
+ * game's allocator hands out a pointer past its own header, inside the malloc'ed block), -1 if none */
+static int cv_alloc_idx(int l, uint32_t a, uint32_t *off)
+{
+    int k = 0;
+    for (int i = 0; i < g_arec_n[l]; i++) {
+        const ArecEnt *e = &g_arec[l][i];
+        if (e->kind == AREC_FREE)
+            continue;
+        if (a && e->b && a >= e->b && (uint64_t)(a - e->b) < (e->n ? e->n : 1)) {
+            if (off)
+                *off = a - e->b;
+            return k;
+        }
+        k++;
+    }
+    return -1;
+}
+static uint32_t cv_alloc_at(int l, int idx)
+{
+    int k = 0;
+    for (int i = 0; i < g_arec_n[l]; i++) {
+        const ArecEnt *e = &g_arec[l][i];
+        if (e->kind == AREC_FREE)
+            continue;
+        if (k++ == idx)
+            return e->b;
+    }
+    return 0;
+}
+/* freed in the call by both runs (replay: list 0's free matched; no replay: in both lists) */
+static int cv_freed(int l, uint32_t a)
+{
+    for (int i = 0; i < g_arec_n[l]; i++) {
+        const ArecEnt *e = &g_arec[l][i];
+        if ((e->kind == AREC_FREE || e->kind == AREC_REALLOC) && e->a == a && (l || e->matched))
+            return 1;
+    }
+    return 0;
+}
+static int cv_in_freed(uint64_t a, int mode)
+{
+    {
+        for (int i = 0; i < g_arec_n[0]; i++) {
+            const ArecEnt *e = &g_arec[0][i];
+            if (!((e->kind == AREC_FREE || e->kind == AREC_REALLOC) && e->a))
+                continue;
+            if (mode == 1 ? !e->matched : !cv_freed(1, e->a))
+                continue;
+            const uint64_t lo = e->a, hi = lo + gmalloc_usable(e->a);
+            if (a >= lo && a < hi)
+                return 1;
+        }
+    }
+    return 0;
+}
+/* differences by class: [kind][0 real, 1 pointer to the call's n-th block, 2 a block both freed] */
+static uint32_t cv_cls[9][3];
+typedef struct { uint16_t kind, off; uint32_t n; } CvHot;
+static CvHot cv_hot[32];
+static void cv_hot_note(uint32_t kind, uint32_t off)
+{
+    for (int i = 0; i < 32; i++) {
+        if (cv_hot[i].n && (cv_hot[i].kind != kind || cv_hot[i].off != off))
+            continue;
+        cv_hot[i].kind = (uint16_t)kind;
+        cv_hot[i].off = (uint16_t)off;
+        cv_hot[i].n++;
+        return;
+    }
+}
+/* one region (or block) compared: mine (host copy) against the game's (guest memory now);
+ * returns the classes seen (bit 0 real, 1 pointer, 2 freed) */
+static int cv_cmp(uint8_t *gm_, const uint8_t *mine, uint64_t a, uint32_t len, uint32_t kind, int mode, int *first_off)
+{
+    const uint8_t *game = GP(a);
+    if (!memcmp(mine, game, len))
+        return 0;
+    int seen = 0;
+    for (uint32_t o = 0; o < len;) {
+        if (mine[o] == game[o]) {
+            o++;
+            continue;
+        }
+        /* the 8-byte word (guest alignment) with the byte */
+        const uint64_t w = (a + o) & ~7ull;
+        const uint32_t wo = (uint32_t)(w - a);
+        int cls = 0;
+        if (cv_in_freed(a + o, mode))
+            cls = 2;
+        else if (mode == 2 && w >= a && w + 8 <= a + len) {
+            uint64_t m, g;
+            memcpy(&m, mine + wo, 8);
+            memcpy(&g, game + wo, 8);
+            uint32_t om = 0, og = 0;
+            const int im = cv_alloc_idx(0, (uint32_t)m, &om), ig = cv_alloc_idx(1, (uint32_t)g, &og);
+            if (im >= 0 && im == ig && om == og && (m >> 32) == (g >> 32))
+                cls = 1;
+        }
+        seen |= 1 << cls;
+        cv_cls[kind][cls]++;
+        if (cls == 0) {
+            cv_hot_note(kind, o);
+            if (*first_off < 0)
+                *first_off = (int)o;
+        }
+        o = (w + 8 > a + o) ? (uint32_t)(w + 8 - a) : o + 1;
+    }
+    return seen;
+}
+/* an allocator whose Alloc and Free are ycSysAllocator's (0x1001e4b08, 0x1001e4b5c: malloc and free) */
+static int cv_sys(uint8_t *gm_, uint64_t a)
+{
+    if (!a)
+        return 0;
+    const uint64_t vt = lp(a);
+    const uint32_t al = (uint32_t)rt_ld64(GP(vt)), fr = (uint32_t)rt_ld64(GP(vt + 8));
+    return (al == 0x011e4b08u || al == 0x001e4b08u) && (fr == 0x011e4b5cu || fr == 0x001e4b5cu);
+}
+static void core_verify(Ctx *c, int mode)
+{
+    GM_BEGIN;
+    static uint32_t checked, bad, ptr_only, freed_only, heap_bad, recs, unmatched, raw, over, full, logged, cmp_new;
+    static int told;
+    const uint64_t O = c->x[0];
+    if (!told++) {
+        const uint64_t ga = lp(0x6053520), gs = lp(0x6039f90);
+        rt_log("[verify] CombatCore::Update (mode %d): the allocators: +0x5053520 %#llx (vtable %#llx: Alloc %#llx, Free %#llx), "
+               "+0x5039f90 %#llx (vtable %#llx); ycSysAllocator's Alloc / Free 0x1001e4b08 / 0x1001e4b5c\n", mode,
+               (unsigned long long)ga, (unsigned long long)(ga ? lp(ga) : 0), (unsigned long long)(ga ? rt_ld64(GP(lp(ga))) : 0),
+               (unsigned long long)(ga ? rt_ld64(GP(lp(ga) + 8)) : 0), (unsigned long long)gs, (unsigned long long)(gs ? lp(gs) : 0));
+    }
+    cv_n = 0;
+    cv_used = 0;
+    cv_full = 0;
+    cv_add(O, 0x290, 0);
+    cv_shape(gm_, lp(O + 0xd8), 0x1c0, 1);
+    cv_shape(gm_, lp(O + 0xd0), 0x260, 2);
+    cv_children(gm_, O, 0);
+    /* the shapes' allocators (the list's fallback at +0xf0) must be the ycSysAllocator: its
+     * blocks come from malloc (hooked); any other is a state this harness does not cover */
+    int foreign = 0;
+    {
+        const uint64_t ga = lp(0x6053520);
+        if (!cv_sys(gm_, ga) || !cv_sys(gm_, lp(0x6039f90)))
+            foreign = 1;
+        for (int s = 0; s < 2; s++) {
+            const uint64_t sh = lp(O + (s ? 0xd0 : 0xd8));
+            if (sh && lp(sh + 0xf0) != ga)
+                foreign = 1;
+        }
+    }
+    const int nr = cv_n;
+    for (int i = 0; i < nr; i++)
+        memcpy(cv_pre + cv_r[i].off, GP(cv_r[i].a), cv_r[i].len);
+    const Ctx save = *c;
+    arec_begin(c, 1);
+    core_update(c);
+    arec_pause();
+    /* everything the native wrote saved first, then put back (regions can overlap: a short list
+     * inside its shape; all were saved at the same moment, so the order does not matter) */
+    for (int i = 0; i < nr; i++)
+        memcpy(cv_mine + cv_r[i].off, GP(cv_r[i].a), cv_r[i].len);
+    /* the blocks made by the native (not freed by it): mine as they are now */
+    const int nmine0 = g_arec_n[0];
+    for (int i = 0; i < nmine0; i++) {
+        const ArecEnt *e = &g_arec[0][i];
+        if (e->kind == AREC_FREE || !e->b)
+            continue;
+        int gone = 0;
+        for (int j = i + 1; j < nmine0 && !gone; j++)
+            gone = (g_arec[0][j].kind == AREC_FREE || g_arec[0][j].kind == AREC_REALLOC) && g_arec[0][j].a == e->b;
+        if (!gone && e->n <= 0x10000) {
+            const int k = cv_n;
+            cv_add(e->b, (uint32_t)e->n, 6);
+            if (cv_n > k)
+                memcpy(cv_mine + cv_r[k].off, GP(e->b), (size_t)e->n);
+        }
+    }
+    for (int i = 0; i < nr; i++)
+        if (memcmp(cv_pre + cv_r[i].off, GP(cv_r[i].a), cv_r[i].len))
+            memcpy(GP(cv_r[i].a), cv_pre + cv_r[i].off, cv_r[i].len);
+    *c = save;
+    arec_begin(c, mode == 2 ? 2 : 3);
+    g_core_vgame = 1;
+    f_981fc4_orig(c);
+    g_core_vgame = 0;
+    arec_pause();
+    checked++;
+    /* the comparison */
+    int seen = 0, first = -1, first_r = -1;
+    for (int i = 0; i < nr; i++) {
+        int fo = -1;
+        const int s = cv_cmp(gm_, cv_mine + cv_r[i].off, cv_r[i].a, cv_r[i].len, cv_r[i].kind, mode, &fo);
+        seen |= s;
+        if (fo >= 0 && first < 0)
+            first = fo, first_r = i;
+    }
+    for (int i = nr; i < cv_n; i++) {
+        /* a block the native made: replay, the same block; no replay, the game's n-th block */
+        uint64_t ga = cv_r[i].a;
+        if (mode == 2) {
+            const int idx = cv_alloc_idx(0, (uint32_t)cv_r[i].a, NULL);
+            ga = cv_alloc_at(1, idx);
+            if (!ga) {
+                seen |= 1;
+                cv_cls[6][0]++;
+                continue;
+            }
+        }
+        int fo = -1;
+        cmp_new++;
+        const int s = cv_cmp(gm_, cv_mine + cv_r[i].off, ga, cv_r[i].len, 6, mode, &fo);
+        seen |= s;
+        if (fo >= 0 && first < 0)
+            first = fo, first_r = i;
+    }
+    /* the heap calls */
+    recs += (uint32_t)g_arec_n[0];
+    const int hbad = mode == 2 ? 0 : (g_arec_bad || g_arec_pos != g_arec_n[0]);
+    if (mode != 2)
+        unmatched += (uint32_t)(g_arec_bad + (g_arec_n[0] - g_arec_pos));
+    raw += g_arec_raw;
+    over += (uint32_t)g_arec_over;
+    full += (uint32_t)cv_full;
+    const int differs = (seen & 1) || hbad || g_arec_raw || g_arec_over || cv_full || foreign;
+    if (hbad)
+        heap_bad++;
+    if (!differs && (seen & 2))
+        ptr_only++;
+    if (!differs && (seen & 4))
+        freed_only++;
+    if (differs) {
+        bad++;
+        if (logged++ < 12) {
+            if (first_r >= 0) {
+                const CvReg *r = &cv_r[first_r];
+                uint64_t m, g;
+                memcpy(&m, cv_mine + r->off + (first & ~7), 8);
+                memcpy(&g, GP(r->a + (first & ~7)), 8);
+                rt_log("[verify] CombatCore::Update differs: %s %#llx +%#x: mine %#llx, game %#llx\n", cv_kname[r->kind],
+                       (unsigned long long)r->a, first, (unsigned long long)m, (unsigned long long)g);
+            }
+            rt_log("[verify]   heap: %d calls recorded, %d replayed, %d unmatched, %u outside the hooks, %d over; "
+                   "regions %d (+%d blocks), full %d, foreign allocator %d\n", g_arec_n[0], g_arec_pos, g_arec_bad, g_arec_raw,
+                   g_arec_over, nr, cv_n - nr, cv_full, foreign);
+        }
+    }
+    arec_end(mode == 2);
+    if ((checked & 0x3fff) == 0) {
+        rt_log("[verify] CombatCore::Update (mode %d): %u checked, %u differ; %u heap calls recorded, %u unmatched, %u outside "
+               "the hooks, %u over, %u regions overflowed; %u made blocks compared; equal only after: pointers to the "
+               "call's blocks %u, freed blocks %u\n", mode, checked, bad, recs, unmatched, raw, over, full, cmp_new, ptr_only,
+               freed_only);
+        for (int k = 0; k < 9; k++)
+            if (cv_cls[k][0] || cv_cls[k][1] || cv_cls[k][2])
+                rt_log("[verify]   %-16s differing words: %u real, %u pointer to the call's n-th block, %u in a freed block\n",
+                       cv_kname[k], cv_cls[k][0], cv_cls[k][1], cv_cls[k][2]);
+        for (int i = 0; i < 32 && cv_hot[i].n; i++)
+            rt_log("[verify]   real: %s +%#x x%u\n", cv_kname[cv_hot[i].kind], cv_hot[i].off, cv_hot[i].n);
+    }
+}
 void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
     static int off = -1, verify = -1;
     if (off < 0) {
         off = rt_native_off("CoreUQ");
-        verify = getenv("MINA_VERIFY_CORE") != NULL;
+        const char *v = getenv("MINA_VERIFY_CORE");
+        verify = v ? (atoi(v) == 2 ? 2 : 1) : 0;
     }
     if (off) {
         f_981fc4_orig(c);
@@ -7461,38 +7810,7 @@ void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
         core_update(c);
         return;
     }
-    /* MINA_VERIFY_CORE=1: the core and its two shapes after this one and after the game's code
-     * (a pointer set from 0 at the attack shape's +0x100 differs: each run allocates its block) */
-    GM_BEGIN;
-    static uint32_t checked, bad;
-    static uint8_t b[3][0x300], m[3][0x300];
-    const uint64_t O = c->x[0], ob[3] = { O, lp(O + 0xd8), lp(O + 0xd0) };
-    for (int k = 0; k < 3; k++)
-        if (ob[k])
-            memcpy(b[k], GP(ob[k]), 0x300);
-    const Ctx save = *c;
-    core_update(c);
-    for (int k = 0; k < 3; k++)
-        if (ob[k])
-            memcpy(m[k], GP(ob[k]), 0x300), memcpy(GP(ob[k]), b[k], 0x300);
-    *c = save;
-    f_981fc4_orig(c);
-    checked++;
-    for (int k = 0; k < 3; k++)
-        if (ob[k] && memcmp(m[k], GP(ob[k]), 0x300) && bad++ < 10) {
-            unsigned i = 0;
-            while (m[k][i] == ((uint8_t *)GP(ob[k]))[i]) i++;
-            {
-                uint64_t a, g;
-                memcpy(&a, m[k] + (i & ~7u), 8);
-                memcpy(&g, GP(ob[k] + (i & ~7u)), 8);
-                rt_log("[verify] CombatCore::Update differs: object %d at +%#x: mine %#llx, game %#llx (was %#llx)\n", k, i,
-                       (unsigned long long)a, (unsigned long long)g,
-                       (unsigned long long)({ uint64_t w_; memcpy(&w_, b[k] + (i & ~7u), 8); w_; }));
-            }
-        }
-    if ((checked & 0xfff) == 0)
-        rt_log("[verify] CombatCore::Update: %u checked, %u differ\n", checked, bad);
+    core_verify(c, verify);
 }
 /* MINA_CORE_IC=1: CombatCore::Update's instructions by part (v3k_icount, the icount Vita3K):
  * 0 timers, 1 defense shapes, 2 UpdateCoreDefenseData, 3 attack shapes, 4 UpdateCoreAttackData,

@@ -74,6 +74,18 @@ extern const ImportImpl g_impl_foundation[];
 extern const ImportImpl g_impl_metal[];
 extern const ImportImpl g_impl_misc[];
 
+/* MINA_VERIFY_CORE: one call's guest heap calls recorded, then replayed (libc.c) */
+enum { AREC_MALLOC, AREC_CALLOC, AREC_REALLOC, AREC_FREE };
+typedef struct { uint8_t kind, matched; uint32_t a, b; uint64_t n, old; } ArecEnt;
+extern ArecEnt g_arec[2][2048];
+extern int g_arec_n[2], g_arec_pos, g_arec_bad, g_arec_over;
+extern uint32_t g_arec_raw;
+void arec_begin(const Ctx *c, int mode);  /* 1 record (list 0), 2 record (list 1), 3 replay list 0 */
+void arec_pause(void);
+void arec_end(int free0);
+void arec_raw_note(void);
+extern int g_arec_tid_on;
+
 /* Arguments / results for import implementations. */
 #define A0 (c->x[0])
 #define A1 (c->x[1])
