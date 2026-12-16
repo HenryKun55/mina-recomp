@@ -47,6 +47,8 @@ def load(path):
         if magic != 0x4D54524D:
             raise SystemExit("bad segment at %d" % at)
         at += HEAD.size
+        if at + n * PAGE > len(data):     # (a trace cut while being written: its last segment)
+            break
         s = Seg()
         s.frame, s.site, s.kind, s.obj, s.sp, s.seq = frame, site, kind, obj, sp, seq
         s.pages = {}

@@ -330,12 +330,14 @@ typedef struct {
 static BdQ bd_q[2][3];      /* [1]: fixed updates timed callback by callback, [0]: by queue run only */
 static int bd_fine;
 static int bd_cur;          /* the level of the queue running (pu_flush's) */
-/* par_run, by kind (0: PostUpdate's transforms, 1: Game::Update's render passes): calls, units, the
+/* par_run, by kind (0: PostUpdate's transforms, 1: Game::Update's render passes, 2: the tower's
+ * remapped things' world transforms, tower.c): calls, units, the
  * worker's units, total, the game thread's units, its wait; the worker's busy time, wake latency,
  * wakes too late for any unit */
 static int par_tag;
-static uint64_t bd_par_n[2], bd_par_units[2], bd_par_us[2], bd_par_mine[2], bd_par_wait[2];
-static volatile uint64_t bd_w_busy[2], bd_w_lat[2], bd_w_units[2], bd_w_wakes[2], bd_w_late[2];
+enum { PAR_KINDS = 3 };
+static uint64_t bd_par_n[PAR_KINDS], bd_par_units[PAR_KINDS], bd_par_us[PAR_KINDS], bd_par_mine[PAR_KINDS], bd_par_wait[PAR_KINDS];
+static volatile uint64_t bd_w_busy[PAR_KINDS], bd_w_lat[PAR_KINDS], bd_w_units[PAR_KINDS], bd_w_wakes[PAR_KINDS], bd_w_late[PAR_KINDS];
 static volatile uint64_t bd_par_t_sig;
 static uint64_t bd_render_us, bd_render_n, bd_render_nested;
 static int bd_in_update;
@@ -588,8 +590,8 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
         for (unsigned k = 0; k < sizeof hs / sizeof *hs; k++)
             bd_hreset(hs[k]);
     }
-    static const char *const kind[2] = { "PostUpdate transforms", "render passes" };
-    for (int k = 0; k < 2; k++)
+    static const char *const kind[PAR_KINDS] = { "PostUpdate transforms", "render passes", "tower remap transforms" };
+    for (int k = 0; k < PAR_KINDS; k++)
         if (bd_par_n[k])
             rt_log("[bd] par_run %s per frame: %.1f calls, %.1f units (worker %.1f); %.3f ms = game thread's units %.3f + waiting %.3f; "
                    "worker busy %.3f ms, wakes %.1f (%.1f too late), wake latency %.1f us\n",
@@ -607,7 +609,7 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
     memset(bd_cb, 0, sizeof bd_cb);
     bd_fix_us = bd_fix_n = bd_fix_stamps = bd_fix_fine = bd_fix_us_c = bd_fix_stamps_c = 0;
     memset(bd_q, 0, sizeof bd_q);
-    for (int k = 0; k < 2; k++)
+    for (int k = 0; k < PAR_KINDS; k++)
         bd_par_n[k] = bd_par_units[k] = bd_par_us[k] = bd_par_mine[k] = bd_par_wait[k] = bd_w_busy[k] = bd_w_lat[k] =
             bd_w_units[k] = bd_w_wakes[k] = bd_w_late[k] = 0;
     bd_render_us = bd_render_n = bd_render_nested = 0;
@@ -4146,6 +4148,13 @@ static void par_run(Ctx *c, ParFn fn, int n)
             bd_h(&bd_h_pwait, tc - tb);
     }
     g_par_active = 0;
+}
+
+/* par_run for the other files (tower.c): kind, PAR_KINDS' index (MINA_BREAKDOWN's lines) */
+void rt_par_run(Ctx *c, void (*fn)(Ctx *c, int i, int thr), int n, int kind)
+{
+    par_tag = kind;
+    par_run(c, fn, n);
 }
 
 /* MINA_BREAKDOWN: Game::Update's views by their rank (0: the biggest, taken first; 1; the others):

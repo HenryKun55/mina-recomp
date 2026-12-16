@@ -7,3 +7,5 @@
 # every component's update and post-update called by the update queues (PhysicsManager's too)
 0 UpdateEP20ycUpdateQueueContext
 0 __ZN12ycRenderPass6UpdateEv
+# the tower's per-thing remapping (TowerScrollingBg::UpdateApplyPositionRemapping's loop): each call a segment
+0 __ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrollingInfoRK6ycVec3RjS6_
