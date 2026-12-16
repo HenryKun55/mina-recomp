@@ -4692,6 +4692,9 @@ static inline uint64_t ld64g(uint8_t *gm_, uint64_t a) { return rt_ld64(GP(a)); 
 /* the game's lane ops: fcmgt + bsl/bit */
 static inline float gt_sel(float a, float b, float t, float f) { return a > b ? t : f; }
 
+/* aligned float loads (vldr) for the spawn tests: the records' floats are 4-byte aligned */
+static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
+
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg);
 static void phys_overlap(Ctx *c, int dry)
 {
@@ -5370,7 +5373,7 @@ static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), co
                    i < n1 ? b->d : 0);
         }
     }
-    if ((calls[w] & 0x7fff) == 0)
+    if ((calls[w] & 0x3ff) == 0 || (calls[w] & (calls[w] - 1)) == 0)
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, calls[w], bad[w]);
 }
 
@@ -6418,14 +6421,18 @@ typedef struct {
     float Ax, Ay, Bx, By, Dx, Dy, Z, camx, camy, e0, e4;
     const float *lofs;      /* the game's array on its stack (an index past what was copied reads what is there) */
 } SpRegion;
-static inline float sp_abs(float v) { return v > 0.0f ? v : -v; }
+/* |v| as the game's (v > 0 ? v : -v) is only ever compared: fabs is the same there (+0 and -0
+ * compare equal, a NaN compares false whatever its sign) and one instruction */
+static inline float sp_abs(float v) { return __builtin_fabsf(v); }
+/* a record's float (records: 0x40 bytes in pages from the heap, 4-byte aligned) */
+#define SPF(a) ldfa((const uint8_t *)GP(a))
 static const void *sp_dbg_region;
 static void sp_dbg_dump(uint64_t R)
 {
     uint8_t *gm_ = g_mem;
     rt_log("  record: state %u kind %u mask %#llx li %u pos %a %a r1c %a r20 %a r24 %a r28 %a\n", L32(R), L8(R + 4),
-           (unsigned long long)L64(R + 8), L8(R + 0x2c), ldfp(R + 0x10), ldfp(R + 0x14), ldfp(R + 0x1c), ldfp(R + 0x20),
-           ldfp(R + 0x24), ldfp(R + 0x28));
+           (unsigned long long)L64(R + 8), L8(R + 0x2c), SPF(R + 0x10), SPF(R + 0x14), SPF(R + 0x1c), SPF(R + 0x20),
+           SPF(R + 0x24), SPF(R + 0x28));
     const SpRegion *g = sp_dbg_region;
     if (g)
         rt_log("  region: A %a %a B %a %a D %a %a cam %a %a e %a %a\n", g->Ax, g->Ay, g->Bx, g->By, g->Dx, g->Dy, g->camx,
@@ -6434,29 +6441,29 @@ static void sp_dbg_dump(uint64_t R)
 /* the record's position (+ its layer's offset) in the active area A/B */
 static inline int sp_in_area(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    float x = ldfp(R + 0x10), y = ldfp(R + 0x14);
+    float x = SPF(R + 0x10), y = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     if (li != 0xff) {
         x = x + g->lofs[2 * li];
         y = y + g->lofs[2 * li + 1];
     }
-    if (sp_abs((x + ldfp(R + 0x1c)) - g->Ax) > ldfp(R + 0x24) + g->Bx)
+    if (sp_abs((x + SPF(R + 0x1c)) - g->Ax) > SPF(R + 0x24) + g->Bx)
         return 0;
-    if (sp_abs((y + ldfp(R + 0x20)) - g->Ay) > g->By + ldfp(R + 0x28))
+    if (sp_abs((y + SPF(R + 0x20)) - g->Ay) > g->By + SPF(R + 0x28))
         return 0;
     return 1;
 }
 /* bd0: A/B, then the camera with margins D */
 static inline int sp_visible_bd0(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    const float x0 = ldfp(R + 0x10), y0 = ldfp(R + 0x14);
+    const float x0 = SPF(R + 0x10), y0 = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     float x = x0, y = y0;
     if (li != 0xff) {
         x = x0 + g->lofs[2 * li];
         y = y0 + g->lofs[2 * li + 1];
     }
-    const float r1c = ldfp(R + 0x1c), r24 = ldfp(R + 0x24), r20 = ldfp(R + 0x20), r28 = ldfp(R + 0x28);
+    const float r1c = SPF(R + 0x1c), r24 = SPF(R + 0x24), r20 = SPF(R + 0x20), r28 = SPF(R + 0x28);
     if (sp_abs((x + r1c) - g->Ax) > r24 + g->Bx)
         return 0;
     if (sp_abs((y + r20) - g->Ay) > g->By + r28)
@@ -6475,14 +6482,14 @@ static inline int sp_visible_bd0(uint8_t *gm_, uint64_t R, const SpRegion *g)
 /* cec / ec8: the camera with margins e0/e4, then A/B */
 static inline int sp_near_cam(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    const float x0 = ldfp(R + 0x10), y0 = ldfp(R + 0x14);
+    const float x0 = SPF(R + 0x10), y0 = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     float x = x0, y = y0;
     if (li != 0xff) {
         x = x0 + g->lofs[2 * li];
         y = y0 + g->lofs[2 * li + 1];
     }
-    const float r1c = ldfp(R + 0x1c), r24 = ldfp(R + 0x24), r20 = ldfp(R + 0x20), r28 = ldfp(R + 0x28);
+    const float r1c = SPF(R + 0x1c), r24 = SPF(R + 0x24), r20 = SPF(R + 0x20), r28 = SPF(R + 0x28);
     if (sp_abs((x + r1c) - g->camx) > r24 + g->e0)
         return 0;
     if (sp_abs((y + r20) - g->camy) > g->e4 + r28)
@@ -6649,16 +6656,16 @@ static void sp_slot(Ctx *c, uint8_t *gm_, uint64_t R, uint64_t SPt, uint64_t SM,
         if (!par)
             goto kill;
         const uint64_t R2 = L64(par + 0x30);
-        float x = ldfp(R2 + 0x10), y = ldfp(R2 + 0x14);
+        float x = SPF(R2 + 0x10), y = SPF(R2 + 0x14);
         const uint32_t li = L8(R2 + 0x2c);
         if (li != 0xff) {
             x = x + g->lofs[2 * li];
             y = y + g->lofs[2 * li + 1];
         }
-        if (sp_abs((x + ldfp(R2 + 0x1c)) - g->Ax) > ldfp(R2 + 0x24) + g->Bx)
+        if (sp_abs((x + SPF(R2 + 0x1c)) - g->Ax) > SPF(R2 + 0x24) + g->Bx)
             goto kill;
         {
-            const float d = sp_abs((y + ldfp(R2 + 0x20)) - g->Ay), lim = g->By + ldfp(R2 + 0x28);
+            const float d = sp_abs((y + SPF(R2 + 0x20)) - g->Ay), lim = g->By + SPF(R2 + 0x28);
             if (d > lim)                 /* (b.le: NaN goes on) */
                 goto kill;
         }

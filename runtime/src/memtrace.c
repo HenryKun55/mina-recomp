@@ -87,10 +87,62 @@ static MtPage *page_of(uint32_t no)
     return &g_pool[g_pool_n - 1];
 }
 
+/* The undo log of the verify modes (mt_ulog_begin / mt_ulog_end): every write of the calling
+ * thread while it is on, as (address, size, the bytes before) records, so that a call's effects
+ * can be taken back and compared with another's (MINA_VERIFY_PHYSUPD, runtime/src/physupd.c). */
+static uint8_t *g_ulog;
+static size_t g_ulog_n, g_ulog_cap;
+static int g_ulog_on, g_ulog_full, g_ulog_saved_on;
+static uintptr_t g_ulog_saved_tid;
+static void ulog_write(uint32_t a, unsigned n)
+{
+    const size_t need = g_ulog_n + 8 + n;
+    if (need > g_ulog_cap) {
+        size_t cap = g_ulog_cap ? g_ulog_cap * 2 : (1u << 20);
+        while (cap < need)
+            cap *= 2;
+        uint8_t *nb = realloc(g_ulog, cap);
+        if (!nb) {
+            g_ulog_full = 1;
+            return;
+        }
+        g_ulog = nb;
+        g_ulog_cap = cap;
+    }
+    memcpy(g_ulog + g_ulog_n, &a, 4);
+    memcpy(g_ulog + g_ulog_n + 4, &n, 4);
+    memcpy(g_ulog + g_ulog_n + 8, g_mem + a, n);
+    g_ulog_n = need;
+}
+void mt_ulog_begin(void)
+{
+    g_ulog_saved_on = mt_on;
+    g_ulog_saved_tid = mt_tid;
+    g_ulog_n = 0;
+    g_ulog_full = 0;
+    g_ulog_on = 1;
+    mt_tid = tid();
+    mt_on = 1;
+}
+/* the records (address u32, size u32, bytes) in order; NULL when one could not be kept */
+const uint8_t *mt_ulog_end(size_t *len)
+{
+    g_ulog_on = 0;
+    mt_on = g_ulog_saved_on;
+    mt_tid = g_ulog_saved_tid;
+    *len = g_ulog_n;
+    return g_ulog_full ? NULL : g_ulog;
+}
+
 void mt_access(const void *p, unsigned n, int write)
 {
     if (!n || tid() != mt_tid)
         return;
+    if (g_ulog_on) {
+        if (write)
+            ulog_write((uint32_t)((const uint8_t *)p - g_mem), n);
+        return;
+    }
     const uint32_t a = (uint32_t)((const uint8_t *)p - g_mem);
     const int partial = write && ((a & 3) || (n & 3));
     for (uint32_t wd = a >> 2, end = (a + n - 1) >> 2; wd <= end; wd++) {
