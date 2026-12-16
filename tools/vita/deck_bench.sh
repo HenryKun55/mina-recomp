@@ -13,8 +13,6 @@ SECS=${1:-30}
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
 DATA="$V3/fs/ux0/data/mina"
 { echo "MINA_FPS=1"; echo "MINA_WARP=1"; for kv in "$@"; do echo "$kv"; done; } > "$DATA/env.txt"
-# an older session's runner would close this one when its own Vita3K goes
-for p in $(pgrep -f "tools/run_vita3k[.]sh"); do kill "$p" 2>/dev/null; done
 "$ROOT/tools/vita/stop.sh"
 # a new game every time (the save moves on as it is played)
 # (and its backup: the game restores a missing save from it)
@@ -22,7 +20,7 @@ SAVE="$V3/fs/ux0/data/Yacht Club Games/Mina the Hollower (recomp)"
 rm -f "$DATA/warp.txt" "$DATA/mina.log" "$SAVE/saveData.yc" "$SAVE/saveData.bak.yc"
 (MHZ=${MHZ:-240} GPU_SCALE=${GPU_SCALE:-0} "$ROOT/tools/run_vita3k.sh" 3000 > /dev/null 2>&1 &)
 sleep 5
-alive() { pgrep -f "Vita3K -c .* -r MINA00001" > /dev/null || { echo "Vita3K is gone" >&2; exit 1; }; }
+alive() { [ -n "$("$ROOT/tools/vita/v3k_pid.sh")" ] || { echo "Vita3K is gone" >&2; exit 1; }; }
 if [ -n "${UNTIL:-}" ]; then
     # UNTIL=confirm: driven to that screen only (no cutscene skipped after it), then KEYS
     "$ROOT/tools/vita/drive.py" 300 --until "$UNTIL" | tail -1 || exit 1
@@ -65,7 +63,7 @@ if [ -n "$lum" ] && awk "BEGIN { exit !($lum < 0.04) }"; then
     echo "BLACK SCREEN (mean $lum): build-vita/deck.png" >&2
     st=1
 fi
-pkill -9 -f "Vita3K -c .* -r MINA00001"
+"$ROOT/tools/vita/stop.sh"
 sleep 1
 # Vita3K logs a bad memory access and goes on; the console kills the game
 bad_mem=$(/usr/bin/grep -ac "Invalid read\|Invalid write" "$ROOT/build-vita/vita3k.log" 2>/dev/null)

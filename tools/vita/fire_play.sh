@@ -4,7 +4,6 @@
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=${OUT:-/tmp}
 V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
-for p in $(pgrep -f "tools/run_vita3k[.]sh"); do kill "$p" 2>/dev/null; done
 "$ROOT/tools/vita/stop.sh"
 rm -f "$V3/fs/ux0/data/Yacht Club Games/Mina the Hollower (recomp)/saveData.yc"
 { echo "MINA_FPS=1"; for kv in "$@"; do echo "$kv"; done; } > "$V3/fs/ux0/data/mina/env.txt"
