@@ -834,6 +834,8 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
         void objc_refsites_thread(void);   /* (MINA_REFSITES=*: this thread's) */
         objc_refsites_thread();
         mode = getenv("MINA_DC_AB") != NULL && v3k_icount_on();
+        if (!mode && getenv("MINA_REF_AB") && v3k_icount_on())
+            mode = 2;                    /* objc.c's turns: the count's atomics and ring as before */
         rt_log("[dc] DrawCall: verify %d, a/b %d\n", g_verify_dc, mode);
     }
     if (!mode) {
@@ -841,6 +843,19 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
         return;
     }
     extern int g_present_frames;
+    if (mode == 2) {
+        static uint64_t ic[2], nd[2];
+        static uint32_t n;
+        const int t = (g_present_frames >> 5) & 1;
+        const uint64_t i0 = v3k_icount();
+        draw_call(c);
+        ic[t] += v3k_icount() - i0;
+        nd[t]++;
+        if ((++n & 0xffff) == 0 && nd[0] && nd[1])
+            rt_log("[refab] instructions per DrawCall: new %.1f (%llu draws), as before %.1f (%llu)\n",
+                   (double)ic[0] / nd[0], (unsigned long long)nd[0], (double)ic[1] / nd[1], (unsigned long long)nd[1]);
+        return;
+    }
     static uint64_t ic[6], nd[6];
     static uint32_t n;
     const int t = (g_present_frames >> 5) % 6;
