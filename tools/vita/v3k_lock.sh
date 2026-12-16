@@ -17,7 +17,13 @@ while :; do
         L=$BASE; [ $k -gt 1 ] && L=$BASE.$k
         if mkdir "$L" 2> /dev/null; then break 2; fi
         pid=$(cat "$L/pid" 2> /dev/null)
-        if [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null; then rm -rf "$L"; continue; fi
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null && mkdir "$L.take" 2> /dev/null; then
+            # one waiter takes a dead holder's slot over: the pid read again under $L.take, so a
+            # slot another waiter just took is never removed
+            [ "$(cat "$L/pid" 2> /dev/null)" = "$pid" ] && rm -rf "$L"
+            rmdir "$L.take"
+            continue
+        fi
         k=$((k + 1))
     done
     sleep 5
