@@ -113,6 +113,46 @@ int renc_same_vbuffer(void *re, int i, uint64_t buf, uint32_t off);
 void renc_set_bytes(void *re, int frag, int i, uint64_t src, uint32_t n);
 void renc_draw_indexed(Ctx *c);
 
+/* ---- DrawCall's own costs, by the climb's profile. MINA_VERIFY_DC=1: each piece checked against
+ * the way before. MINA_DC_AB=1 (Vita3K-icount.app): by turns of 32 presented frames, turn t % 4 == 0
+ * all pieces new, turn k (1 to 3) the piece of bit 1 << (k - 1) as before (g_dc_old), the guest
+ * instructions of every DrawCall (all it calls included) summed per turn. Bits: 1 the fallback
+ * loop ---- */
+int g_dc_old;
+/* dc_fallback: the twelve sampler descriptors' words (P+0x1c0, filter in byte 0, the compare and
+ * the "own sampler" flag in byte 3) asked whether the game's own switch must make the draw's
+ * sampler: (b3 & 0x80) && (filter > 5 || (b3 & 0x7f) >= 8), as a word's bits, all twelve, no
+ * branch and no early way out (the old loop: two byte loads and four branches a slot). */
+static int g_verify_dc;
+static uint32_t dc_checked, dc_bad[1];
+static void dc_check(int piece, int bad)
+{
+    static const char *name[] = { "fallback" };
+    if (bad && dc_bad[piece]++ < 10)
+        rt_log("[verify] DrawCall %s: differs\n", name[piece]);
+    if ((++dc_checked & 0xffff) == 0)
+        rt_log("[verify] DrawCall: %u checked; differ: fallback %u\n", dc_checked, dc_bad[0]);
+}
+static inline __attribute__((always_inline)) uint32_t dc_fallback(uint8_t *gm_, uint64_t P)
+{
+    uint32_t x = 0;
+    for (int i = 0; i < 12; i++) {
+        const uint32_t w = rt_ld32(GP(P + 0x1c0 + i * 4));
+        x |= (w >> 31) & ((uint32_t)((w & 0xff) > 5) | (uint32_t)((w & 0x7f000000u) >= 0x08000000u));
+    }
+    return x;
+}
+static int dc_fallback_old(uint8_t *gm_, uint64_t P)
+{
+    int fallback = 0;
+    for (int i = 0; i < 12 && !fallback; i++) {
+        const uint8_t b3 = L8(P + 0x1c3 + i * 4), f = L8(P + 0x1c0 + i * 4);
+        if ((b3 & 0x80) && (f > 5 || (b3 & 0x7f) >= 8))
+            fallback = 1;
+    }
+    return fallback;
+}
+
 /* set a property to v if it is not v already; 1 if it changed */
 static int upd(uint64_t obj, const char *key, uint64_t v)
 {
@@ -389,7 +429,7 @@ static void samplers(Ctx *c, uint8_t *gm_, uint64_t P, uint64_t pass, uint64_t d
     samp_keep(gm_, P);
 }
 
-void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
+static void draw_call(Ctx *c)
 {
     GM_BEGIN;
     const uint64_t P = c->x[0];
@@ -397,11 +437,13 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
     const uint64_t desc = L64(R + 0x130);
     /* the first draw of a shader makes its descriptor; a sampler state of an
      * unknown filter would be made by the game's own switch: the original */
-    int fallback = desc == 0;
-    for (int i = 0; i < 12 && !fallback; i++) {
-        const uint8_t b3 = L8(P + 0x1c3 + i * 4), f = L8(P + 0x1c0 + i * 4);
-        if ((b3 & 0x80) && (f > 5 || (b3 & 0x7f) >= 8))
-            fallback = 1;
+    int fallback;
+    if (__builtin_expect(g_dc_old & 1, 0))
+        fallback = desc == 0 || dc_fallback_old(gm_, P);
+    else {
+        fallback = desc == 0 || dc_fallback(gm_, P) != 0;
+        if (__builtin_expect(g_verify_dc, 0))
+            dc_check(0, fallback != (desc == 0 || dc_fallback_old(gm_, P)));
     }
     if (fallback) {
         if (desc)
@@ -740,4 +782,34 @@ ds_done:
     else
         SEND("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", pass, prim,
              count, (uint64_t)(isz != 2), buf, (uint64_t)(uint32_t)(isz * (uint32_t)start), inst);
+}
+
+/* (MINA_DC_AB: see g_dc_old) */
+void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
+{
+    static int mode = -1;
+    if (__builtin_expect(mode < 0, 0)) {
+        g_verify_dc = getenv("MINA_VERIFY_DC") != NULL;
+        mode = getenv("MINA_DC_AB") != NULL && v3k_icount_on();
+        rt_log("[dc] DrawCall: verify %d, a/b %d\n", g_verify_dc, mode);
+    }
+    if (!mode) {
+        draw_call(c);
+        return;
+    }
+    extern int g_present_frames;
+    static uint64_t ic[4], nd[4];
+    static uint32_t n;
+    const int t = (g_present_frames >> 5) & 3;
+    g_dc_old = t ? 1 << (t - 1) : 0;
+    const uint64_t i0 = v3k_icount();
+    draw_call(c);
+    ic[t] += v3k_icount() - i0;
+    nd[t]++;
+    g_dc_old = 0;
+    if ((++n & 0xffff) == 0 && nd[0] && nd[1] && nd[2] && nd[3])
+        rt_log("[dcab] instructions per DrawCall: all new %.1f (%llu draws); as before: bit 1 %.1f (%llu), bit 2 %.1f "
+               "(%llu), bit 4 %.1f (%llu)\n",
+               (double)ic[0] / nd[0], (unsigned long long)nd[0], (double)ic[1] / nd[1], (unsigned long long)nd[1],
+               (double)ic[2] / nd[2], (unsigned long long)nd[2], (double)ic[3] / nd[3], (unsigned long long)nd[3]);
 }
