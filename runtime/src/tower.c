@@ -513,6 +513,9 @@ static void ts_report(void)
     rt_log("[tower]   Update: %.1f UpdateRenderFrame calls (%.0f instructions), %.1f palette sets (%.0f instructions); bit 6: position %.0f "
            "instructions, IsA %.1f calls %.0f instructions\n", g_ts[20] / n, g_ts[23] / n, g_ts[21] / n, g_ts[22] / n, g_ts[24] / n,
            g_ts[26] / n, g_ts[25] / n);
+    if (g_ts[27] + g_ts[28])
+        rt_log("[tower]   Update's calls where something moved: the game's %.2f (%.0f instructions of its own a call), native %.2f (%.0f)\n",
+               g_ts[27] / n, g_ts[27] ? (double)g_ts[29] / g_ts[27] : 0.0, g_ts[28] / n, g_ts[28] ? (double)g_ts[30] / g_ts[28] : 0.0);
     rt_log("[tower]   skew memo (all calls since the start): remap %u of %u hits, anims %u of %u, worker %u of %u\n", sk_hits[0], sk_calls[0],
            sk_hits[1], sk_calls[1], sk_hits[2], sk_calls[2]);
     for (int i = 0; i < 32 && ts_comp[i].n; i++)
@@ -966,8 +969,15 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
 void f_1b4914_orig(Ctx *c);
 extern int g_tw_trace_on;
 extern uint32_t g_tw_pal_n;
+extern int g_tw_stub, g_tw_rec;
+void tw_stub_ev(uint32_t k, uint32_t a, uint32_t b, uint32_t c3, uint32_t d, uint32_t e);
 void nat__ZN16ycPaletteTexture3SetEPKc(Ctx *c)
 {
+    if (__builtin_expect(g_tw_stub | g_tw_rec, 0)) {
+        tw_stub_ev('S', (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)(c->x[0] >> 32), (uint32_t)(c->x[1] >> 32), 0);
+        if (g_tw_stub)
+            return;
+    }
     if (__builtin_expect(g_tw_trace_on, 0))
         g_tw_pal_n++;
     extern int g_ts_on;

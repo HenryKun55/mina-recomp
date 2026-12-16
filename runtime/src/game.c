@@ -3836,6 +3836,7 @@ void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
  * +0xf8's), the tile's +0xa0 object and its listeners, +0xa8's position, the barriers' anims. */
 void f_721e44_orig(Ctx *c);
 void f_723f7c_orig(Ctx *c);
+void f_1b4914(Ctx *c);
 typedef struct { uint32_t self, entry, tiles, map, cells, quarter, age; int32_t whole, w[10]; } TowerKey;
 static TowerKey g_tower[4];
 void nat__ZN16TowerScrollingBg10ResetTilesEv(Ctx *c)
@@ -3978,6 +3979,588 @@ static void tower_take(uint32_t n, int k)
         for (uint32_t i = n; i-- > 0;)
             memcpy(G(tw_reg[i].at), tw_buf[0] + tw_reg[i].off, tw_reg[i].len);
 }
+/* ---- TowerScrollingBg::Update, the whole call in C (the calls where something moved) ------------
+ * The recompiled original line by line (0x100721e44): the manager's entry of the tower's name, the
+ * quarter of the angle, then every tile of the window (+0x180: rows +0x800, columns +0x7fc + 2) and
+ * each tile's anims (+0xc0 of them, 0x20 apart): visible or not (the row inside the map's), the
+ * palette (+0x814; the cell's for the anims after the first), the quarter, the cell's frame (the
+ * anim's frame list searched for the cell's id), the tile's +0xa0 object (the edge's offsets at
+ * +0xa8, the cell at +0xb0, its listeners' boxes); then the barriers (+0x7b0). The same loads,
+ * compares and stores, the same calls (ycPaletteTexture::Set, ycCutterAnimComponent::UpdateRenderFrame)
+ * in the same order with the same arguments, on 32-bit values where the arm64 code used 32-bit ones.
+ * In the climb a call where the angle crossed a quarter looks at ~1100 anims: the recompiled loop
+ * was ~360 guest instructions an anim besides the calls.
+ * MINA_NO_TOWER_FULL=1: the original. MINA_VERIFY_TOWER_FULL=1: each such call run both ways from
+ * the same memory with the two callees recorded, not run (their arguments and the anim's frame
+ * fields at each call), then the original for real: the calls and the memory the loop writes
+ * (MINA_VERIFY_TOWER's regions) compared. */
+#define TL8(a) (*(uint8_t *)G(a))
+#define TL32(a) rt_ld32(G(a))
+#define TL64(a) rt_ld64(G(a))
+static int tf_log;       /* (MINA_VERIFY_TOWER_FULL: each store's address and old bytes, to put back) */
+typedef struct { uint32_t a, n; uint8_t old[8], now[8]; } TfUndo;
+enum { TF_UNDO = 1 << 16 };
+static TfUndo *tf_undo;
+static uint32_t tf_n;
+static void tf_note(uint64_t a, uint32_t n)
+{
+    if (tf_n < TF_UNDO) {
+        tf_undo[tf_n].a = (uint32_t)a;
+        tf_undo[tf_n].n = n;
+        memcpy(tf_undo[tf_n].old, G(a), n);
+    }
+    tf_n++;
+}
+#define TS8(a, v) do { if (__builtin_expect(tf_log, 0)) tf_note((a), 1); *(uint8_t *)G(a) = (uint8_t)(v); } while (0)
+#define TS32(a, v) do { if (__builtin_expect(tf_log, 0)) tf_note((a), 4); rt_st32(G(a), (uint32_t)(v)); } while (0)
+#define TS64(a, v) do { if (__builtin_expect(tf_log, 0)) tf_note((a), 8); rt_st64(G(a), (uint64_t)(v)); } while (0)
+/* m mod w as the game's (sdiv, then the sign fixed): with no division when m is within (-w, w),
+ * the common case (no integer divide on the Cortex-A9: a library call) */
+static inline uint32_t tf_mod(uint32_t m, uint32_t w)
+{
+    if ((int32_t)w > 0 && (int32_t)m < (int32_t)w && (int32_t)m > -(int32_t)w)
+        return (int32_t)m < 0 ? m + w : m;
+    m = m - sdiv32(m, w) * w;
+    return (w & (uint32_t)((int32_t)m >> 31)) + m;
+}
+enum { PAL_TABLE = 0x1ddebb0u };
+static inline void tf_set(Ctx *c, uint64_t sp, uint64_t a0, uint64_t a1)
+{
+    c->x[0] = a0;
+    c->x[1] = a1;
+    c->sp = sp;
+    f_1b4914(c);
+}
+static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
+{
+    c->x[0] = a0;
+    c->sp = sp;
+    f_d3d2c(c);
+}
+/* 1: done; 0: a path left to the original (the +0x7d0 link of the second tower, no manager) */
+static int tower_full(Ctx *c)
+{
+    const uint64_t O = c->x[0];
+    const uint64_t sp = c->sp - 0x140;
+    uint64_t x8 = TL64(O + 360), x9, x10, x11;
+    x9 = TL64(x8 + 1032);
+    if (x9 && !TL8(x9 + 56))
+        return 1;
+    if (TL8(O + 2072) && !TL64(O + 2000))
+        return 0;
+    x9 = TL64(O + 168);
+    if (!x9)
+        return 1;
+    x9 = TL64(x9 + 64);
+    if (!x9)
+        return 1;
+    const uint64_t mgr = TL64(x8 + 1032);
+    if (!mgr)
+        return 0;
+    x9 = TL64(x9);
+    const uint32_t id = x9 ? TL32(x9 + 48) : 0;
+    uint64_t E;
+    x10 = TL64(mgr + 112);
+    for (x11 = 0;;) {
+        if (!x10)
+            return 1;
+        E = x10 + TL64(mgr + 64) + TL64(mgr + 72) * x11;
+        if (TL32(E) == id)
+            break;
+        x11++;
+        if (x11 == TL64(x10 + 16)) {
+            x10 = TL64(x10 + 8);
+            x11 = 0;
+        }
+    }
+    /* L_721f24 */
+    const uint32_t angle_u = TL32(O + 368);
+    const float angle = u2f(angle_u);
+    float r = fmodf(angle, 1.0f);
+    {
+        const uint32_t fa = f2u(r);
+        /* (the arm64 code's fcmp/fcsel: 1 when below zero or unordered, not at zero) */
+        const float add = !(((int32_t)fa > 0 && fa <= 0x7f800000u) || (fa & 0x7fffffffu) == 0) ? 1.0f : 0.0f;
+        r = r + add;
+    }
+    uint32_t q = cvt_u32((double)r * 4.0, 'z');
+    q = q < 3u ? q : 3u;     /* x26 */
+    const uint64_t rows = TL32(O + 2048);
+    if ((int32_t)rows >= 1) {
+        const uint64_t cols0 = (uint64_t)(int64_t)(int32_t)TL32(O + 2044);
+        const uint64_t cols = (uint32_t)((uint32_t)cols0 + 2u);
+        if ((int32_t)cols >= 1) {
+            const int64_t e180 = (int32_t)TL32(E + 180), e172 = (int32_t)TL32(E + 172);
+            const uint32_t base52 = TL32(E + 168) + ~(uint32_t)cvt_s32((double)angle, 'z');
+            const float v8 = (float)q * 0.25f, v10 = v8 + -1.0f;
+            const uint64_t x15 = (uint32_t)((uint32_t)cols0 + 1u);
+            const uint32_t q12 = q | 0xcu;
+            for (uint64_t row = 0;; ) {
+                const uint64_t rc = row * cols;
+                const int64_t ry = (int64_t)(row + (uint64_t)e172);
+                const uint32_t x22 = (ry >= 0 && ry < e180) ? 1u : 0u;
+                for (uint64_t x23 = 0; x23 != cols; x23++) {
+                    const uint64_t tiles = TL64(O + 384);
+                    const uint64_t x21 = tiles + (x23 + rc) * 0xc8u;
+                    const int inner = x23 != 0 && !((int64_t)x23 > (int64_t)cols0);
+                    const uint32_t cnt = TL32(x21 + 192);
+                    uint64_t x28 = 1;
+                    if ((int32_t)cnt > 0) {
+                        const uint64_t s144 = x23 == x15 ? 1 : 2;
+                        if (TL8(x21 + 24) != x22) {
+                            TS8(x21 + 24, x22);
+                            const uint64_t a = TL64(x21);
+                            TS8(a + 652, x22);
+                            const uint64_t p = TL64(a + 512);
+                            uint32_t v = x22;
+                            if (p) {
+                                v = (TL8(a + 504) >> 3) & 1u;
+                                if ((v | (x22 ^ 1u)) & 1u)
+                                    v &= x22;
+                                else
+                                    v = TL8(p + 204) != 0;
+                            }
+                            TS8(a + 341, v);
+                        }
+                        const uint32_t s124 = base52 + (uint32_t)x23;
+                        uint32_t x9w = 0, x8w = 0;
+                        uint64_t x25 = 0;
+                        uint32_t x20 = q;
+                        int sub1 = 0;     /* 1: on to L_722320 with x8w, x9w, x25, x20 */
+                        if (x22) {
+                            if (TL32(x21 + 16) != TL32(O + 2068)) {
+                                const uint32_t pal = TL32(O + 2068);
+                                tf_set(c, sp, TL64(TL64(x21) + 296), TL64(PAL_TABLE + (uint64_t)pal * 0x50u));
+                                TS32(x21 + 16, TL32(O + 2068));
+                            }
+                            if (TL32(x21 + 20) != q) {
+                                TS32(x21 + 20, q);
+                                const uint64_t a = TL64(x21);
+                                TS32(a + 344, q);
+                                TS32(a + 356, 0);
+                                TS8(a + 372, 1);
+                                tf_urf(c, sp, a);
+                            }
+                            if (cnt != 1) {
+                                uint32_t m = s124 - (x23 == x15 ? 1u : 0u);
+                                const uint32_t w = TL32(O + 2052);
+                                m = tf_mod(m, w);
+                                m = m + w * (uint32_t)(row + (uint64_t)e172);
+                                const uint64_t cells = TL64(E + 184);
+                                x25 = cells + (uint64_t)m * 0x30u;
+                                const uint64_t l = TL64(x25);
+                                x28 = x23 == x15 ? l : 1;
+                                if (x23 == 0) {
+                                    x8w = TL32(x25 + 20);
+                                    x20 = x8w == 0 ? q : q12;
+                                } else {
+                                    x8w = x23 != x15 ? TL32(x25 + 16) : TL32(x25 + 24);
+                                    x20 = q;
+                                }
+                                x9w = x8w != 0;
+                                sub1 = 1;
+                            }
+                        } else if (cnt != 1) {
+                            x9w = 0;
+                            x8w = 0;
+                            x25 = 0;
+                            x20 = q;
+                            x28 = 1;
+                            sub1 = 1;
+                        }
+                        if (sub1) {
+                            /* L_722320: the second anim (+0x20) */
+                            int go = 1;
+                            if (TL8(x21 + 56) != x9w) {
+                                TS8(x21 + 56, x9w);
+                                const uint64_t a = TL64(x21 + 32);
+                                TS8(a + 652, x9w);
+                                const uint64_t p = TL64(a + 512);
+                                uint32_t v = x9w;
+                                if (p) {
+                                    const uint32_t f = TL32(a + 504);
+                                    v = x9w & (f >> 3);
+                                    if (!((f >> 3) & 1) && ((x9w ^ 1u) & 1u) == 0)
+                                        v = TL8(p + 204) != 0;
+                                }
+                                TS8(a + 341, v);
+                            }
+                            if (!x9w)
+                                go = 0;
+                            if (go) {
+                                if (x22 & 1) {
+                                    if (x23 == x15)
+                                        x28 = TL64(x25);
+                                    if (TL32(x21 + 40) != x8w) {
+                                        TS32(x21 + 40, x8w);
+                                        const uint64_t a = TL64(x21 + 32);
+                                        const uint64_t h = TL64(TL64(a + 64) + 16);
+                                        const uint64_t n = (TL64(h + 40) >> 34) & 0x3fffffffu;
+                                        if (n) {
+                                            const uint64_t lst = TL64(h + 48);
+                                            for (uint64_t i = 0; n > i; i = (uint32_t)(i + 1)) {
+                                                if (TL32(lst + i * 0x38u) == x8w) {
+                                                    const uint32_t iw = (uint32_t)i;
+                                                    if (iw != 0xffffffffu && TL32(a + 380) != iw) {
+                                                        TS32(a + 380, iw);
+                                                        TS64(a + 352, 0);
+                                                        TS64(a + 360, 0);
+                                                        TS64(a + 344, 0);
+                                                        TS32(a + 368, 0xffffffffu);
+                                                        TS32(a + 376, 0);
+                                                        TS8(a + 372, 1);
+                                                        tf_urf(c, sp, a);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    /* L_722454 */
+                                    const uint32_t f28 = TL32(x25 + 28);
+                                    if (TL32(x21 + 44) != f28 || TL32(x21 + 48) != TL32(O + 2068)) {
+                                        const uint32_t pal = TL32(O + 2068);
+                                        const uint32_t k = f28 + 1u;
+                                        tf_set(c, sp, TL64(TL64(x21 + 32) + 296),
+                                               TL64(PAL_TABLE + (uint64_t)pal * 0x50u + ((uint64_t)(int64_t)(int32_t)k << 3)));
+                                        TS32(x21 + 44, TL32(x25 + 28));
+                                        TS32(x21 + 48, TL32(O + 2068));
+                                    }
+                                } else if (TL32(x21 + 48) != TL32(O + 2068)) {
+                                    const uint32_t pal = TL32(O + 2068);
+                                    tf_set(c, sp, TL64(TL64(x21 + 32) + 296), TL64(PAL_TABLE + (uint64_t)pal * 0x50u));
+                                    TS32(x21 + 48, TL32(O + 2068));
+                                }
+                                /* L_7224b4 */
+                                const uint32_t fq = inner ? q : x20;
+                                if (TL32(x21 + 52) != fq) {
+                                    TS32(x21 + 52, fq);
+                                    const uint64_t a = TL64(x21 + 32);
+                                    TS32(a + 344, fq);
+                                    TS32(a + 356, 0);
+                                    TS8(a + 372, 1);
+                                    tf_urf(c, sp, a);
+                                }
+                            }
+                            /* L_7223d4 / L_7224ec: the anims from the third */
+                            for (uint64_t k = 2; cnt != 2 && k != (uint64_t)cnt; k++) {
+                                uint32_t y8 = 0, y9 = 0, y20 = q;
+                                uint64_t x27 = 0;
+                                if (x22) {
+                                    const uint32_t d = x23 == x15 ? (uint32_t)k - 2u : 1u - (uint32_t)k;
+                                    uint32_t m = s124 + d;
+                                    const uint32_t w = TL32(O + 2052);
+                                    m = tf_mod(m, w);
+                                    m = m + w * (uint32_t)(row + (uint64_t)e172);
+                                    const uint64_t cells = TL64(E + 184);
+                                    x27 = cells + (uint64_t)m * 0x30u;
+                                    const uint64_t l = TL64(x27);
+                                    x28 = k == s144 ? l : x28;
+                                    if (x23 == 0 || x23 == x15) {
+                                        uint32_t t;
+                                        if (x23 == 0) {
+                                            y8 = TL32(x27 + 20);
+                                            t = 0x10u - ((uint32_t)k << 2);
+                                        } else {
+                                            y8 = TL32(x27 + 24);
+                                            t = (((uint32_t)k & 0x3fffffffu) << 2) - 4u;
+                                        }
+                                        t |= q;
+                                        y20 = y8 == 0 ? q : t;
+                                    } else {
+                                        y8 = TL32(x27 + 12);
+                                        y20 = q;
+                                    }
+                                    y9 = y8 != 0;
+                                }
+                                const uint64_t x19 = x21 + (k << 5);
+                                if (TL8(x19 + 24) != y9) {
+                                    TS8(x19 + 24, y9);
+                                    const uint64_t a = TL64(x19);
+                                    TS8(a + 652, y9);
+                                    const uint64_t p = TL64(a + 512);
+                                    uint32_t v = y9;
+                                    if (p) {
+                                        const uint32_t f = TL32(a + 504);
+                                        v = y9 & (f >> 3);
+                                        if (!((f >> 3) & 1) && ((y9 ^ 1u) & 1u) == 0)
+                                            v = TL8(p + 204) != 0;
+                                    }
+                                    TS8(a + 341, v);
+                                }
+                                if (!y9)
+                                    continue;
+                                if (x22) {
+                                    if (k == s144)
+                                        x28 = TL64(x27);
+                                    if (TL32(x19 + 8) != y8) {
+                                        TS32(x19 + 8, y8);
+                                        const uint64_t a = TL64(x19);
+                                        const uint64_t h = TL64(TL64(a + 64) + 16);
+                                        const uint64_t n = (TL64(h + 40) >> 34) & 0x3fffffffu;
+                                        if (n) {
+                                            const uint64_t lst = TL64(h + 48);
+                                            for (uint64_t i = 0; n > i; i = (uint32_t)(i + 1)) {
+                                                if (TL32(lst + i * 0x38u) == y8) {
+                                                    const uint32_t iw = (uint32_t)i;
+                                                    if (iw != 0xffffffffu && TL32(a + 380) != iw) {
+                                                        TS32(a + 380, iw);
+                                                        TS64(a + 352, 0);
+                                                        TS64(a + 360, 0);
+                                                        TS64(a + 344, 0);
+                                                        TS32(a + 368, 0xffffffffu);
+                                                        TS32(a + 376, 0);
+                                                        TS8(a + 372, 1);
+                                                        tf_urf(c, sp, a);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    /* L_72271c */
+                                    const uint32_t f28 = TL32(x27 + 28);
+                                    if (TL32(x19 + 12) != f28 || TL32(x19 + 16) != TL32(O + 2068)) {
+                                        const uint32_t pal = TL32(O + 2068);
+                                        const uint32_t kk = f28 + 1u;
+                                        tf_set(c, sp, TL64(TL64(x19) + 296),
+                                               TL64(PAL_TABLE + (uint64_t)pal * 0x50u + ((uint64_t)(int64_t)(int32_t)kk << 3)));
+                                        TS32(x19 + 12, TL32(x27 + 28));
+                                        TS32(x19 + 16, TL32(O + 2068));
+                                    }
+                                } else if (TL32(x19 + 16) != TL32(O + 2068)) {
+                                    const uint32_t pal = TL32(O + 2068);
+                                    tf_set(c, sp, TL64(TL64(x19) + 296), TL64(PAL_TABLE + (uint64_t)pal * 0x50u));
+                                    TS32(x19 + 16, TL32(O + 2068));
+                                }
+                                /* L_722784 */
+                                const uint32_t fq = inner ? q : y20;
+                                if (TL32(x19 + 20) != fq) {
+                                    TS32(x19 + 20, fq);
+                                    const uint64_t a = TL64(x19);
+                                    TS32(a + 344, fq);
+                                    TS32(a + 356, 0);
+                                    TS8(a + 372, 1);
+                                    tf_urf(c, sp, a);
+                                }
+                            }
+                        }
+                    }
+                    /* L_7221e8: the tile's +0xa0 object */
+                    const uint64_t t = x21;
+                    const uint64_t ob = TL64(t + 160);
+                    if (!ob)
+                        continue;
+                    if (q != TL32(t + 188)) {
+                        const float a0 = x23 == 1 ? -1.0f : v10;
+                        const float a1 = x23 == x15 ? 1.0f : v8;
+                        TS32(t + 188, q);
+                        const float k08 = u2f(0x3f4ccccdu);
+                        const float v3 = (a0 + a1) * k08;
+                        const float v2 = v3 + u2f(TL32(t + 184));
+                        TS32(TL64(t + 168), f2u(v2));
+                        const float v0 = (a1 - a0) * k08;
+                        TS32(TL64(t + 168) + 12, f2u(v0));
+                    }
+                    if (TL64(t + 176) == x28)
+                        continue;
+                    TS64(t + 176, x28);
+                    const uint64_t o = TL64(t + 160);
+                    for (uint64_t nd = TL64(o + 296); nd; nd = TL64(nd + 24)) {
+                        const uint64_t a = TL64(nd + 8);
+                        if ((TL8(a + 133) >> 6) & 1)
+                            continue;
+                        TS64(a + 8, x28);
+                        const uint64_t b = TL64(a);
+                        if (!b)
+                            continue;
+                        TS64(b + 456, 0);
+                        TS64(b + 464, 0);
+                        uint64_t lo = 0;
+                        const uint64_t l0 = TL64(b + 296);
+                        if (l0) {
+                            uint64_t hi = 0;
+                            for (uint64_t l = l0; l; l = TL64(l + 24)) {
+                                const uint64_t s = TL64(l + 8);
+                                lo |= TL64(s + 8);
+                                hi |= TL64(s + 16);
+                            }
+                            TS64(b + 456, lo);
+                            TS64(b + 464, hi);
+                        }
+                        TS64(TL64(b + 248) + 40, lo);
+                        TS64(TL64(b + 248) + 48, TL64(b + 464));
+                    }
+                    TS64(o + 456, x28);
+                    TS64(TL64(o + 248) + 40, x28);
+                }
+                row++;
+                if (row == rows)
+                    break;
+            }
+        }
+    }
+    /* L_7227c8: the barriers */
+    if (!TL64(O + 1976))
+        return 1;
+    for (uint32_t i = 0; TL64(O + 1976) > i; i++) {
+        for (uint32_t j = 0; TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 344) > j; j++) {
+            const uint64_t a = TL64(TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 0x150) + ((uint64_t)j << 5));
+            TS32(a + 344, q);
+            TS32(a + 356, 0);
+            TS8(a + 372, 1);
+            tf_urf(c, sp, a);
+        }
+        for (uint32_t j = 0; TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 472) > j; j++) {
+            const uint64_t a = TL64(TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 0x1d0) + ((uint64_t)j << 3));
+            TS32(a + 344, q);
+            TS32(a + 356, 0);
+            TS8(a + 372, 1);
+            tf_urf(c, sp, a);
+        }
+    }
+    return 1;
+}
+
+/* the callees while MINA_VERIFY_TOWER_FULL compares: recorded, not run (tower.c's Set too) */
+int g_tw_stub;
+enum { TW_EV = 8192 };
+uint32_t g_tw_ev[TW_EV][6], g_tw_ev_n;
+static uint32_t tw_ev_mine[TW_EV][6];
+void tw_stub_ev(uint32_t k, uint32_t a, uint32_t b, uint32_t c3, uint32_t d, uint32_t e)
+{
+    if (g_tw_ev_n < TW_EV) {
+        uint32_t *v = g_tw_ev[g_tw_ev_n];
+        v[0] = k, v[1] = a, v[2] = b, v[3] = c3, v[4] = d, v[5] = e;
+    }
+    g_tw_ev_n++;
+}
+int g_tw_rec;       /* the callees recorded and run (the game's code, verified against) */
+extern int g_ts_on;
+extern uint64_t g_ts[32];
+static void tower_miss(Ctx *c)
+{
+    static int on = -1, ver;
+    static uint32_t checked, bad, calls_n, stores_n;
+    if (on < 0) {
+        on = getenv("MINA_NO_TOWER_FULL") == NULL;
+        ver = getenv("MINA_VERIFY_TOWER_FULL") != NULL;
+        if (ver)
+            tf_undo = malloc(sizeof(TfUndo) * TF_UNDO);
+        rt_log("[natives] TowerScrollingBg::Update where something moved: %s\n", !on ? "the game's" : ver ? "native, verified" : "native");
+    }
+    if (!on) {
+        f_721e44_orig(c);
+        return;
+    }
+    const Ctx in = *c;
+    if (__builtin_expect(g_ts_on > 0, 0) && !ver) {
+        /* MINA_TOWER_STATS: each tower's calls alternately the game's and this way, their own
+         * instructions (without UpdateRenderFrame's and Set's) by way */
+        static uint32_t abo[4], abn[4];
+        uint32_t k = 0;
+        while (k < 3 && abo[k] && abo[k] != (uint32_t)in.x[0])
+            k++;
+        abo[k] = (uint32_t)in.x[0];
+        const int way = abn[k]++ & 1;
+        const uint64_t i0 = v3k_icount(), u0 = g_ts[23], p0 = g_ts[22];
+        if (!way || !tower_full(c)) {
+            *c = in;
+            f_721e44_orig(c);
+        }
+        g_ts[27 + way]++;
+        g_ts[29 + way] += v3k_icount() - i0 - (g_ts[23] - u0) - (g_ts[22] - p0);
+        return;
+    }
+    if (!ver || !tf_undo) {
+        if (!tower_full(c)) {
+            *c = in;
+            f_721e44_orig(c);
+        }
+        return;
+    }
+    /* this way, the callees recorded and not run, each store logged */
+    tf_n = 0;
+    tf_log = 1;
+    g_tw_stub = 1;
+    g_tw_ev_n = 0;
+    Ctx m = in;
+    const int done = tower_full(&m);
+    g_tw_stub = 0;
+    tf_log = 0;
+    const uint32_t ns = tf_n < TF_UNDO ? tf_n : TF_UNDO, nm = g_tw_ev_n;
+    for (uint32_t i = 0; i < ns; i++)
+        memcpy(tf_undo[i].now, G(tf_undo[i].a), tf_undo[i].n);
+    for (uint32_t i = ns; i-- > 0;)
+        memcpy(G(tf_undo[i].a), tf_undo[i].old, tf_undo[i].n);
+    if (!done) {
+        *c = in;
+        f_721e44_orig(c);
+        return;
+    }
+    memcpy(tw_ev_mine, g_tw_ev, sizeof(uint32_t) * 6 * (nm < TW_EV ? nm : TW_EV));
+    /* the game's, for real, its callees' calls recorded */
+    g_tw_ev_n = 0;
+    g_tw_rec = 1;
+    *c = in;
+    f_721e44_orig(c);
+    g_tw_rec = 0;
+    const uint32_t no = g_tw_ev_n;
+    const char *why = NULL;
+    uint32_t at = 0, i;
+    if (nm != no || nm > TW_EV || tf_n > TF_UNDO)
+        why = nm > TW_EV || tf_n > TF_UNDO ? "too many to compare" : "the number of calls";
+    for (i = 0; !why && i < nm; i++)
+        if (memcmp(tw_ev_mine[i], g_tw_ev[i], 24)) {
+            why = "a call";
+            at = i;
+        }
+    /* what this way stored, as the game's left it: but an anim's frame fields (+344..+383), which
+     * UpdateRenderFrame (run by the game's, not by this way) may change, compared in the calls */
+    static uint32_t aset[8192];     /* the anims called, as a set */
+    memset(aset, 0, sizeof aset);
+    for (uint32_t e = 0; e < nm && e < TW_EV; e++)
+        if (tw_ev_mine[e][0] == 'U')
+            for (uint32_t h = (tw_ev_mine[e][1] >> 3) * 2654435761u >> 19;; h = (h + 1) & 8191)
+                if (!aset[h] || aset[h] == tw_ev_mine[e][1]) {
+                    aset[h] = tw_ev_mine[e][1];
+                    break;
+                }
+    for (i = 0; !why && i < ns; i++) {
+        const uint32_t ad = tf_undo[i].a;
+        int frame = 0;
+        /* the anim whose +344..+383 it would be: at ad - 344 - (0..39); anims are 8-aligned */
+        for (uint32_t d = 344 + (ad & 7u); d < 384 && !frame; d += 8)
+            for (uint32_t h = ((ad - d) >> 3) * 2654435761u >> 19; aset[h]; h = (h + 1) & 8191)
+                if (aset[h] == ad - d) {
+                    frame = 1;
+                    break;
+                }
+        if (!frame && memcmp(tf_undo[i].now, G(ad), tf_undo[i].n)) {
+            why = "a store";
+            at = i;
+        }
+    }
+    checked++;
+    stores_n += ns;
+    calls_n += no;
+    if (why && ++bad <= 20) {
+        if (!strcmp(why, "a store")) {
+            uint64_t mv = 0, gv = 0;
+            memcpy(&mv, tf_undo[at].now, tf_undo[at].n);
+            memcpy(&gv, G(tf_undo[at].a), tf_undo[at].n);
+            rt_log("[verify] TowerScrollingBg::Update (native) differs: store %u of %u at %#x (%u bytes): %#llx, the game's %#llx\n", at, ns,
+                   tf_undo[at].a, tf_undo[at].n, (unsigned long long)mv, (unsigned long long)gv);
+        } else if (!strcmp(why, "a call"))
+            rt_log("[verify] TowerScrollingBg::Update (native) differs: call %u of %u: %c %#x %#x %#x %#x %#x / the game's %c %#x %#x %#x %#x %#x\n",
+                   at, nm, tw_ev_mine[at][0], tw_ev_mine[at][1], tw_ev_mine[at][2], tw_ev_mine[at][3], tw_ev_mine[at][4], tw_ev_mine[at][5],
+                   g_tw_ev[at][0], g_tw_ev[at][1], g_tw_ev[at][2], g_tw_ev[at][3], g_tw_ev[at][4], g_tw_ev[at][5]);
+        else
+            rt_log("[verify] TowerScrollingBg::Update (native) differs: %s (%u calls, the game's %u; %u stores)\n", why, nm, no, tf_n);
+    }
+    if (checked % 16 == 0 || !(checked & (checked - 1)))
+        rt_log("[verify] TowerScrollingBg::Update (native): %u calls checked (%u callee calls, %u stores), %u differ\n", checked, calls_n, stores_n, bad);
+}
 static int tower_was_hit;
 static void tower_update(Ctx *c);
 extern int g_ts_on;
@@ -4087,7 +4670,7 @@ static void tower_update(Ctx *c)
     if (verify && calls % 256 == 0)
         rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved, %u differ, %u bytes compared (last)\n", calls, hits, bad, tw_bytes);
     if (!hit) {
-        f_721e44_orig(c);
+        tower_miss(c);
         k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
         k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
         k.age = age + 1;
@@ -4215,6 +4798,12 @@ extern int g_ts_on;
 extern uint64_t g_ts[32];
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
 {
+    if (__builtin_expect(g_tw_stub | g_tw_rec, 0)) {
+        const uint32_t a = (uint32_t)c->x[0];
+        tw_stub_ev('U', a, rt_ld32(G(a + 344)), rt_ld32(G(a + 356)), *(uint8_t *)G(a + 372), rt_ld32(G(a + 380)));
+        if (g_tw_stub)
+            return;
+    }
     if (__builtin_expect(g_ts_on > 0 && g_tw_trace_on, 0)) {   /* (MINA_TOWER_STATS: its instructions in the tower's Update) */
         const uint64_t i0 = v3k_icount();
         urf_body(c);
