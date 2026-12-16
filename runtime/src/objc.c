@@ -1,5 +1,10 @@
 /* Minimal Objective-C runtime: classes, messaging, reference counting. */
 #include "objc_rt.h"
+#include "tslot.h"
+extern int g_lk_ab;
+void lk_meas(int m, uint64_t i0);
+void lk_cnt(int k);
+#define LK_CNT(k) do { if (g_lk_ab) lk_cnt(k); } while (0)
 
 #include <pthread.h>
 #include <string.h>
@@ -149,12 +154,33 @@ static void sel_add(const char *name, uint32_t addr)
     e->name = name;
     e->addr = addr;
     e->next = sel_table[h];
-    sel_table[h] = e;
+    __atomic_store_n(&sel_table[h], e, __ATOMIC_RELEASE);     /* (published whole: objc_sel reads unlocked) */
 }
 
+/* A selector's address. The table only grows (an entry is never changed or taken out once its
+ * list's head points to it, published with a release store): a lookup that finds the name
+ * needs no lock (an acquire load of the head, then entries as written); one that does not
+ * takes objc_lock, looks again and adds it. (MINA_LK_AB bit 2: the lock every time, as before) */
+static uint32_t objc_sel_(const char *name);
 uint32_t objc_sel(const char *name)
 {
+    if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
+        const uint64_t i0 = v3k_icount();
+        const uint32_t a = objc_sel_(name);
+        lk_meas(1, i0);
+        return a;
+    }
+    return objc_sel_(name);
+}
+static uint32_t objc_sel_(const char *name)
+{
     uint32_t h = strhash(name) & 4095;
+    extern int g_lk_old;
+    if (!(g_lk_old & 2))
+        for (SelEntry *e = __atomic_load_n(&sel_table[h], __ATOMIC_ACQUIRE); e; e = e->next)
+            if (strcmp(e->name, name) == 0)
+                return e->addr;
+    LK_CNT(2);
     pthread_mutex_lock(&objc_lock);
     for (SelEntry *e = sel_table[h]; e; e = e->next)
         if (strcmp(e->name, name) == 0) {
