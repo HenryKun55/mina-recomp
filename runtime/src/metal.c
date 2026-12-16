@@ -3495,6 +3495,13 @@ void metal_present(uint64_t drawable)
                                "no index data %u, encoder %u, pipeline %u\n", g_batched_draws / frames, g_batches / frames,
                                g_batch_why[0] / frames, g_batch_why[1] / frames, g_batch_why[2] / frames,
                                g_batch_why[3] / frames, g_batch_why[4] / frames, g_batch_why[5] / frames);
+                    extern uint32_t g_key_why[8];
+                    if (g_batch_why[0])
+                        rt_log("[fps]   key breaks: depth/stencil state %u, stencil ref %u, cull %u, viewport/scissor %u, "
+                               "depth bias %u, texture %u (%u of them in a binding past the first), sampler %u\n", g_key_why[0] / frames,
+                               g_key_why[1] / frames, g_key_why[2] / frames, g_key_why[3] / frames, g_key_why[4] / frames,
+                               g_key_why[5] / frames, g_key_why[7] / frames, g_key_why[6] / frames);
+                    memset(g_key_why, 0, sizeof g_key_why);
                     memset(g_batch_why, 0, sizeof g_batch_why);
                     g_batched_draws = g_batches = 0;
                 }
