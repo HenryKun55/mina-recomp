@@ -1003,10 +1003,27 @@ void objc_frame_end(void)
     }
 }
 
+/* MINA_NO_DEALLOC_GUARD=1: the registers as -dealloc leaves them (the bug's own test) */
+int g_no_dealloc_guard = -1;
 static void destroy(Ctx *c, uint64_t a)
 {
-    /* -dealloc may be a guest method (which ends in [super dealloc]) */
+    /* -dealloc may be a guest method (which ends in [super dealloc]); it runs on this thread's
+     * context, so a native that lets go of an object's last reference (a flush in a draw, a
+     * binding replaced) would find its own receiver and arguments (SELF, MARG) overwritten: the
+     * registers kept around it (a guest caller of release takes x0-x18 and x30 as clobbered, and
+     * the rest the dealloc keeps) */
+    if (__builtin_expect(g_no_dealloc_guard != 0, 0)) {
+        if (g_no_dealloc_guard < 0)
+            g_no_dealloc_guard = getenv("MINA_NO_DEALLOC_GUARD") != NULL;
+        if (g_no_dealloc_guard) {
+            objc_send(c, a, "dealloc", 0);
+            return;
+        }
+    }
+    uint64_t x[31];
+    memcpy(x, c->x, sizeof x);
     objc_send(c, a, "dealloc", 0);
+    memcpy(c->x, x, sizeof x);
 }
 
 /* debug: called with an object whose references reached 0 (MINA_VERIFY_BORROW) */

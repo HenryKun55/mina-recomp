@@ -5891,6 +5891,7 @@ static uint32_t shsl_bail[8], shsl_done;
 static uint32_t sh_dbg[6]; /* MINA_VERIFY_SHAPES: the last native return (path, same, stl, kind 0, fl 0, keep 0) */
 /* MINA_SHAPES_STATS=1: the calls by case (the order of shapes_fast's checks) */
 static uint32_t shst_r[16], shst_f[16], shst_tot;
+static int g_sh_old; /* MINA_SHAPES_STEP2_AB (below) */
 static int shapes_stats(Ctx *c)
 {
     GM_BEGIN;
@@ -5935,6 +5936,41 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
         if (stats < 0) {
             stats = getenv("MINA_SHAPES_STATS") != NULL;
             ab = getenv("MINA_SHAPES_AB") != NULL;
+        }
+        static int ab2 = -1;
+        if (ab2 < 0)
+            ab2 = getenv("MINA_SHAPES_STEP2_AB") != NULL;
+        if (ab2) {
+            /* MINA_SHAPES_STEP2_AB=1: the bounds' code before and after the step by turns, call by
+             * call, in guest instructions, by case (noA, the same frame moved: the two using it) */
+            static uint32_t k2, rnd = 12345;
+            static uint64_t ic2[2][16], n2[2][16];
+            const int cls = shapes_stats(c);
+            /* the arm by a pseudo-random bit: by turns, the same objects (called in the same order
+             * each frame) would always get the same arm */
+            rnd = rnd * 1103515245u + 12345u;
+            const int arm = (rnd >> 16) & 1;
+            k2++;
+            g_sh_old = arm;
+            const uint64_t i0 = v3k_icount();
+            const int fast = shapes_fast(c);
+            const uint64_t d = v3k_icount() - i0;
+            g_sh_old = 0;
+            if (!fast)
+                f_987cac_orig(c);
+            else
+                ic2[arm][cls] += d, n2[arm][cls]++;
+            if ((k2 & 0xffff) == 0) {
+                rt_log("[shapes-ab] noA: before %llu calls %.1f a call, after %llu calls %.1f a call; same: before %llu "
+                       "calls %.1f, after %llu calls %.1f\n", (unsigned long long)n2[1][2],
+                       n2[1][2] ? (double)ic2[1][2] / n2[1][2] : 0.0, (unsigned long long)n2[0][2],
+                       n2[0][2] ? (double)ic2[0][2] / n2[0][2] : 0.0, (unsigned long long)n2[1][9],
+                       n2[1][9] ? (double)ic2[1][9] / n2[1][9] : 0.0, (unsigned long long)n2[0][9],
+                       n2[0][9] ? (double)ic2[0][9] / n2[0][9] : 0.0);
+                memset(ic2, 0, sizeof ic2);
+                memset(n2, 0, sizeof n2);
+            }
+            return;
         }
         if (ab) {
             /* MINA_SHAPES_AB=1: the game's code and this by turns, call by call, each timed on
@@ -6077,7 +6113,7 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
 #define LB8(a) (*(uint8_t *)GP(a))
 /* One shape taken into the bounds (bc centre, bh half sizes), as the game's loop at 0x100988044 /
  * 0x1009880a4: type 1 box (corner, size), 4 (centre, half sizes), 8 (centre, radius). */
-static void shapes_acc(uint8_t *gm_, uint64_t q, uint32_t ty, float bc[3], float bh[3])
+static inline __attribute__((always_inline)) void shapes_acc(uint8_t *gm_, uint64_t q, uint32_t ty, float bc[3], float bh[3])
 {
     const float px = ldfp(q), py = ldfp(q + 4), pz = ldfp(q + 8);
     float c0, c1, c2, h0, h1, h2;
@@ -6134,12 +6170,13 @@ static void shapes_rebound(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
     float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
     bh[0] = bh[1] = bh[2] = hexf(0xfe7fffffu);
     const float mx = ldfp(S + 0x84), my = ldfp(S + 0x88);
-    const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
-    for (uint32_t i = 0; i < n; i++) {
-        if (i >= cnt)
-            continue;
-        const uint64_t e = tab + 32ull * i;
-        if (!rt_ld64(GP(e + 8)))
+    /* the shapes past the list's count are skipped: the loop stops at the smaller of the two */
+    const uint32_t tab = rt_ld32(GP(S + 0x178));
+    const uint64_t cnt = rt_ld64(GP(S + 0x180));
+    const uint32_t m = cnt < n ? (uint32_t)cnt : n;
+    for (uint32_t i = 0; i < m; i++) {
+        const uint32_t e = tab + 32u * i;
+        if (!(rt_ld32(GP(e + 8)) | rt_ld32(GP(e + 12))))
             continue;
         const uint32_t ty = rt_ld32(GP(e));
         if (ty != 1 && ty != 4 && ty != 8)
@@ -6157,6 +6194,41 @@ static void shapes_rebound(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
         stfp(S + 0x20 + 4 * k, bh[k]);
     }
 }
+/* MINA_SHAPES_STEP2_AB=1: the code before the step (shapes_acc called, 64-bit loop) by turns
+ * with the current, call by call, in guest instructions (v3k_icount) */
+static int g_sh_old;
+static __attribute__((noinline)) void shapes_acc_old(uint8_t *gm_, uint64_t q, uint32_t ty, float bc[3], float bh[3])
+{
+    shapes_acc(gm_, q, ty, bc, bh);
+}
+static __attribute__((noinline)) void shapes_rebound_old(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
+{
+    float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
+    bh[0] = bh[1] = bh[2] = hexf(0xfe7fffffu);
+    const float mx = ldfp(S + 0x84), my = ldfp(S + 0x88);
+    const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
+    for (uint32_t i = 0; i < n; i++) {
+        if (i >= cnt)
+            continue;
+        const uint64_t e = tab + 32ull * i;
+        if (!rt_ld64(GP(e + 8)))
+            continue;
+        const uint32_t ty = rt_ld32(GP(e));
+        if (ty != 1 && ty != 4 && ty != 8)
+            continue;
+        const uint64_t q = lp(e + 8);
+        if (!noanim || !(rt_ld32(GP(e + 0x10)) & 1)) {
+            stfp(q, mx + ldfp(q));
+            stfp(q + 4, my + ldfp(q + 4));
+            rt_st32(GP(q + 8), 0);
+        }
+        shapes_acc_old(gm_, q, ty, bc, bh);
+    }
+    for (int k = 0; k < 3; k++) {
+        stfp(S + 0x14 + 4 * k, bc[k]);
+        stfp(S + 0x20 + 4 * k, bh[k]);
+    }
+}
 /* No anim (+0x58 clear), the game's code at 0x100987f54: the position from the entity's
  * (+0x38) +0xb0 +0x10 component (+0xdc, z +0xe4 or 0 with the entity's flag 0x80000 at
  * +0x1d0), the motion, then the shapes: a kept shape not flagged 4 is freed and one flagged
@@ -6168,10 +6240,12 @@ static int shapes_noanim(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt
         return 0;
     const uint32_t n = rt_ld32(GP(S + (LB8(S + 0xbe) ? 0x54 : 0x50)));
     {
-        const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
-        for (uint32_t i = 0; i < n && i < cnt; i++) {
-            const uint64_t e = tab + 32ull * i;
-            if (!rt_ld64(GP(e + 8)))
+        const uint32_t tab = rt_ld32(GP(S + 0x178));
+        const uint64_t cnt = rt_ld64(GP(S + 0x180));
+        const uint32_t m = cnt < n ? (uint32_t)cnt : n;
+        for (uint32_t i = 0; i < m; i++) {
+            const uint32_t e = tab + 32u * i;
+            if (!(rt_ld32(GP(e + 8)) | rt_ld32(GP(e + 12))))
                 continue;
             const uint32_t f = rt_ld32(GP(e + 0x10));
             if (!(f & 4) || ((f & 0x21) == 0x20))
@@ -6201,7 +6275,10 @@ static int shapes_noanim(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt
     stfp(S + 0x7c, y);
     stfp(S + 0x80, z);
     stfp(S + 0xac, z);
-    shapes_rebound(gm_, S, n, 1);
+    if (__builtin_expect(g_sh_old, 0))
+        shapes_rebound_old(gm_, S, n, 1);
+    else
+        shapes_rebound(gm_, S, n, 1);
     rt_st64(GP(S + 0xc0), 0);
     rt_st32(GP(S + 0xc8), 0);
     c->x[0] = 1;
@@ -6760,7 +6837,10 @@ static int shapes_fast(Ctx *c)
             stfp(S + 0x84, d0);
         }
         sh_dbg[0] = 1;
-        shapes_rebound(gm_, S, n, 0);
+        if (__builtin_expect(g_sh_old, 0))
+            shapes_rebound_old(gm_, S, n, 0);
+        else
+            shapes_rebound(gm_, S, n, 0);
         c->x[0] = 1;
         return 1;
     }
