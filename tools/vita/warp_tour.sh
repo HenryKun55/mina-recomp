@@ -25,7 +25,7 @@ for l in $LEVELS; do
     n=$((n + 1))
     echo "levels/$l" > "$D/warp.txt"
     t=0
-    until [ "$(/usr/bin/grep -ac '^\[warp\] .* -> level' "$D/mina.log")" -ge $n ]; do
+    until [ "$(/usr/bin/grep -ac '^\[warp\] .* -> level' "$D/mina.log" 2>/dev/null || echo 0)" -ge $n ]; do
         kill -0 "$pid" 2>/dev/null || break
         sleep 1; t=$((t + 1)); [ $t -gt 90 ] && break
     done
