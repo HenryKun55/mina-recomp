@@ -683,6 +683,10 @@ static void rate_frame(uint64_t update_us)
 
 void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 {
+    {
+        void ains_snapshot(int k);
+        ains_snapshot(0);
+    }
     Spk spk;
     const int spk_ = spk_on();
     if (spk_)
@@ -3204,6 +3208,10 @@ static int par_worker_main(SceSize args, void *argp)
     wc->thread_id = par_wtid;
     g_par_wc = wc;
     for (;;) {
+        {
+            void ains_snapshot(int k);
+            ains_snapshot(2);
+        }
         if (sceKernelWaitSema(par_sem, 1, NULL) < 0)
             break;
         const uint32_t job = __atomic_load_n(&par_claim, __ATOMIC_ACQUIRE) >> 22;
