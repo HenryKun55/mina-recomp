@@ -189,6 +189,28 @@ if(VITA)
     set_source_files_properties(runtime/src/memstat.c PROPERTIES COMPILE_DEFINITIONS MINA_MEMSTAT=1)
     target_link_options(mina PRIVATE -Wl,--wrap=memcpy -Wl,--wrap=memmove -Wl,--wrap=memset)
   endif()
+  # MINA_HLECOUNT (runtime/src/hlecount.c, a measurement): the calls into the system's libraries
+  # counted per thread (runtime/hlecount.txt: the import stubs wrapped)
+  option(MINA_HLECOUNT "count the renderer's and game thread's import calls" OFF)
+  if(MINA_HLECOUNT)
+    file(STRINGS ${CMAKE_SOURCE_DIR}/runtime/hlecount.txt HLE_LINES REGEX "^sce")
+    set(HLE_H "")
+    set(HLE_I 0)
+    foreach(l ${HLE_LINES})
+      string(REGEX MATCH "^[A-Za-z0-9_]+" n "${l}")
+      if(l MATCHES " t$")
+        string(APPEND HLE_H "HLE_T(${HLE_I}, ${n})\n")
+      else()
+        string(APPEND HLE_H "HLE(${HLE_I}, ${n})\n")
+      endif()
+      target_link_options(mina PRIVATE -Wl,--wrap=${n})
+      math(EXPR HLE_I "${HLE_I} + 1")
+    endforeach()
+    file(WRITE ${GEN_DIR}/hlecount_list.h "${HLE_H}")
+    target_link_options(mina PRIVATE -Wl,--wrap=__getreent -Wl,--wrap=free)
+    set_source_files_properties(runtime/src/hlecount.c PROPERTIES COMPILE_OPTIONS "-marm"
+      COMPILE_DEFINITIONS MINA_HLECOUNT=1)
+  endif()
   # MINA_SCENELOG (runtime/src/scenelog.c): the GXM scenes our GL calls make
   target_link_options(mina PRIVATE -Wl,--wrap=glBindFramebuffer -Wl,--wrap=glViewport -Wl,--wrap=vglRestartScene
     -Wl,--wrap=glDrawArrays -Wl,--wrap=glDrawElements -Wl,--wrap=glDrawArraysInstanced
