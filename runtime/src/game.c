@@ -1179,8 +1179,12 @@ static void refresh_world_transform(Ctx *c)
 }
 extern uint64_t g_zone_us[8];
 static inline int zones_on(void);
+extern int g_rm_on;
+void rm_trace_rwt(uint32_t x0);
 void nat__ZN8ycEntity21RefreshWorldTransformEb(Ctx *c)
 {
+    if (__builtin_expect(g_rm_on, 0))     /* (MINA_VERIFY_TOWER_REMAP: tower.c) */
+        rm_trace_rwt((uint32_t)c->x[0]);
     static CallerHist h = { "ycEntity::RefreshWorldTransform" };
     caller_count(&h, __builtin_return_address(0));
     static int depth;
