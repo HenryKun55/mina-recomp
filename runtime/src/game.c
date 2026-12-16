@@ -4496,6 +4496,60 @@ static inline uint64_t ld64g(uint8_t *gm_, uint64_t a) { return rt_ld64(GP(a)); 
 /* the game's lane ops: fcmgt + bsl/bit */
 static inline float gt_sel(float a, float b, float t, float f) { return a > b ? t : f; }
 
+/* The tests Overlap's and Sweep's scans make of a live slot, before its shapes: the masks, the
+ * ignored owner, the layer (z), then the box in x and in y against the query's (the same float
+ * operations, in the same order). The slots are 64-byte aligned: aligned loads (vldr), and the
+ * query's values held in registers through the loop. */
+typedef struct {
+    uint32_t mlo, mhi, ign_lo, ign_hi, zz, moff;
+    uint64_t cfgd;              /* cfg + 0xd: read again for each slot that gets there, as the game */
+    float xlo, xhi, ylo, yhi;   /* a slot passes if !(xlo > hi || lo > xhi) and the same in y */
+} PhysScan;
+static inline uint32_t ld32a(const uint8_t *p) { return *(const uint32_t *)__builtin_assume_aligned(p, 4); }
+static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
+/* the next slot of the 32 at hb (host pointer, live: their bits) that passes; -1: none */
+static inline __attribute__((always_inline)) int phys_scan_next(uint8_t *gm_, const PhysScan *q, const uint8_t *hb,
+                                                                uint32_t *livep)
+{
+    const uint32_t mlo = q->mlo, mhi = q->mhi, ilo = q->ign_lo, ihi = q->ign_hi, zz = q->zz;
+    const float xlo = q->xlo, xhi = q->xhi, ylo = q->ylo, yhi = q->yhi;
+    const uint8_t *const hm = hb + q->moff;
+    uint32_t live = *livep;
+    while (live) {
+        const uint32_t j = __builtin_ctz(live);
+        live &= live - 1;
+        const uint32_t o = j << 6;
+        if (!((ld32a(hm + o) & mlo) | (ld32a(hm + o + 4) & mhi)))
+            continue;
+        const uint8_t *s = hb + o;
+        if (ld32a(s + 0x20) == ilo && ld32a(s + 0x24) == ihi)
+            continue;
+        if (__builtin_expect(zz != 0, 0)) {
+            uint32_t dz = zz - ld32a(s + 0x3c);
+            if ((int32_t)dz < 0)
+                dz = -dz;
+            if (dz >= 2 && !(s[0x3a] & 0x80) && *(const uint8_t *)GP(q->cfgd))
+                continue;
+        }
+        {
+            const float t = ldfa(s + 0x10) + ldfa(s + 0x8), hw = ldfa(s);
+            const float lo = t - hw, hi = hw + t;
+            if (xlo > hi || lo > xhi)
+                continue;
+        }
+        {
+            const float hh = ldfa(s + 0x4), t = ldfa(s + 0x14) + ldfa(s + 0xc);
+            const float lo = t - hh, hi = hh + t;
+            if (ylo > hi || lo > yhi)
+                continue;
+        }
+        *livep = live;
+        return (int)j;
+    }
+    *livep = 0;
+    return -1;
+}
+
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg);
 static void phys_overlap(Ctx *c, int dry)
 {
@@ -4584,6 +4638,7 @@ static void phys_overlap(Ctx *c, int dry)
     const float cx = ac[0] + px, cy = ac[1] + py;
     const float hx = ah[0] + hexf(0x3f4ccccdu), hy = ah[1] + hexf(0x3f4ccccdu);
     const float s9 = cx - hx, s10 = hx + cx, s11 = hy + cy, s12 = cy - hy;
+    const PhysScan sq = { mlo, mhi, (uint32_t)ign, (uint32_t)(ign >> 32), zz, moff, cfg + 0xd, s9, s10, s12, s11 };
     c->sp = F;
     c->x[29] = F + 0x180;
     for (uint32_t b = 0; b < 12; b++) {
@@ -4609,36 +4664,10 @@ static void phys_overlap(Ctx *c, int dry)
                     for (int hf = 0; hf < 2; hf++) {
                     uint32_t live = ~(uint32_t)(bits >> (hf * 32));
                     const uint32_t ob = (uint32_t)(O0 + hf * 0x800);
-                    const uint8_t *mb = gm_ + (uint32_t)(ob + moff);
-                    while (live) {
-                        const uint32_t j = __builtin_ctz(live);
-                        live &= live - 1;
-                        const uint8_t *mp = mb + (j << 6);
-                        if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
-                            continue;
-                        const uint64_t O = (uint32_t)(ob + (j << 6));
+                    int j;
+                    while ((j = phys_scan_next(gm_, &sq, gm_ + ob, &live)) >= 0) {
+                        const uint64_t O = (uint32_t)(ob + ((uint32_t)j << 6));
                         const uint64_t own = L64(O + 0x20);
-                        if (own == ign)
-                            continue;
-                        if (zz) {
-                            uint32_t dz = zz - L32(O + 0x3c);
-                            if ((int32_t)dz < 0)
-                                dz = -dz;
-                            if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))
-                                continue;
-                        }
-                        {
-                            const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);
-                            const float lo = t - hw, hi = hw + t;
-                            if (s9 > hi || lo > s10)
-                                continue;
-                        }
-                        {
-                            const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);
-                            const float lo = t - hh, hi = hh + t;
-                            if (s12 > hi || lo > s11)
-                                continue;
-                        }
                         for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                             const uint64_t cp = L64(nd + 8);
                             for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
@@ -4941,6 +4970,7 @@ static void phys_sweep(Ctx *c, int dry)
     const float hx = (hi[0] - lo[0]) * 0.5f, hy = (hi[1] - lo[1]) * 0.5f;
     const float cx = lo[0] + hx, cy = lo[1] + hy;
     const float s8 = cx - hx, s9 = hx + cx, s10 = hy + cy, s11 = cy - hy;
+    const PhysScan sq = { mlo, mhi, (uint32_t)ign, (uint32_t)(ign >> 32), zz, moff, cfg + 0xd, s8, s9, s11, s10 };
     c->sp = F;
     c->x[29] = F + 0x1a0;
     for (uint32_t b = 0; b < 12; b++) {
@@ -4965,36 +4995,10 @@ static void phys_sweep(Ctx *c, int dry)
                 for (int hf = 0; hf < 2; hf++) {
                 uint32_t live = ~(uint32_t)(bits >> (hf * 32));
                 const uint32_t ob = (uint32_t)(O0 + hf * 0x800);
-                const uint8_t *mb = gm_ + (uint32_t)(ob + moff);
-                while (live) {
-                    const uint32_t j = __builtin_ctz(live);
-                    live &= live - 1;
-                    const uint8_t *mp = mb + (j << 6);
-                    if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
-                        continue;
-                    const uint64_t O = (uint32_t)(ob + (j << 6));
+                int j;
+                while ((j = phys_scan_next(gm_, &sq, gm_ + ob, &live)) >= 0) {
+                    const uint64_t O = (uint32_t)(ob + ((uint32_t)j << 6));
                     const uint64_t own = L64(O + 0x20);
-                    if (own == ign)
-                        continue;
-                    if (zz) {
-                        uint32_t dz = zz - L32(O + 0x3c);
-                        if ((int32_t)dz < 0)
-                            dz = -dz;
-                        if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))
-                            continue;
-                    }
-                    {
-                        const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);
-                        const float l = t - hw, h = hw + t;
-                        if (s8 > h || l > s9)
-                            continue;
-                    }
-                    {
-                        const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);
-                        const float l = t - hh, h = hh + t;
-                        if (s11 > h || l > s10)
-                            continue;
-                    }
                     for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                         const uint64_t cp = L64(nd + 8);
                         for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
@@ -5174,7 +5178,7 @@ static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), co
                    i < n1 ? b->d : 0);
         }
     }
-    if ((calls[w] & 0x7fff) == 0)
+    if ((calls[w] & 0x3ff) == 0)
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, calls[w], bad[w]);
 }
 
@@ -6222,14 +6226,18 @@ typedef struct {
     float Ax, Ay, Bx, By, Dx, Dy, Z, camx, camy, e0, e4;
     const float *lofs;      /* the game's array on its stack (an index past what was copied reads what is there) */
 } SpRegion;
-static inline float sp_abs(float v) { return v > 0.0f ? v : -v; }
+/* |v| as the game's (v > 0 ? v : -v) is only ever compared: fabs is the same there (+0 and -0
+ * compare equal, a NaN compares false whatever its sign) and one instruction */
+static inline float sp_abs(float v) { return __builtin_fabsf(v); }
+/* a record's float (records: 0x40 bytes in pages from the heap, 4-byte aligned) */
+#define SPF(a) ldfa((const uint8_t *)GP(a))
 static const void *sp_dbg_region;
 static void sp_dbg_dump(uint64_t R)
 {
     uint8_t *gm_ = g_mem;
     rt_log("  record: state %u kind %u mask %#llx li %u pos %a %a r1c %a r20 %a r24 %a r28 %a\n", L32(R), L8(R + 4),
-           (unsigned long long)L64(R + 8), L8(R + 0x2c), ldfp(R + 0x10), ldfp(R + 0x14), ldfp(R + 0x1c), ldfp(R + 0x20),
-           ldfp(R + 0x24), ldfp(R + 0x28));
+           (unsigned long long)L64(R + 8), L8(R + 0x2c), SPF(R + 0x10), SPF(R + 0x14), SPF(R + 0x1c), SPF(R + 0x20),
+           SPF(R + 0x24), SPF(R + 0x28));
     const SpRegion *g = sp_dbg_region;
     if (g)
         rt_log("  region: A %a %a B %a %a D %a %a cam %a %a e %a %a\n", g->Ax, g->Ay, g->Bx, g->By, g->Dx, g->Dy, g->camx,
@@ -6238,29 +6246,29 @@ static void sp_dbg_dump(uint64_t R)
 /* the record's position (+ its layer's offset) in the active area A/B */
 static inline int sp_in_area(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    float x = ldfp(R + 0x10), y = ldfp(R + 0x14);
+    float x = SPF(R + 0x10), y = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     if (li != 0xff) {
         x = x + g->lofs[2 * li];
         y = y + g->lofs[2 * li + 1];
     }
-    if (sp_abs((x + ldfp(R + 0x1c)) - g->Ax) > ldfp(R + 0x24) + g->Bx)
+    if (sp_abs((x + SPF(R + 0x1c)) - g->Ax) > SPF(R + 0x24) + g->Bx)
         return 0;
-    if (sp_abs((y + ldfp(R + 0x20)) - g->Ay) > g->By + ldfp(R + 0x28))
+    if (sp_abs((y + SPF(R + 0x20)) - g->Ay) > g->By + SPF(R + 0x28))
         return 0;
     return 1;
 }
 /* bd0: A/B, then the camera with margins D */
 static inline int sp_visible_bd0(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    const float x0 = ldfp(R + 0x10), y0 = ldfp(R + 0x14);
+    const float x0 = SPF(R + 0x10), y0 = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     float x = x0, y = y0;
     if (li != 0xff) {
         x = x0 + g->lofs[2 * li];
         y = y0 + g->lofs[2 * li + 1];
     }
-    const float r1c = ldfp(R + 0x1c), r24 = ldfp(R + 0x24), r20 = ldfp(R + 0x20), r28 = ldfp(R + 0x28);
+    const float r1c = SPF(R + 0x1c), r24 = SPF(R + 0x24), r20 = SPF(R + 0x20), r28 = SPF(R + 0x28);
     if (sp_abs((x + r1c) - g->Ax) > r24 + g->Bx)
         return 0;
     if (sp_abs((y + r20) - g->Ay) > g->By + r28)
@@ -6279,14 +6287,14 @@ static inline int sp_visible_bd0(uint8_t *gm_, uint64_t R, const SpRegion *g)
 /* cec / ec8: the camera with margins e0/e4, then A/B */
 static inline int sp_near_cam(uint8_t *gm_, uint64_t R, const SpRegion *g)
 {
-    const float x0 = ldfp(R + 0x10), y0 = ldfp(R + 0x14);
+    const float x0 = SPF(R + 0x10), y0 = SPF(R + 0x14);
     const uint32_t li = L8(R + 0x2c);
     float x = x0, y = y0;
     if (li != 0xff) {
         x = x0 + g->lofs[2 * li];
         y = y0 + g->lofs[2 * li + 1];
     }
-    const float r1c = ldfp(R + 0x1c), r24 = ldfp(R + 0x24), r20 = ldfp(R + 0x20), r28 = ldfp(R + 0x28);
+    const float r1c = SPF(R + 0x1c), r24 = SPF(R + 0x24), r20 = SPF(R + 0x20), r28 = SPF(R + 0x28);
     if (sp_abs((x + r1c) - g->camx) > r24 + g->e0)
         return 0;
     if (sp_abs((y + r20) - g->camy) > g->e4 + r28)
@@ -6453,16 +6461,16 @@ static void sp_slot(Ctx *c, uint8_t *gm_, uint64_t R, uint64_t SPt, uint64_t SM,
         if (!par)
             goto kill;
         const uint64_t R2 = L64(par + 0x30);
-        float x = ldfp(R2 + 0x10), y = ldfp(R2 + 0x14);
+        float x = SPF(R2 + 0x10), y = SPF(R2 + 0x14);
         const uint32_t li = L8(R2 + 0x2c);
         if (li != 0xff) {
             x = x + g->lofs[2 * li];
             y = y + g->lofs[2 * li + 1];
         }
-        if (sp_abs((x + ldfp(R2 + 0x1c)) - g->Ax) > ldfp(R2 + 0x24) + g->Bx)
+        if (sp_abs((x + SPF(R2 + 0x1c)) - g->Ax) > SPF(R2 + 0x24) + g->Bx)
             goto kill;
         {
-            const float d = sp_abs((y + ldfp(R2 + 0x20)) - g->Ay), lim = g->By + ldfp(R2 + 0x28);
+            const float d = sp_abs((y + SPF(R2 + 0x20)) - g->Ay), lim = g->By + SPF(R2 + 0x28);
             if (d > lim)                 /* (b.le: NaN goes on) */
                 goto kill;
         }
