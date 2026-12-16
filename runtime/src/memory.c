@@ -666,6 +666,8 @@ static uint32_t gmalloc_(uint64_t size);
 uint32_t gmalloc(uint64_t size)
 {
     g_heap_ops++;
+    if (__builtin_expect(g_arec_tid_on, 0))
+        arec_raw_note();
     if (g_alstat < 0)
         g_alstat = getenv("MINA_ALLOCSTAT") != NULL;
     if (!g_alstat)
@@ -759,6 +761,8 @@ static void ok_ranges(void)
 void gfree(uint32_t a)
 {
     g_heap_ops++;
+    if (__builtin_expect(g_arec_tid_on, 0))
+        arec_raw_note();
     if (!a || not_heap(a, "free"))
         return;
     HcHdr *h = heapcheck_on() ? hc_hdr(a) : NULL;
@@ -849,6 +853,8 @@ uint32_t gcalloc(uint64_t n, uint64_t size)
 uint32_t grealloc(uint32_t a, uint64_t size)
 {
     g_heap_ops++;
+    if (__builtin_expect(g_arec_tid_on, 0))
+        arec_raw_note();
     if (!a)
         return gmalloc(size);
     if (!size) {
@@ -868,6 +874,8 @@ uint32_t grealloc(uint32_t a, uint64_t size)
 uint32_t gmemalign(uint64_t align, uint64_t size)
 {
     g_heap_ops++;
+    if (__builtin_expect(g_arec_tid_on, 0))
+        arec_raw_note();
     if (align < 16)
         align = 16;
     if (align == 16 && !heapcheck_on())

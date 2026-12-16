@@ -414,9 +414,12 @@ extern int g_sp_in;
 void spx_note(int k, uint64_t t0);
 uint64_t spx_now(void);
 static void imp_malloc_(Ctx *c);
+static int arec_hook(Ctx *c, int kind, uint32_t a, uint64_t n);
 static void imp_malloc(Ctx *c)
 {
     g_malloc_ra = __builtin_return_address(0);
+    if (arec_hook(c, AREC_MALLOC, 0, A0))
+        return;
     if (__builtin_expect(g_sp_in, 0)) {
         const uint64_t t = spx_now();
         imp_malloc_(c);
@@ -449,12 +452,26 @@ static void imp_malloc_(Ctx *c)
     log_big(c, "malloc", A0);
     RET(gmalloc(A0));
 }
-static void imp_calloc(Ctx *c) { g_malloc_ra = __builtin_return_address(0); log_big(c, "calloc", A0 * A1); RET(gcalloc(A0, A1)); }
-static void imp_realloc(Ctx *c) { g_malloc_ra = __builtin_return_address(0); log_big(c, "realloc", A1); RET(grealloc((uint32_t)A0, A1)); }
+static void imp_calloc(Ctx *c)
+{
+    g_malloc_ra = __builtin_return_address(0);
+    if (arec_hook(c, AREC_CALLOC, 0, A0 * A1))
+        return;
+    log_big(c, "calloc", A0 * A1); RET(gcalloc(A0, A1));
+}
+static void imp_realloc(Ctx *c)
+{
+    g_malloc_ra = __builtin_return_address(0);
+    if (arec_hook(c, AREC_REALLOC, (uint32_t)A0, A1))
+        return;
+    log_big(c, "realloc", A1); RET(grealloc((uint32_t)A0, A1));
+}
 static int pak_is_kept(uint32_t a);
 static void imp_free_(Ctx *c);
 static void imp_free(Ctx *c)
 {
+    if (arec_hook(c, AREC_FREE, (uint32_t)A0, 0))
+        return;
     if (__builtin_expect(g_sp_in, 0)) {
         const uint64_t t = spx_now();
         imp_free_(c);
@@ -472,6 +489,146 @@ static void imp_free_(Ctx *c)
     if (nlazy)
         lazy_freed((uint32_t)A0);
     gfree((uint32_t)A0);
+}
+
+/* ---- MINA_VERIFY_CORE (game.c): one call's heap traffic, recorded then replayed -----------------
+ * The guest's malloc, calloc, realloc, free and operator delete of one Ctx, while on:
+ *   AREC_REC (list 0 or 1): allocations made for real, each new block filled (0xa5; calloc 0, a
+ *     realloc's copy over it) so that bytes one run writes and the other does not show; realloc
+ *     is a new block, the copy and the old block's free; frees are put off (the blocks stay whole,
+ *     their bytes can be put back for the second run);
+ *   AREC_REPLAY: the calls of list 0 again in the same order (same kind, size and block) get the
+ *     same block back, filled again; frees do nothing. The first call that does not match is
+ *     counted and from it on the calls are made for real (AREC_REC into list 1).
+ * arec_end frees what was put off: list 0's frees only where the replay matched them (or, with
+ * free0, list 0's own allocations instead), list 1's all. A heap call of the same thread outside
+ * these hooks while one is on (arec_raw_note from memory.c) is counted in g_arec_raw. */
+enum { AREC_OFF, AREC_REC0, AREC_REC1, AREC_REPLAY };
+enum { AREC_MAX = 2048 };
+ArecEnt g_arec[2][AREC_MAX];
+int g_arec_n[2], g_arec_pos, g_arec_bad, g_arec_over;
+uint32_t g_arec_raw;
+static int arec_mode, arec_inner;
+static const Ctx *arec_ctx;
+int g_arec_tid_on;
+static uint64_t arec_tid_v;
+static uint64_t arec_tid(void)
+{
+#if defined(__vita__)
+    extern int sceKernelGetThreadId(void);
+    return (uint64_t)(uint32_t)sceKernelGetThreadId();
+#else
+    return (uint64_t)(uintptr_t)pthread_self();
+#endif
+}
+void arec_raw_note(void)
+{
+    if (g_arec_tid_on && !arec_inner && arec_tid() == arec_tid_v)
+        g_arec_raw++;
+}
+void arec_begin(const Ctx *c, int mode)
+{
+    if (mode == AREC_REC0) {
+        g_arec_n[0] = g_arec_n[1] = 0;
+        g_arec_pos = g_arec_bad = g_arec_over = 0;
+        g_arec_raw = 0;
+    }
+    arec_ctx = c;
+    arec_mode = mode;
+    arec_tid_v = arec_tid();
+    g_arec_tid_on = 1;
+}
+void arec_pause(void)
+{
+    arec_mode = AREC_OFF;
+    g_arec_tid_on = 0;
+}
+static ArecEnt *arec_new(int l, int kind, uint32_t a, uint64_t n)
+{
+    if (g_arec_n[l] >= AREC_MAX) {
+        g_arec_over++;
+        return NULL;
+    }
+    ArecEnt *e = &g_arec[l][g_arec_n[l]++];
+    *e = (ArecEnt){ (uint8_t)kind, 0, a, 0, n, 0 };
+    return e;
+}
+static uint32_t arec_fill(int kind, uint32_t b, uint32_t a, uint64_t n, uint64_t old)
+{
+    if (!b)
+        return b;
+    memset(G(b), kind == AREC_CALLOC ? 0 : 0xa5, (size_t)n);
+    if (kind == AREC_REALLOC && a)
+        memcpy(G(b), G(a), (size_t)(old < n ? old : n));
+    return b;
+}
+/* 1: handled (c->x[0] set for an allocation) */
+static int arec_hook(Ctx *c, int kind, uint32_t a, uint64_t n)
+{
+    if (__builtin_expect(!arec_mode, 1) || c != arec_ctx)
+        return 0;
+    if (arec_mode == AREC_REPLAY) {
+        ArecEnt *e = g_arec_pos < g_arec_n[0] ? &g_arec[0][g_arec_pos] : NULL;
+        if (e && e->kind == kind && e->n == n && (kind == AREC_MALLOC || kind == AREC_CALLOC || e->a == a)) {
+            g_arec_pos++;
+            e->matched = 1;
+            if (kind != AREC_FREE)
+                RET(arec_fill(kind, e->b, a, n, e->old));
+            return 1;
+        }
+        g_arec_bad++;
+        arec_mode = AREC_REC1;
+    }
+    const int l = arec_mode == AREC_REC0 ? 0 : 1;
+    ArecEnt *e = arec_new(l, kind, a, n);
+    arec_inner++;
+    if (kind == AREC_FREE) {
+        if (!e)
+            gfree(a); /* (no room to put it off: counted in g_arec_over, the check fails) */
+    } else {
+        const uint64_t old = kind == AREC_REALLOC && a ? gmalloc_usable(a) : 0;
+        const uint32_t b = arec_fill(kind, gmalloc(n ? n : 1), a, n, old);
+        if (e)
+            e->b = b, e->old = old;
+        else if (kind == AREC_REALLOC && a)
+            gfree(a);
+        RET(b);
+    }
+    arec_inner--;
+    return 1;
+}
+void arec_end(int free0)
+{
+    arec_mode = AREC_OFF;
+    g_arec_tid_on = 0;
+    arec_inner++;
+    for (int i = 0; i < g_arec_n[0]; i++) {
+        const ArecEnt *e = &g_arec[0][i];
+        const int frees = e->kind == AREC_FREE || (e->kind == AREC_REALLOC && e->a);
+        if (free0) {
+            if (e->kind != AREC_FREE && e->b) {
+                int gone = 0;   /* freed by list 0 itself (put off: not freed yet) */
+                for (int j = i + 1; j < g_arec_n[0] && !gone; j++)
+                    gone = g_arec[0][j].a == e->b && (g_arec[0][j].kind == AREC_FREE || g_arec[0][j].kind == AREC_REALLOC);
+                if (!gone)
+                    gfree(e->b);
+            }
+            if (frees && e->a) {    /* blocks made in this call and freed in it: not the game's run's */
+                int mine = 0;
+                for (int j = 0; j < i && !mine; j++)
+                    mine = g_arec[0][j].kind != AREC_FREE && g_arec[0][j].b == e->a;
+                if (mine)
+                    gfree(e->a);
+            }
+        } else if (frees && e->matched && e->a)
+            gfree(e->a);
+    }
+    for (int i = 0; i < g_arec_n[1]; i++) {
+        const ArecEnt *e = &g_arec[1][i];
+        if ((e->kind == AREC_FREE || e->kind == AREC_REALLOC) && e->a)
+            gfree(e->a);
+    }
+    arec_inner--;
 }
 
 /* ---- errno ------------------------------------------------------------------ */
@@ -1689,6 +1846,8 @@ static void imp_pure_virtual(Ctx *c) { (void)c; rt_fatal("pure virtual call"); }
 static void imp_unwind_resume(Ctx *c) { (void)c; rt_fatal("_Unwind_Resume (C++ exception)"); }
 static void imp_operator_delete(Ctx *c)
 {
+    if (arec_hook(c, AREC_FREE, (uint32_t)A0, 0))
+        return;
     if (__builtin_expect(g_sp_in, 0)) {
         const uint64_t t = spx_now();
         gfree((uint32_t)A0);
