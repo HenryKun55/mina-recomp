@@ -4678,9 +4678,18 @@ static __attribute__((noinline)) int frame_steps(uint8_t *gm_, const uint64_t O,
     }
     return changed;
 }
+#ifdef MINA_PROBE
+int pr_live(void);
+void pr_seg(int k, const char *name, uint64_t d);
+static int uf_p = -1;
+#endif
 static void update_frame(Ctx *c)
 {
     CALLS(2);
+#ifdef MINA_PROBE
+    if (uf_p < 0)
+        uf_p = pr_live();
+#endif
     GM_BEGIN;
     const uint64_t O = c->x[0];
     float dt = c->v[0].f[0];
@@ -4720,8 +4729,20 @@ static void update_frame(Ctx *c)
     }
     if (changed && (uint32_t)c->x[1] & 0xff) {
         c->x[0] = O;
+#ifdef MINA_PROBE
+        if (uf_p > 0) {
+            const uint64_t i0 = v3k_icount();
+            f_d3d2c(c);
+            pr_seg(60, "UpdateFrame: its UpdateRenderFrame (a new frame)", v3k_icount() - i0 - 18);
+            return;
+        }
+#endif
         f_d3d2c(c);
     }
+#ifdef MINA_PROBE
+    if (uf_p > 0 && changed)
+        pr_seg(61, "UpdateFrame: frame changed, no render (w1 0)", 0);
+#endif
 }
 void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
 {
@@ -5729,6 +5750,8 @@ static inline int ptr_ok_heap_first(uint32_t a)
     return a - g_ok_lo[1] < g_ok_len[1] || a - g_ok_lo[0] < g_ok_len[0];
 }
 static void urf_body(Ctx *c);
+/* the last urf_body call that ended with its frame shown: the component and the frame */
+static uint32_t urf_shown_o, urf_shown_f;
 extern int g_ts_on;
 extern uint64_t g_ts[32];
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
@@ -5788,6 +5811,8 @@ static void urf_body(Ctx *c)
         const uint32_t F = frames + 0x58u * f;
         if (rt_ld32(GP(F + 0x40)) & 4) {
             if (rt_ld32(GP(O + 0x48)) == F && rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10))) {
+                urf_shown_o = O;
+                urf_shown_f = F;
                 static int urf_verify = -1;
                 if (__builtin_expect(urf_verify != 0, 0)) {
                     if (urf_verify < 0)
@@ -5802,6 +5827,8 @@ static void urf_body(Ctx *c)
             /* a new frame: natively too (runtime/src/anim.c) */
             if (anim_render_change(c, O, f)) {
                 CALLS(23);
+                urf_shown_o = O;
+                urf_shown_f = F;
                 return;
             }
         }
@@ -6251,6 +6278,62 @@ static inline void gameanim_xform(Ctx *c, uint8_t *gm_, uint64_t O)
     }
     rt_st32(GP(O + 0x1e4), f & ~0x20u);
 }
+/* GameAnim::Update's UpdateRenderFrame right after UpdateFrame's own (a new frame, ~2 in 3 calls in
+ * the climb): when that call ended with the frame shown (urf_shown_*: the same frame and texture,
+ * or a new one set up) and nothing ran since, the game's second call reads the same memory, finds
+ * the same frame (the indices and the anim's tables unchanged) and returns at its first test
+ * (frame +0x48 and texture +0x110 as shown, set up flag): it writes nothing. Those three tests
+ * here, from the frame found. Not with the tower's traces or MINA_VERIFY_URF.
+ * MINA_VERIFY_URF2=1: the game's way (the native's full call) every time, checked that it found
+ * the same frame and returned there. MINA_NO_NATIVES=RenderAgain. */
+static int ga_render_again(Ctx *c, uint8_t *gm_, uint32_t O)
+{
+    static int off = -1, verify = 0;
+    if (__builtin_expect(off < 0, 0)) {
+        off = rt_native_off("RenderAgain") || anim_verify_urf();
+        verify = getenv("MINA_VERIFY_URF2") != NULL;
+    }
+    if (urf_shown_o != O || off || g_tw_stub | g_tw_rec || g_tw_trace_on)
+        return 0;
+    const uint32_t F = urf_shown_f;
+    const int same = (rt_ld32(GP(F + 0x40)) & 4) && rt_ld32(GP(O + 0x48)) == F &&
+                     rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10));
+    if (verify) {
+        static uint32_t checked, bad;
+        urf_shown_o = 0;
+        const uint32_t c4 = g_calls[4];
+        c->x[0] = O;
+        nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(c);
+        const int ok = !same || (urf_shown_o == O && urf_shown_f == F && g_calls[4] == c4 + 1);
+        checked += same;
+        if (!ok && bad++ < 10)
+            rt_log("[verify] GameAnim's second UpdateRenderFrame: component %#x, frame %#x: the game's call did not return at its first test\n", O, F);
+        if (same && (checked & 0xffff) == 0)
+            rt_log("[verify] GameAnim's second UpdateRenderFrame: %u skips checked, %u differ\n", checked, bad);
+        return 1;
+    }
+    if (!same)
+        return 0;
+    CALLS(3);
+    CALLS(4);
+    c->x[0] = O;
+    return 1;
+}
+#ifdef MINA_PROBE
+/* MINA_PROBE=1: GameAnim::Update's parts in guest instructions (pr_seg; a counter read's 18 off) */
+int pr_live(void);
+void pr_seg(int k, const char *name, uint64_t d);
+static int ga_p = -1;
+#define GA_T(v) const uint64_t v = ga_p > 0 ? v3k_icount() : 0
+#define GA_S(k, name, a, b)                                                                       \
+    do {                                                                                          \
+        if (ga_p > 0)                                                                             \
+            pr_seg(k, name, (b) - (a) - 18);                                                      \
+    } while (0)
+#else
+#define GA_T(v)
+#define GA_S(k, name, a, b)
+#endif
 void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
     if (gameanim_uq_off < 0)
@@ -6259,32 +6342,83 @@ void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
         f_9a7af0_orig(c);
         return;
     }
+#ifdef MINA_PROBE
+    if (ga_p < 0)
+        ga_p = pr_live();
+#endif
+    GA_T(t0);
     GM_BEGIN;
     const uint64_t O = c->x[0];
     const float dt = ldfp(c->x[1] + 8) * ldfp(lp(O + 0x10) + 0x68);
     nat__ZN8GameAnim12UpdateFacingEv(c);
+    GA_T(t1);
+    GA_S(51, "GameAnim::Update: dt and UpdateFacing", t0, t1);
     if ((int32_t)rt_ld32(GP(O + 0x17c)) < 0) {
         rt_st32(GP(O + 0x124), 0);
+        GA_T(t2);
+        GA_S(52, "GameAnim::Update: no animation (+0x17c < 0)", t1, t2);
     } else {
+        urf_shown_o = 0;
         if (!*(uint8_t *)GP(O + 0x1c9)) {
             c->x[0] = O;
             c->x[1] = 1;
             c->v[0] = vset_f32(dt);
             nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(c);
         }
+        GA_T(t2);
         c->x[0] = O;
-        nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(c);
+#ifdef MINA_PROBE
+        /* MINA_GA_AB=1: every other call without the skip (55 below: 62), the same run */
+        static int ga_ab = -1;
+        static uint32_t ga_n;
+        if (ga_ab < 0)
+            ga_ab = getenv("MINA_GA_AB") != NULL;
+        const int plain = ga_ab && (ga_n++ & 1);
+        if (plain || !ga_render_again(c, gm_, (uint32_t)O))
+#else
+        if (!ga_render_again(c, gm_, (uint32_t)O))
+#endif
+            nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(c);
+        GA_T(t3);
         if (*(uint8_t *)GP(O + 0x1c9)) {
             c->x[0] = O;
             c->x[1] = 0;
             c->v[0] = vset_f32(dt);
             nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(c);
         }
+        GA_T(t4);
+        GA_S(53, "GameAnim::Update: UpdateFrame", t1, t2);
+#ifdef MINA_PROBE
+        if (plain)
+            GA_S(62, "GameAnim::Update: UpdateRenderFrame (no skip, A/B)", t2, t3);
+        else
+#endif
+            GA_S(54, "GameAnim::Update: UpdateRenderFrame", t2, t3);
+        GA_S(55, "GameAnim::Update: UpdateFrame after (+0x1c9)", t3, t4);
     }
-    if (rt_ld64(GP(O + 0x3d8)) || (rt_ld32(GP(O + 0x1e4)) & (1u << 26)))
+    GA_T(t5);
+    if (rt_ld64(GP(O + 0x3d8)) || (rt_ld32(GP(O + 0x1e4)) & (1u << 26))) {
+        GA_T(t6);
+        GA_S(56, "GameAnim::Update: no transform (+0x3d8 or bit 26)", t5, t6);
+        GA_S(59, "GameAnim::Update (all)", t0, t6);
         return;
+    }
+#ifdef MINA_PROBE
+    const int called = (rt_ld32(GP(O + 0x1e4)) & 0x20) ||
+                       ((rt_ld32(GP(O + 0x1e4)) & 0x10) && rt_ld32(GP(O + 0x1dc)) == 4);
+#endif
     gameanim_xform(c, gm_, O);
+#ifdef MINA_PROBE
+    GA_T(t7);
+    if (called)
+        GA_S(57, "GameAnim::Update: the transform (vtable +0x80)", t5, t7);
+    else
+        GA_S(58, "GameAnim::Update: the transform flags only", t5, t7);
+    GA_S(59, "GameAnim::Update (all)", t0, t7);
+#endif
 }
+#undef GA_T
+#undef GA_S
 void nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(Ctx *c)
 {
     if (gameanim_uq_off < 0)
@@ -6297,6 +6431,255 @@ void nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(Ctx *c)
         return;
     }
     gameanim_xform(c, gm_, O);
+}
+
+/* ---- StateMachine::Update(float) ----------------------------------------------------------------
+ * ~400 calls a fixed update in the climb. T: +8 the implementor (vtable +0 InitState, +8 UpdateState,
+ * +0x10 ExitState), +0x10 "entering" byte, +0x14 state, +0x18 previous, +0x1c next, +0x20 "next set"
+ * byte, +0x24 time in state, +0x28 the previous time, +0x2c dt, +0x30 updates in state. The game's
+ * code, its branches and stores in its order: the transitions (exit, then init, until the state
+ * stays), the times, UpdateState, the transitions again. MINA_NO_NATIVES=StateMachine.
+ * MINA_VERIFY_SM=1: each call, from a copy of T (with its entering / next-set bytes and the -1 time
+ * in all 8 combinations, the implementor's calls made to the game's empty StateMachineImplementor
+ * functions or none), this one and the game's code, the copies compared; then this one for real. */
+void f_ad90ec_orig(Ctx *c);
+#ifdef MINA_PROBE
+void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));
+static int sm_prof = -1;
+static uint64_t sm_target;
+static void sm_vcall(Ctx *c) { rt_call(c, sm_target); }
+#define SM_CALL(slot)                                                                         \
+    do {                                                                                      \
+        static const GuestFunc *ic_;                                                          \
+        c->x[0] = impl;                                                                       \
+        if (sm_prof > 0) {                                                                    \
+            sm_target = rt_ld64(GP(lp(impl) + (slot)));                                       \
+            pr_probe(c, 49, "StateMachine: the implementor's calls", sm_vcall);               \
+        } else                                                                                \
+            RT_CALL_IC(c, rt_ld64(GP(lp(impl) + (slot))), ic_);                               \
+    } while (0)
+#else
+#define SM_CALL(slot)                                                                         \
+    do {                                                                                      \
+        static const GuestFunc *ic_;                                                          \
+        c->x[0] = impl;                                                                       \
+        RT_CALL_IC(c, rt_ld64(GP(lp(impl) + (slot))), ic_);                                   \
+    } while (0)
+#endif
+/* the next state taken: +0x14 <- +0x1c, +0x18 <- the old +0x14, the times (+0x24, +0x28) from the
+ * game's constant pair, the update count and the next-set byte cleared */
+static inline void sm_take(uint8_t *gm_, uint64_t T, uint64_t K)
+{
+    const uint32_t nx = rt_ld32(GP(T + 0x1c)), cur = rt_ld32(GP(T + 0x14));
+    rt_st32(GP(T + 0x14), nx);
+    rt_st32(GP(T + 0x18), cur);
+    rt_st64(GP(T + 0x24), K);
+    rt_st32(GP(T + 0x30), 0);
+    *(uint8_t *)GP(T + 0x20) = 0;
+}
+/* the game's transition loop: entering set: init; else exit then init; a next state set by either
+ * taken; again until the state is the one of the round before (s) */
+static __attribute__((noinline)) void sm_loop(Ctx *c, uint8_t *gm_, uint64_t T, uint32_t s, uint64_t K)
+{
+    for (;;) {
+        uint64_t impl;
+        if (!*(uint8_t *)GP(T + 0x10)) {
+            impl = lp(T + 8);
+            if (!impl) {
+                *(uint8_t *)GP(T + 0x10) = 0;
+                goto next;
+            }
+            SM_CALL(0x10);
+            if (*(uint8_t *)GP(T + 0x20))
+                sm_take(gm_, T, K);
+        }
+        impl = lp(T + 8);
+        *(uint8_t *)GP(T + 0x10) = 0;
+        if (impl) {
+            SM_CALL(0);
+            if (*(uint8_t *)GP(T + 0x20))
+                sm_take(gm_, T, K);
+        }
+    next: {
+        const uint32_t now = rt_ld32(GP(T + 0x14));
+        if (now == s)
+            return;
+        s = now;
+    }
+    }
+}
+static void sm_update(Ctx *c)
+{
+    GM_BEGIN;
+    const uint64_t T = c->x[0];
+    const float dt = c->v[0].f[0];
+    const uint64_t K = rt_ld64(G(0x1d4e2f8));     /* (the game's constant at 0x100d4e2f8) */
+    stfp(T + 0x2c, dt);
+    if (!*(uint8_t *)GP(T + 0x10)) {
+        /* TransitionNextStateNow */
+        if (*(uint8_t *)GP(T + 0x20)) {
+            const uint32_t s = rt_ld32(GP(T + 0x1c));
+            sm_take(gm_, T, K);
+            sm_loop(c, gm_, T, s, K);
+            stfp(T + 0x28, ldfp(T + 0x24));
+        }
+    } else {
+        rt_st32(GP(T + 0x18), 0xffffffffu);
+        if (*(uint8_t *)GP(T + 0x20)) {
+            const uint32_t s = rt_ld32(GP(T + 0x1c));
+            sm_take(gm_, T, K);
+            sm_loop(c, gm_, T, s, K);
+        } else if (ldfp(T + 0x28) == -1.0f) {
+            sm_loop(c, gm_, T, rt_ld32(GP(T + 0x14)), K);
+        }
+        *(uint8_t *)GP(T + 0x10) = 0;
+    }
+    const float was = ldfp(T + 0x24);
+    stfp(T + 0x28, was);
+    stfp(T + 0x24, was + dt);
+    rt_st32(GP(T + 0x30), rt_ld32(GP(T + 0x30)) + 1);
+    const uint64_t impl = lp(T + 8);
+    if (impl)
+        SM_CALL(8);
+    if (*(uint8_t *)GP(T + 0x20)) {
+        const uint32_t s = rt_ld32(GP(T + 0x1c));
+        sm_take(gm_, T, K);
+        sm_loop(c, gm_, T, s, K);
+    } else if (ldfp(T + 0x28) == -1.0f) {
+        sm_loop(c, gm_, T, rt_ld32(GP(T + 0x14)), K);
+    }
+}
+#undef SM_CALL
+static void sm_verify(Ctx *c)
+{
+    static uint32_t scr, checked, bad;
+    if (!scr) {
+        scr = gmalloc(0x200);
+        /* the implementor at scr + 0x100, its vtable at + 0x140: the game's empty functions */
+        rt_st64(G(scr + 0x100), scr + 0x140);
+        rt_st64(G(scr + 0x140), 0x012769c8u);     /* StateMachineImplementor::InitState */
+        rt_st64(G(scr + 0x148), 0x012769ccu);     /* StateMachineImplementor::UpdateState */
+        rt_st64(G(scr + 0x150), 0x011f17e8u);     /* StateMachineImplementor::ExitState */
+    }
+    const uint64_t T = c->x[0];
+    uint8_t t0[0x38], a[0x38];
+    memcpy(t0, G(T), sizeof t0);
+    for (int k = 0; k < 16; k++) {
+        uint8_t s[0x38];
+        memcpy(s, t0, sizeof s);
+        if (k & 1)
+            s[0x10] ^= 1;
+        if (k & 2)
+            s[0x20] ^= 1;
+        if (k & 4) {
+            const float m1 = -1.0f;
+            memcpy(s + 0x28, &m1, 4);
+        }
+        const uint64_t impl = (k & 8) ? 0 : scr + 0x100;
+        memcpy(s + 8, &impl, 8);
+        Ctx run = *c;
+        memcpy(G(scr), s, sizeof s);
+        run.x[0] = scr;
+        sm_update(&run);
+        memcpy(a, G(scr), sizeof a);
+        memcpy(G(scr), s, sizeof s);
+        run = *c;
+        run.x[0] = scr;
+        f_ad90ec_orig(&run);
+        if (memcmp(a, G(scr), sizeof a) != 0 && bad++ < 10) {
+            int i = 0;
+            while (a[i] == ((uint8_t *)G(scr))[i])
+                i++;
+            rt_log("[verify] StateMachine::Update differs at %#x (case %d)\n", i, k);
+        }
+        checked++;
+    }
+    if ((checked & 0x3fff) == 0)
+        rt_log("[verify] StateMachine::Update: %u cases checked, %u differ\n", checked, bad);
+    sm_update(c);
+}
+#ifdef MINA_PROBE
+/* MINA_SM_IC=1 (probe builds, Vita3K-icount): each call, from a copy of T with the implementor's
+ * calls made to the game's empty functions, this one and the game's code counted (same state,
+ * same run: the dispatcher's own cost), the copies compared; then the call as usual */
+static void sm_ic(Ctx *c)
+{
+    static uint32_t scr, n, bad;
+    static uint64_t mine, game;
+    if (!scr) {
+        scr = gmalloc(0x200);
+        rt_st64(G(scr + 0x100), scr + 0x140);
+        rt_st64(G(scr + 0x140), 0x012769c8u);
+        rt_st64(G(scr + 0x148), 0x012769ccu);
+        rt_st64(G(scr + 0x150), 0x011f17e8u);
+    }
+    uint8_t s[0x38], a[0x38];
+    memcpy(s, G(c->x[0]), sizeof s);
+    if (rt_ld64(G(c->x[0] + 8))) {
+        const uint64_t impl = scr + 0x100;
+        memcpy(s + 8, &impl, 8);
+    }
+    const int sp0 = sm_prof;
+    sm_prof = 0;
+    Ctx run = *c;
+    memcpy(G(scr), s, sizeof s);
+    run.x[0] = scr;
+    uint64_t i0 = v3k_icount();
+    sm_update(&run);
+    mine += v3k_icount() - i0 - 18;
+    memcpy(a, G(scr), sizeof a);
+    memcpy(G(scr), s, sizeof s);
+    run = *c;
+    run.x[0] = scr;
+    i0 = v3k_icount();
+    f_ad90ec_orig(&run);
+    game += v3k_icount() - i0 - 18;
+    sm_prof = sp0;
+    if (memcmp(a, G(scr), sizeof a))
+        bad++;
+    if (++n % 20000 == 0)
+        rt_log("[sm_ic] StateMachine::Update on the same state, the implementor's calls empty: %u calls, this one %.1f, the game's %.1f instructions a call; %u differ\n",
+               n, (double)mine / n, (double)game / n, bad);
+}
+#endif
+void nat__ZN12StateMachine6UpdateEf(Ctx *c)
+{
+    static int off = -1, verify = -1;
+    if (off < 0) {
+        off = rt_native_off("StateMachine");
+        verify = getenv("MINA_VERIFY_SM") != NULL;
+    }
+    if (off) {
+        f_ad90ec_orig(c);
+        return;
+    }
+    if (verify) {
+        sm_verify(c);
+        return;
+    }
+#ifdef MINA_PROBE
+    /* MINA_PROBE=1: this one's own instructions (its implementor's calls apart, 49);
+     * MINA_SM_AB=1 also every other call the game's code (50), both inclusive, in the same run */
+    if (sm_prof < 0)
+        sm_prof = getenv("MINA_PROBE") && v3k_icount_on();
+    if (sm_prof > 0) {
+        static int ic = -1;
+        if (ic < 0)
+            ic = getenv("MINA_SM_IC") != NULL;
+        if (ic)
+            sm_ic(c);
+        static int ab = -1;
+        static uint32_t n;
+        if (ab < 0)
+            ab = getenv("MINA_SM_AB") != NULL;
+        if (ab && (n++ & 1))
+            pr_probe(c, 50, "StateMachine::Update (the game's)", f_ad90ec_orig);
+        else
+            pr_probe(c, 10, "StateMachine::Update", sm_update);
+        return;
+    }
+#endif
+    sm_update(c);
 }
 
 /* ---- CombatCore::Update (ycUpdateQueueContext), ~240 a world update: the timers (+0x268..0x288
@@ -14176,6 +14559,23 @@ void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *))
 {
     pr_run(c, k, name, fn);
 }
+int pr_live(void)
+{
+    if (pr_on < 0) {
+        pr_on = getenv("MINA_PROBE") && v3k_icount_on();
+        pr_fixed0 = g_fixed_mono;
+    }
+    return pr_on;
+}
+/* a part of a native counted as a probe of its own (not nested: the probes' own counts unchanged) */
+void pr_seg(int k, const char *name, uint64_t d)
+{
+    Probe *p = &pr_t[k];
+    p->name = name;
+    p->n++;
+    p->ins += d;
+    p->own += d;
+}
 #define PROBE(k, sym, addr, name)                                  \
     void f_##addr##_orig(Ctx *c);                                  \
     void nat_##sym(Ctx *c) { pr_run(c, k, name, f_##addr##_orig); }
@@ -14189,7 +14589,6 @@ PROBE(6, _ZN13GameComponent12UpdateFacingEv, 9aca34, "GameComponent::UpdateFacin
 PROBE(7, _ZN16FurryWalkerEnemy11UpdateStateEv, 506250, "FurryWalkerEnemy::UpdateState")
 PROBE(8, _ZN13MandrakeEnemy11UpdateStateEv, 8b4940, "MandrakeEnemy::UpdateState")
 PROBE(9, _ZN19CombatTargetTracker16IsTargetInGroundEf, 7dfbec, "CombatTargetTracker::IsTargetInGround")
-PROBE(10, _ZN12StateMachine6UpdateEf, ad90ec, "StateMachine::Update")
 PROBE(11, _ZN19CombatTargetTracker18IsTargetDetectableEv, 7dd84c, "CombatTargetTracker::IsTargetDetectable")
 PROBE(12, _ZN19CombatTargetTracker19GetDistanceToTargetEbRK6ycVec3, 7dda4c, "CombatTargetTracker::GetDistanceToTarget")
 PROBE(13, _ZN11PhysicsUtil11IsWallSweepEP16PhysicsComponenty6ycVec3S2_PS2_PfbP6ycAABBP20PhysicsQueryListener, 979c10, "PhysicsUtil::IsWallSweep")
