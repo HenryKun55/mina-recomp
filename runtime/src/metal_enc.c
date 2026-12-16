@@ -2120,7 +2120,7 @@ static BPlan *batch_plan(MPipeline *p, MPipeline *bp)
 /* The words of every constant buffer but vcb1 the shaders read, as
  * apply_uniforms sent them: into out (0: one read was not sent, so the draw
  * would read an older value), or compared with B.ub (cmp) */
-static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int cmp)
+static inline __attribute__((always_inline)) uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int cmp)
 {
     const BPlan *pl = batch_plan(p, bp);
     if (!pl->ok)
@@ -2138,9 +2138,14 @@ static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int
                 return 0;
             if (cmp) {
                 const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
-                for (uint32_t k = 0; k < len; k += 4)
-                    if (rt_ld32(x + k) != rt_ld32(y + k))
+                if (len >= 16) {             /* (equal or not: memcmp's 16 bytes a step) */
+                    if (memcmp(x, y, len))
                         return 0;
+                } else {
+                    for (uint32_t k = 0; k < len; k += 4)
+                        if (rt_ld32(x + k) != rt_ld32(y + k))
+                            return 0;
+                }
             } else
                 memcpy(out + n, d + pl->run[r].off, len);
             n += len;
@@ -2148,7 +2153,55 @@ static uint32_t batch_ub(REnc *e, MPipeline *p, MPipeline *bp, uint8_t *out, int
     }
     return n ? n : 1;
 }
-static int batch_ub_same(REnc *e, MPipeline *p) { return batch_ub(e, p, B.bp, NULL, 1) != 0; }
+/* MINA_UB_AB=1: by turns of 32 presented frames, the comparison as before (word by word, and
+ * done twice when a draw does not join: batch_ub_cmp_old) */
+static int g_ub_ab;
+static __attribute__((noinline)) uint32_t batch_ub_cmp_old(REnc *e, MPipeline *p, MPipeline *bp)
+{
+    const BPlan *pl = batch_plan(p, bp);
+    if (!pl->ok)
+        return 0;
+    uint32_t n = 0;
+    for (int b = 0; b < pl->nbuf; b++) {
+        const int st = pl->buf[b].st, i = pl->buf[b].idx;
+        uint32_t avail;
+        const uint8_t *d = binding_data(st ? &e->fb[i] : &e->vb[i], &avail);
+        if (!d || avail < pl->buf[b].need)
+            return 0;
+        for (int r = pl->buf[b].run0; r < pl->buf[b].run0 + pl->buf[b].nrun; r++) {
+            const uint32_t len = 4u * pl->run[r].words;
+            if (n + len > BATCH_UB)
+                return 0;
+            const uint8_t *x = B.ub + n, *y = d + pl->run[r].off;
+            for (uint32_t k = 0; k < len; k += 4)
+                if (rt_ld32(x + k) != rt_ld32(y + k))
+                    return 0;
+            n += len;
+        }
+    }
+    return n ? n : 1;
+}
+static int ub_turn_old(void)
+{
+    extern int g_present_frames;
+    return g_ub_ab && ((g_present_frames >> 5) & 1);
+}
+/* MINA_VERIFY_UB=1: every comparison made both ways, the answers compared */
+static int g_verify_ub;
+static __attribute__((noinline)) int batch_ub_same(REnc *e, MPipeline *p)
+{
+    if (__builtin_expect(ub_turn_old(), 0))
+        return batch_ub_cmp_old(e, p, B.bp) != 0;
+    const uint32_t r = batch_ub(e, p, B.bp, NULL, 1);
+    if (__builtin_expect(g_verify_ub, 0)) {
+        static uint32_t n, bad;
+        if (batch_ub_cmp_old(e, p, B.bp) != r)
+            bad++;
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] batch ub compare: %u checked, %u differ\n", n, bad);
+    }
+    return r != 0;
+}
 
 /* every attribute from one buffer, per vertex, float formats */
 static int batch_layout(MPipeline *p, uint32_t *vbi)
@@ -2283,8 +2336,11 @@ void metal_batch_forget(MPipeline *bp)
  * nothing to draw); otherwise what is held is drawn and the caller draws it */
 static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
 {
-    if (batch_on < 0)
+    if (batch_on < 0) {
         batch_on = getenv("MINA_NO_BATCH") == NULL;
+        g_ub_ab = getenv("MINA_UB_AB") != NULL;
+        g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
+    }
     if (!batch_on || g_framelog || !e->pipeline
 #if defined(__vita__)
         || (e->standin && standin_mode() == 2)
@@ -2315,11 +2371,12 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
             if (!same)
                 key_why(&k, &B.key);
         }
-        if (same && batch_ub_same(e, p) && batch_append(e, idx, count, type)) {
+        const int ub_same = same && batch_ub_same(e, p);     /* (once: it compares, it writes nothing) */
+        if (ub_same && batch_append(e, idx, count, type)) {
             B.n++;
             return 1;
         }
-        g_batch_why[same ? (batch_ub_same(e, p) ? 2 : 1) : 0]++;
+        g_batch_why[same ? ((ub_turn_old() ? batch_ub_same(e, p) : ub_same) ? 2 : 1) : 0]++;
     } else if (B.n) {
         g_batch_why[!idx ? 3 : B.key.e != e ? 4 : 5]++;
     }
