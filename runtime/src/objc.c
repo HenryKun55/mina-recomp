@@ -5,6 +5,8 @@
 #include <string.h>
 #include <time.h>
 
+extern int g_ref_slow;   /* (the reference count's debug and a/b parts: retain_body) */
+
 /* ---- small hash map: uint32 key -> pointer -------------------------------- */
 
 typedef struct Map {
@@ -272,6 +274,7 @@ static void collect_selectors(void)
 
 void objc_init(void)
 {
+    g_ref_slow = (getenv("MINA_REFHIST") ? 1 : 0) | (getenv("MINA_REF_AB") ? 4 : 0);
     for (Class *const *p = g_classes_foundation; *p; p++)
         objc_register(*p);
     for (Class *const *p = g_classes_metal; *p; p++)
@@ -898,6 +901,8 @@ void objc_refsites_report(void)
             refsites_k = (Class *)1;         /* (refsite is called while refsites_k is set) */
         } else if (refsites_cls)
             refsites_k = objc_class_named(refsites_cls);
+        if (refsites_k)
+            __atomic_or_fetch(&g_ref_slow, 2, __ATOMIC_RELAXED);
     }
     if (!refsites_k)
         return;
@@ -906,16 +911,46 @@ void objc_refsites_report(void)
         rt_log("[refsites] %s at %p: +%d -%d (frame %d)\n", refsites_cls, (void *)refsites[i].ra, refsites[i].plus,
                refsites[i].minus, g_present_frames);
 }
+/* ---- the reference count's own cost (retain and release, ~1500 a frame) ----
+ * The count's atomics: as the Objective-C runtime the game was written for keeps it (objc4's
+ * rootRetain: a plain exclusive add; rootRelease: a release store, an acquire fence before
+ * dealloc), the usual pattern: a retain is a relaxed add (whoever retains holds a reference
+ * already: nothing to order), a release a release subtract, and the one that reaches 0 takes an
+ * acquire fence before freeing (every write made to the object by any thread before its release
+ * is seen by the dealloc). Nothing else orders other data by the count: the decisions made on its
+ * value (frame_end's hold, the weak table's refs > 0 under weak_lock) read one location, whose
+ * order of changes is the same for every memory order; the hold flag frame_end writes before its
+ * release reaches whoever frees after it through that release.
+ * The rel[] ring (each object's last 12 retains and releases by host code, for the report of an
+ * object used after it was freed, objc_freed_releases) only with MINA_REFHIST=1.
+ * MINA_REF_AB=1: by turns of 32 presented frames, odd turns as before (seq_cst both ways, the
+ * ring always); g_ref_slow: bit 1 the ring, 2 refsites, 4 the a/b */
+int g_ref_slow;
+static int ref_old_turn(void)
+{
+    extern int g_present_frames;
+    return (g_ref_slow & 4) && ((g_present_frames >> 5) & 1);
+}
+/* the debug parts of a retain (plus 1) or release (0); 1: this one runs as before (MINA_REF_AB) */
+static __attribute__((noinline)) int ref_slow(Obj *o, uintptr_t ra, int plus)
+{
+    const int old = ref_old_turn();
+    if ((g_ref_slow & 1) || old)
+        o->rel[o->nrel++ % 12] = plus ? ra | 1 : ra & ~(uintptr_t)1;
+    if (refsites_k)
+        refsite(o, ra, plus);
+    return old;
+}
 static inline __attribute__((always_inline)) uint64_t retain_body(uint64_t a)
 {
     Obj *o = obj_tagged(a);              /* (a host object: the common case, inline) */
     if (!o)
         o = objc_obj(a);
     if (o) {
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST);
-        o->rel[o->nrel++ % 12] = (uintptr_t)__builtin_return_address(0) | 1;
-        if (refsites_k)
-            refsite(o, (uintptr_t)__builtin_return_address(0), 1);
+        if (__builtin_expect(g_ref_slow != 0, 0) && ref_slow(o, (uintptr_t)__builtin_return_address(0), 1))
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST);
+        else
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
         if (o->traced)
             objc_trace_ref(o, "retain");
     }
@@ -1054,12 +1089,14 @@ static inline __attribute__((always_inline)) void release_body(uint64_t a)
         o = objc_obj(a);
     if (!o)
         return;
-    o->rel[o->nrel++ % 12] = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1;
-    if (refsites_k)
-        refsite(o, (uintptr_t)__builtin_return_address(0), 0);
+    int zero;
     if (o->traced)
         objc_trace_ref(o, "release");
-    if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_SEQ_CST) == 0) {
+    if (__builtin_expect(g_ref_slow != 0, 0) && ref_slow(o, (uintptr_t)__builtin_return_address(0), 0))
+        zero = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_SEQ_CST) == 0;
+    else if ((zero = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_RELEASE) == 0))
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (zero) {
         if (__builtin_expect(g_objc_zero_hook != NULL, 0))
             g_objc_zero_hook(a);
         if (o->cls->gpu_lifetime && gpu_hold(o))
