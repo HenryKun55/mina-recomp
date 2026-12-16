@@ -2064,7 +2064,7 @@ static inline void hold_release(uint64_t o)
 }
 static int g_no_borrow;              /* MINA_NO_BORROW=1: the batch retains what it holds */
 static int g_verify_borrow;          /* MINA_VERIFY_BORROW=1: no borrowed object at its last reference */
-static uint32_t borrow_bad, borrow_checked, borrow_deferred;
+static uint32_t borrow_bad, borrow_checked, borrow_deferred, borrow_last;
 static int g_borrow_nodefer;         /* MINA_VERIFY_BORROW=2: no release deferred (the check's own test: it must see some) */
 static int batch_held(uint64_t o)
 {
@@ -2085,6 +2085,11 @@ static void enc_drop(REnc *e, uint64_t o)
     if (__builtin_expect(g_verify_borrow, 0) && !pthread_equal(pthread_self(), borrow_thread) && borrow_bad++ < 10)
         rt_log("[verify] batch borrow: an encoder's reference let go of on another thread than the batch's\n");
     if (B.n && B.borrowed && B.key.e == e && batch_held(o) && (++borrow_deferred, !g_borrow_nodefer)) {
+        if (__builtin_expect(g_verify_borrow, 0)) {
+            Obj *ob = objc_obj(o);
+            if (ob && ob->refs == 1)
+                borrow_last++;            /* (the encoder's was its last: without the batch, freed now) */
+        }
         if (B.ndef < 64) {
             B.def[B.ndef++] = o;
             return;
@@ -2092,6 +2097,56 @@ static void enc_drop(REnc *e, uint64_t o)
         batch_flush();
     }
     objc_release_obj(o);
+}
+/* MINA_VERIFY_BORROW, at a flush: every object held alive (its references reached 0 nowhere:
+ * borrow_zero) */
+static void borrow_check_held(void)
+{
+    for (int i = 0; i < B.nheld; i++) {
+        Obj *o = objc_obj(B.held[i]);
+        if ((!o || o->refs < 1) && borrow_bad++ < 10)
+            rt_log("[verify] batch borrow: %#llx gone at the flush\n", (unsigned long long)B.held[i]);
+    }
+}
+/* MINA_VERIFY_BORROW=3: the check's own test, once, before any batch: a real object (an encoder
+ * object, nothing bound) held by a made-up batch whose encoder lets go of it, the release
+ * deferred and then not; the second must be caught twice (its last reference while held, and
+ * gone at the flush), the first not at all */
+extern Class cls_RenderEnc;
+static void borrow_selftest(Ctx *c)
+{
+    /* (freeing the object sends it -dealloc on this thread's context: the draw's registers kept) */
+    uint64_t x[31];
+    memcpy(x, c->x, sizeof x);
+    static char dummy;
+    uint32_t caught[2];
+    for (int nodefer = 0; nodefer < 2; nodefer++) {
+        const uint64_t o = objc_new_object(&cls_RenderEnc);
+        const uint32_t bad0 = borrow_bad;
+        const int nd0 = g_borrow_nodefer;
+        g_borrow_nodefer = nodefer;
+        B.n = 1;
+        B.borrowed = 1;
+        B.key.e = (REnc *)&dummy;
+        B.nheld = 1;
+        B.held[0] = o;
+        B.ndef = 0;
+        enc_drop((REnc *)&dummy, o);      /* (its only reference: the "encoder's") */
+        borrow_check_held();
+        B.n = 0;
+        B.nheld = 0;
+        for (int i = 0; i < B.ndef; i++)
+            objc_release_obj(B.def[i]);
+        B.ndef = 0;
+        B.borrowed = 0;
+        B.key.e = NULL;
+        g_borrow_nodefer = nd0;
+        caught[nodefer] = borrow_bad - bad0;
+        borrow_bad = bad0;
+    }
+    memcpy(c->x, x, sizeof x);
+    rt_log("[verify] batch borrow self-test: deferred %u caught (want 0), not deferred %u caught (want 2): %s\n", caught[0],
+           caught[1], caught[0] == 0 && caught[1] == 2 ? "ok" : "FAILED");
 }
 /* MINA_VERIFY_BORROW: objc_release_obj's call when an object's references reach 0 */
 static void borrow_zero(uint64_t a)
@@ -2436,16 +2491,10 @@ static void batch_flush(void)
     B.ni = 0;
     if (B.borrowed) {
         if (__builtin_expect(g_verify_borrow, 0)) {
-            /* every object held alive (its references reached 0 nowhere: borrow_zero), and each
-             * deferred release not its last */
-            for (int i = 0; i < B.nheld; i++) {
-                Obj *o = objc_obj(B.held[i]);
-                if ((!o || o->refs < 1) && borrow_bad++ < 10)
-                    rt_log("[verify] batch borrow: %#llx gone at the flush\n", (unsigned long long)B.held[i]);
-            }
+            borrow_check_held();
             if ((++borrow_checked & 0xfff) == 0)
-                rt_log("[verify] batch borrow: %u batches checked, %u differ (%u releases deferred, or with MINA_VERIFY_BORROW=2 not)\n", borrow_checked, borrow_bad,
-                       borrow_deferred);
+                rt_log("[verify] batch borrow: %u batches checked, %u differ (%u releases deferred, or with MINA_VERIFY_BORROW=2 not; %u of them the last reference)\n",
+                       borrow_checked, borrow_bad, borrow_deferred, borrow_last);
         }
         const int nd = B.ndef;
         B.ndef = 0;
@@ -2481,6 +2530,8 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
             extern void (*g_objc_zero_hook)(uint64_t);
             borrow_thread = pthread_self();
             g_objc_zero_hook = borrow_zero;
+            if (atoi(getenv("MINA_VERIFY_BORROW")) == 3)
+                borrow_selftest(c);
         }
         g_ub_ab = getenv("MINA_UB_AB") != NULL;
         g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
