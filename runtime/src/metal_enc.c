@@ -1013,10 +1013,7 @@ static void set_bytes_ext(Binding *b, uint64_t src, uint32_t n)
             b->ext = G(src);
         return;
     }
-    if (g_bd > 0) {
-        g_sb_n[5]++;
-        g_sb_bytes += n;
-    }
+    g_sb_n[5]++;
     if (b->obj)
         objc_release_obj(b->obj);
     b->obj = 0;
@@ -3072,6 +3069,14 @@ void renc_set_bytes(void *re, int frag, int i, uint64_t src, uint32_t n)
 {
     REnc *e = re;
     Binding *b = frag ? &e->fb[i % MAX_VBUF] : &e->vb[i % MAX_VBUF];
+    if (__builtin_expect(!sb_mode && ren_ic != 1 && !b->obj, 1)) {     /* set_bytes_ext's common case */
+        b->buf = NULL;
+        b->offset = 0;
+        b->ext = G(src);
+        b->nbytes = n;
+        g_sb_n[5]++;
+        return;
+    }
     if (__builtin_expect(ren_ic == 1, 0)) {
         static uint32_t turn;
         const int v = ++turn & 1;

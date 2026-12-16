@@ -144,18 +144,24 @@ static void hc_leave(HcHdr *h)
     free(h);
 }
 
-/* MINA_FPS: heap calls over 2 ms (the console's play stalled in allocations) */
+/* MINA_SLOWHEAP=1: heap calls over 2 ms (the console's play stalled in allocations). (It was on with
+ * MINA_FPS: two clock reads for every allocation and free, 1.9% of the renderer's time) */
 #include <psp2/kernel/processmgr.h>
 static uint64_t slow_now(void) { return sceKernelGetProcessTimeWide(); }
+static int slow_on = -1;
+extern int g_alstat;
+static inline uint64_t slow_t0(void)        /* the start of a timed heap call (0: not timed) */
+{
+    if (__builtin_expect(slow_on < 0, 0))
+        slow_on = getenv("MINA_SLOWHEAP") != NULL;
+    return slow_on || g_alstat > 0 ? slow_now() : 0;
+}
 static void slow_note(const char *what, uint64_t t0, uint64_t size)
 {
+    if (!slow_on)
+        return;
     const uint64_t dt = slow_now() - t0;
     if (dt < 2000)
-        return;
-    static int on = -1;
-    if (on < 0)
-        on = getenv("MINA_FPS") != NULL;
-    if (!on)
         return;
     Ctx *thread_ctx(void);
     Ctx *tc = thread_ctx();
@@ -685,7 +691,7 @@ static uint32_t gmalloc_(uint64_t size)
         }
     }
     if (mid_on && size <= MID_MAX) {
-        const uint64_t t0 = slow_now();
+        const uint64_t t0 = slow_t0();
         void *q = mid_alloc(size);
         slow_note("malloc", t0, size);
         if (q) {
@@ -703,7 +709,7 @@ static uint32_t gmalloc_(uint64_t size)
         memset((uint8_t *)(h + 1) + size, HC_CANARY, 16);
         return guest_addr(h + 1);
     }
-    const uint64_t t0 = slow_now();
+    const uint64_t t0 = slow_t0();
     void *p = nl_alloc(size ? (size_t)size : 1, 16);
     slow_note("malloc", t0, size);
     if (!p) {
@@ -795,7 +801,7 @@ void gfree(uint32_t a)
         const uint32_t us = mid_usable(G(a));
         heap_in_use -= us;
         hs_note(G(a), us, 0);
-        const uint64_t t0 = slow_now();
+        const uint64_t t0 = slow_t0();
         mid_free(G(a));
         slow_note("free", t0, us);
         return;
@@ -809,7 +815,7 @@ void gfree(uint32_t a)
     hs_note(G(a), (uint32_t)us, 0);
     if (biglog > 0)
         big_note(G(a), us, 0, __builtin_return_address(0));
-    const uint64_t t0 = slow_now();
+    const uint64_t t0 = slow_t0();
     nl_free(G(a));
     slow_note("free", t0, 0);
 }
@@ -830,7 +836,7 @@ uint32_t gcalloc(uint64_t n, uint64_t size)
 {
     uint64_t total = n * size;
     uint32_t a = gmalloc(total);
-    const uint64_t t0 = slow_now();
+    const uint64_t t0 = slow_t0();
     if (a)
         memset(G(a), 0, (size_t)total);
     slow_note("calloc's memset", t0, total);
