@@ -3324,6 +3324,13 @@ void metal_present(uint64_t drawable)
         g_framelog = every > 0 && frames % every == 0 ? frames : 0;
         extern int g_present_frames;
         g_present_frames = frames;
+        {   /* MINA_PFLOG=1: a line per presented frame (a profile window's frames, from the log) */
+            static int pfl = -1;
+            if (pfl < 0)
+                pfl = getenv("MINA_PFLOG") != NULL;
+            if (pfl)
+                rt_log("[pf] %d\n", frames);
+        }
         {
             void ains_snapshot(int k);
             ains_snapshot(1);
