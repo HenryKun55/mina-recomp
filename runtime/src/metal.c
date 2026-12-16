@@ -2205,6 +2205,7 @@ MPipeline *metal_batch_pipeline(MPipeline *p)
     memcpy(b->fcb, t->fcb, sizeof b->fcb);
     memcpy(b->vcb_size, t->vcb_size, sizeof b->vcb_size);
     memcpy(b->fcb_size, t->fcb_size, sizeof b->fcb_size);
+    b->cb_ok = 0;
     memcpy(b->texb, t->texb, sizeof b->texb);
     b->ntex = t->ntex;
     b->yflip_loc = t->yflip_loc;
@@ -2385,6 +2386,7 @@ static void link_program_here(MPipeline *p)
 #endif
     for (int i = 0; i < MAX_VBUF; i++)
         p->vcb[i] = p->fcb[i] = -1;
+    p->cb_ok = 0;
     p->ntex = 0;
     /* uniforms, read from the sources (GLSL or CG): "uniform <type> vcb<N>[K];",
      * "uniform <sampler> ftex<T>_s<S>;" (_r: texelFetch only, _ms: multisampled) */
@@ -2606,6 +2608,7 @@ static void d_newRenderPipelineState(Ctx *c)
             memcpy(p->fcb, t->fcb, sizeof p->fcb);
             memcpy(p->vcb_size, t->vcb_size, sizeof p->vcb_size);
             memcpy(p->fcb_size, t->fcb_size, sizeof p->fcb_size);
+            p->cb_ok = 0;
             memcpy(p->texb, t->texb, sizeof p->texb);
             p->ntex = t->ntex;
             glGenVertexArrays(1, &p->vao);
