@@ -857,15 +857,29 @@ void objc_trace_ref(Obj *o, const char *op)
 }
 
 /* MINA_REFSITES=<class>: retains and releases of that class's objects by the
- * host code doing them (a site releasing more than it retains stands out) */
+ * host code doing them (a site releasing more than it retains stands out).
+ * MINA_REFSITES=*: of every class, on the render thread (the one DrawCall runs on:
+ * objc_refsites_thread), with the presented frames so far (a per-frame figure) */
 static const char *refsites_cls = (const char *)1;
-static struct { uintptr_t ra; int plus, minus; } refsites[64];
+#define REFSITES 256
+static struct { uintptr_t ra; int plus, minus; } refsites[REFSITES];
 static Class *refsites_k;
+static int refsites_all;
+static pthread_t refsites_thread;
+static int refsites_have_thread;
+void objc_refsites_thread(void)
+{
+    refsites_thread = pthread_self();
+    __atomic_store_n(&refsites_have_thread, 1, __ATOMIC_RELEASE);
+}
 static void refsite(Obj *o, uintptr_t ra, int plus)
 {
-    if (o->cls != refsites_k)
+    if (refsites_all) {
+        if (!__atomic_load_n(&refsites_have_thread, __ATOMIC_ACQUIRE) || !pthread_equal(pthread_self(), refsites_thread))
+            return;
+    } else if (o->cls != refsites_k)
         return;
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < REFSITES; i++)
         if (refsites[i].ra == ra || !refsites[i].ra) {
             refsites[i].ra = ra;
             if (plus)
@@ -879,13 +893,18 @@ void objc_refsites_report(void)
 {
     if (refsites_cls == (const char *)1) {    /* (looked up here: once a second, on the presenting thread) */
         refsites_cls = getenv("MINA_REFSITES");
-        if (refsites_cls)
+        if (refsites_cls && !strcmp(refsites_cls, "*")) {
+            refsites_all = 1;
+            refsites_k = (Class *)1;         /* (refsite is called while refsites_k is set) */
+        } else if (refsites_cls)
             refsites_k = objc_class_named(refsites_cls);
     }
     if (!refsites_k)
         return;
-    for (int i = 0; i < 64 && refsites[i].ra; i++)
-        rt_log("[refsites] %s at %p: +%d -%d\n", refsites_cls, (void *)refsites[i].ra, refsites[i].plus, refsites[i].minus);
+    extern int g_present_frames;
+    for (int i = 0; i < REFSITES && refsites[i].ra; i++)
+        rt_log("[refsites] %s at %p: +%d -%d (frame %d)\n", refsites_cls, (void *)refsites[i].ra, refsites[i].plus,
+               refsites[i].minus, g_present_frames);
 }
 static inline __attribute__((always_inline)) uint64_t retain_body(uint64_t a)
 {

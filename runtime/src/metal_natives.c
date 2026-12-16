@@ -15,6 +15,7 @@
 #include "objc_rt.h"
 #include "metal_gl.h"
 #include <string.h>
+#include "mem_ne.h"
 
 uint64_t md_get(uint64_t obj, const char *key);
 void md_set(uint64_t obj, const char *key, uint64_t v);
@@ -112,28 +113,27 @@ int renc_same_bias(void *re, float b, float s);
 int renc_same_vbuffer(void *re, int i, uint64_t buf, uint32_t off);
 void renc_set_bytes(void *re, int frag, int i, uint64_t src, uint32_t n);
 void renc_draw_indexed(Ctx *c);
-int metal_dc_ne(const void *a, const void *b, uint32_t n);   /* memcmp(a, b, n) != 0 (metal_enc.c) */
 
 /* ---- DrawCall's own costs, by the climb's profile. MINA_VERIFY_DC=1: each piece checked against
  * the way before. MINA_DC_AB=1 (Vita3K-icount.app): by turns of 32 presented frames, turn t % 4 == 0
- * all pieces new, turn k (1 to 3) the piece of bit 1 << (k - 1) as before (g_dc_old), the guest
+ * all pieces new, turn k (1 to 5) the piece of bit 1 << (k - 1) as before (g_dc_old), the guest
  * instructions of every DrawCall (all it calls included) summed per turn. Bits: 1 the fallback
- * loop, 2 every constant buffer slot looked at, 4 memcmp (metal_dc_ne) ---- */
+ * loop, 2 every constant buffer slot looked at, 4 memcmp (mem_ne.h), 8 the NEON compare called
+ * out of line, 16 samp_same word by word ---- */
 int g_dc_old;
 /* dc_fallback: the twelve sampler descriptors' words (P+0x1c0, filter in byte 0, the compare and
  * the "own sampler" flag in byte 3) asked whether the game's own switch must make the draw's
  * sampler: (b3 & 0x80) && (filter > 5 || (b3 & 0x7f) >= 8), as a word's bits, all twelve, no
  * branch and no early way out (the old loop: two byte loads and four branches a slot). */
-static int g_verify_dc;
-static uint32_t dc_checked, dc_bad[2];
+static uint32_t dc_checked, dc_bad[3];
 static void dc_check(int piece, int bad)
 {
-    static const char *name[] = { "fallback", "constant buffers" };
+    static const char *name[] = { "fallback", "constant buffers", "samplers memo compare" };
     if (bad && dc_bad[piece]++ < 10)
         rt_log("[verify] DrawCall %s: differs\n", name[piece]);
     if ((++dc_checked & 0xffff) == 0)
-        rt_log("[verify] DrawCall: %u checked; differ: fallback %u, constant buffers %u\n", dc_checked, dc_bad[0],
-               dc_bad[1]);
+        rt_log("[verify] DrawCall: %u checked; differ: fallback %u, constant buffers %u, samplers memo compare %u\n",
+               dc_checked, dc_bad[0], dc_bad[1], dc_bad[2]);
 }
 static inline __attribute__((always_inline)) uint32_t dc_fallback(uint8_t *gm_, uint64_t P)
 {
@@ -278,7 +278,7 @@ void f_1e8cd0_orig(Ctx *c);
  * memo on and off by turns of 32 presented frames. */
 static uint32_t samp_acts;            /* sends of the loop (MINA_VERIFY_SAMP) */
 static struct { uint32_t d[12], h[24]; uint8_t def; int valid; } samp_memo;
-static __attribute__((noinline)) int samp_same(uint8_t *gm_, uint64_t P)
+static __attribute__((noinline)) int samp_same_old(uint8_t *gm_, uint64_t P)
 {
     if (!samp_memo.valid || L8(G_DEFAULT_SAMPLER_HASH) != samp_memo.def)
         return 0;
@@ -289,6 +289,26 @@ static __attribute__((noinline)) int samp_same(uint8_t *gm_, uint64_t P)
     for (int i = 0; i < 24; i++)
         x |= rt_ld32(h + 4 * i) ^ samp_memo.h[i];
     return x == 0;
+}
+static int g_verify_dc;
+static void dc_check(int piece, int bad);
+/* (the memo's words are the guest's bytes as loaded, little-endian both: a byte compare is the
+ * word compare; samp_same_old: word by word, for MINA_DC_AB bit 16 and MINA_VERIFY_DC) */
+extern int g_dc_old;
+static __attribute__((noinline)) int samp_same(uint8_t *gm_, uint64_t P)
+{
+    if (__builtin_expect(g_dc_old & 16, 0))
+        return samp_same_old(gm_, P);
+    int r = 0;
+    if (samp_memo.valid && L8(G_DEFAULT_SAMPLER_HASH) == samp_memo.def) {
+        const uint8_t *d = GP(P + 0x1c0), *h = GP(G_VERT_SAMPLER_HASH);
+        MT_R(d, 48);
+        MT_R(h, 96);
+        r = !dc_ne(samp_memo.d, d, 48) && !dc_ne(samp_memo.h, h, 96);
+    }
+    if (__builtin_expect(g_verify_dc, 0))
+        dc_check(2, r != samp_same_old(gm_, P));
+    return r;
 }
 static void samp_keep(uint8_t *gm_, uint64_t P)
 {
@@ -460,7 +480,7 @@ static void draw_call(Ctx *c)
     const int nkey = snap_key(gm_, P, R, key);
     struct Snap *sn = snap_of(desc);
     const int same = nkey >= 0 && sn->desc == desc && sn->n == (uint32_t)nkey &&
-                     !metal_dc_ne(sn->k, key, (uint32_t)nkey * sizeof key[0]);
+                     !dc_ne(sn->k, key, (uint32_t)nkey * sizeof key[0]);
     if (same)
         goto pipeline_set;
 
@@ -687,7 +707,7 @@ pipeline_set:
         const uint32_t mh = (rt_ld32(raw) * 0x9E3779B1u) ^ (rt_ld32(raw + 4) * 0x85EBCA77u) ^
                             (rt_ld32(raw + 8) * 0xC2B2AE3Du) ^ (rt_ld32(raw + 12) * 0x27D4EB2Fu);
         __typeof__(&ds_memo[0]) dm = &ds_memo[mh >> 26];
-        if (dm->valid && !metal_dc_ne(dm->raw, raw, 16) && dm->h == L64(G_DS_HASH)) {
+        if (dm->valid && !dc_ne(dm->raw, raw, 16) && dm->h == L64(G_DS_HASH)) {
             if (L8(P + 0x20e) && !(re && renc_same_stencil_ref(re, L8(P + 0x203))))
                 SEND("setStencilReferenceValue:", pass, (uint64_t)L8(P + 0x203));
             goto ds_done;
@@ -810,6 +830,9 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
     static int mode = -1;
     if (__builtin_expect(mode < 0, 0)) {
         g_verify_dc = getenv("MINA_VERIFY_DC") != NULL;
+        metal_dc_ne_init();
+        void objc_refsites_thread(void);   /* (MINA_REFSITES=*: this thread's) */
+        objc_refsites_thread();
         mode = getenv("MINA_DC_AB") != NULL && v3k_icount_on();
         rt_log("[dc] DrawCall: verify %d, a/b %d\n", g_verify_dc, mode);
     }
@@ -818,18 +841,22 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
         return;
     }
     extern int g_present_frames;
-    static uint64_t ic[4], nd[4];
+    static uint64_t ic[6], nd[6];
     static uint32_t n;
-    const int t = (g_present_frames >> 5) & 3;
+    const int t = (g_present_frames >> 5) % 6;
     g_dc_old = t ? 1 << (t - 1) : 0;
     const uint64_t i0 = v3k_icount();
     draw_call(c);
     ic[t] += v3k_icount() - i0;
     nd[t]++;
     g_dc_old = 0;
-    if ((++n & 0xffff) == 0 && nd[0] && nd[1] && nd[2] && nd[3])
-        rt_log("[dcab] instructions per DrawCall: all new %.1f (%llu draws); as before: bit 1 %.1f (%llu), bit 2 %.1f "
-               "(%llu), bit 4 %.1f (%llu)\n",
-               (double)ic[0] / nd[0], (unsigned long long)nd[0], (double)ic[1] / nd[1], (unsigned long long)nd[1],
-               (double)ic[2] / nd[2], (unsigned long long)nd[2], (double)ic[3] / nd[3], (unsigned long long)nd[3]);
+    if ((++n & 0xffff) == 0) {
+        char buf[256];
+        int k = snprintf(buf, sizeof buf, "[dcab] instructions per DrawCall: all new %.1f (%llu draws); as before:",
+                         nd[0] ? (double)ic[0] / nd[0] : 0.0, (unsigned long long)nd[0]);
+        for (int b = 1; b < 6 && k < (int)sizeof buf; b++)
+            k += snprintf(buf + k, sizeof buf - k, " bit %d %.1f (%llu)", 1 << (b - 1),
+                          nd[b] ? (double)ic[b] / nd[b] : 0.0, (unsigned long long)nd[b]);
+        rt_log("%s\n", buf);
+    }
 }
