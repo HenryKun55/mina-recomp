@@ -98,6 +98,7 @@ typedef struct Binding {
     uint32_t offset;
     uint8_t *bytes;          /* inline bytes when nbytes (the buffer kept for the next ones) */
     uint32_t nbytes, cap;
+    const uint8_t *ext;      /* or, when nbytes, the game's own bytes (ycRenderDevice::DrawCall's constants) */
 } Binding;
 
 typedef struct REnc {
@@ -960,11 +961,20 @@ static void set_binding(Binding *b, uint64_t buf, uint32_t offset)
         b->buf = buf ? objc_host(buf) : NULL;
     }
     b->nbytes = 0;
+    b->ext = NULL;
     b->offset = offset;
 }
+/* MINA_BREAKDOWN: per presented frame, set_bytes's calls and bytes by size (up to 128, 256, 512,
+ * 1024, 4096), batch_append's calls, vertices, indices */
+uint64_t g_sb_n[6], g_sb_bytes, g_ba_n, g_ba_v, g_ba_i, g_ba_20;
+extern int g_bd;
 /* every draw sets some: the copy goes to a buffer kept for the next */
 static void set_bytes(Binding *b, uint64_t src, uint32_t n)
 {
+    if (g_bd > 0) {
+        g_sb_n[n <= 128 ? 0 : n <= 256 ? 1 : n <= 512 ? 2 : n <= 1024 ? 3 : 4]++;
+        g_sb_bytes += n;
+    }
     if (b->obj)
         objc_release_obj(b->obj);
     b->obj = 0;
@@ -984,12 +994,47 @@ static void set_bytes(Binding *b, uint64_t src, uint32_t n)
 #endif
         memcpy(b->bytes, G(src), n);
     b->nbytes = n;
+    b->ext = NULL;
+}
+/* ycRenderDevice::DrawCall's constant blocks (128 or 144 bytes, ~3 a draw): not copied, the binding
+ * reads them where the command list keeps them (the list is not written while the renderer runs it;
+ * each DrawCall sets every block its shader reads). MINA_SETBYTES_COPY=1: copied as before;
+ * MINA_VERIFY_SETBYTES=1: copied, and every read of the binding compares the game's bytes with the copy
+ * (the copy is used) */
+static int sb_mode = -1;             /* 0: not copied, 1: copied, 2: verified */
+static uint32_t sb_checked, sb_bad;
+static void set_bytes_ext(Binding *b, uint64_t src, uint32_t n)
+{
+    if (__builtin_expect(sb_mode < 0, 0))
+        sb_mode = getenv("MINA_VERIFY_SETBYTES") ? 2 : getenv("MINA_SETBYTES_COPY") ? 1 : 0;
+    if (sb_mode) {
+        set_bytes(b, src, n);
+        if (sb_mode == 2)
+            b->ext = G(src);
+        return;
+    }
+    g_sb_n[5]++;
+    if (b->obj)
+        objc_release_obj(b->obj);
+    b->obj = 0;
+    b->buf = NULL;
+    b->offset = 0;
+    b->ext = G(src);
+    b->nbytes = n;
 }
 static const uint8_t *binding_data(const Binding *b, uint32_t *avail)
 {
     if (b->nbytes) {
         *avail = b->nbytes;
-        return b->bytes;
+        if (b->ext && sb_mode == 2) {
+            sb_checked++;
+            if (memcmp(b->ext, b->bytes, b->nbytes) && sb_bad++ < 10)
+                rt_log("[verify] a DrawCall constant block read %u bytes differ from the copy\n", b->nbytes);
+            if ((sb_checked & 0xffff) == 0)
+                rt_log("[verify] DrawCall constant blocks: %u reads checked, %u differ\n", sb_checked, sb_bad);
+            return b->bytes;
+        }
+        return b->ext ? b->ext : b->bytes;
     }
     if (!b->buf || b->buf->gpu_only) {
         *avail = 0;
@@ -1322,8 +1367,23 @@ static void apply_uniforms(REnc *e, MPipeline *p)
 static int bound_wrong(uint64_t a, const char *want, const char *what)
 {
     Obj *o = objc_obj(a);
-    if (o && !strcmp(o->cls->name, want))
-        return 0;
+    /* the class last found of that name (want: one of a few literals): no strcmp for it again */
+    static const char *wn[4];
+    static void *wc[4];
+    if (o) {
+        int k = 0;
+        while (k < 4 && wn[k] && wn[k] != want)
+            k++;
+        if (k < 4 && wn[k] == want && wc[k] == (void *)o->cls)
+            return 0;
+        if (!strcmp(o->cls->name, want)) {
+            if (k < 4) {
+                wc[k] = (void *)o->cls;
+                wn[k] = want;
+            }
+            return 0;
+        }
+    }
     static int n;
     if (n++ < 12 || (n & 1023) == 0) {      /* the first ones, then one in 1024 (n counts them all) */
         char bt[512];
@@ -2186,7 +2246,12 @@ static const uint8_t *batch_vdata(const Binding *bd, uint32_t *avail)
     return NULL;
 }
 
-static int batch_append(REnc *e, const uint8_t *idx, uint32_t count, uint32_t type)
+/* V 1: the sprites' vertices with the vcb1 block (64 bytes, the same for every vertex) in NEON
+ * registers, the indices written from locals (the batch's fields are not read again after each
+ * store); V 0: as before (MINA_REN_IC=1 alternates them call by call and logs the instructions of
+ * each) */
+static inline __attribute__((always_inline)) int batch_append_v(REnc *e, const uint8_t *idx, uint32_t count,
+                                                                 uint32_t type, const int V)
 {
     uint32_t avail, mavail;
     const uint8_t *vd = batch_vdata(&e->vb[B.vbi], &avail);
@@ -2213,6 +2278,20 @@ static int batch_append(REnc *e, const uint8_t *idx, uint32_t count, uint32_t ty
         B.idx = realloc(B.idx, B.icap * sizeof B.idx[0]);
     }
     uint8_t *o = B.v + B.nv * B.stride;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (V && B.vstride == 20 && !FM_OLD) {
+        const uint8x16_t m0 = vld1q_u8(m), m1 = vld1q_u8(m + 16), m2 = vld1q_u8(m + 32), m3 = vld1q_u8(m + 48);
+        const uint32_t st = B.stride;
+        const uint8_t *sv = vd + lo * 20;
+        for (uint32_t v = lo; v <= hi; v++, o += st, sv += 20) {
+            memcpy(o, sv, 20);
+            vst1q_u8(o + 20, m0);
+            vst1q_u8(o + 36, m1);
+            vst1q_u8(o + 52, m2);
+            vst1q_u8(o + 68, m3);
+        }
+    } else
+#endif
     if (B.vstride == 20 && !FM_OLD) {   /* the sprites' (a constant size: stores here, no call) */
         for (uint32_t v = lo; v <= hi; v++, o += B.stride) {
             memcpy(o, vd + v * 20, 20);
@@ -2224,13 +2303,92 @@ static int batch_append(REnc *e, const uint8_t *idx, uint32_t count, uint32_t ty
             memcpy(o + B.voff, m, 64);
         }
     }
-    for (uint32_t i = 0; i < count; i++) {
-        const uint32_t v = type ? rt_ld32(idx + 4 * i) : rt_ld16(idx + 2 * i);
-        B.idx[B.ni + i] = (uint16_t)(B.nv + v - lo);
+    if (V) {
+        uint16_t *const ix = B.idx + B.ni;
+        const uint32_t base = B.nv - lo;
+        if (type)
+            for (uint32_t i = 0; i < count; i++)
+                ix[i] = (uint16_t)(base + rt_ld32(idx + 4 * i));
+        else
+            for (uint32_t i = 0; i < count; i++)
+                ix[i] = (uint16_t)(base + rt_ld16(idx + 2 * i));
+    } else
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t v = type ? rt_ld32(idx + 4 * i) : rt_ld16(idx + 2 * i);
+            B.idx[B.ni + i] = (uint16_t)(B.nv + v - lo);
+        }
+    if (g_bd > 0) {
+        g_ba_n++;
+        g_ba_v += nv;
+        g_ba_i += count;
+        g_ba_20 += B.vstride == 20;
     }
     B.nv += nv;
     B.ni += count;
     return 1;
+}
+static int batch_append_v0(REnc *e, const uint8_t *idx, uint32_t count, uint32_t type)
+{
+    return batch_append_v(e, idx, count, type, 0);
+}
+static int batch_append_v1(REnc *e, const uint8_t *idx, uint32_t count, uint32_t type)
+{
+    return batch_append_v(e, idx, count, type, 1);
+}
+static int ren_ic = -1;
+static uint64_t ren_ic_sum[2][2], ren_ic_n[2][2], ren_ic_v[2];
+static int batch_append(REnc *e, const uint8_t *idx, uint32_t count, uint32_t type)
+{
+    if (__builtin_expect(ren_ic < 0, 0)) {
+        ren_ic = getenv("MINA_REN_IC") != NULL;
+        if (getenv("MINA_VERIFY_BA"))
+            ren_ic = 2;
+    }
+    if (!ren_ic)
+        return batch_append_v1(e, idx, count, type);
+    if (ren_ic == 2) {        /* MINA_VERIFY_BA=1: both, the same vertices and indices */
+        static uint32_t checked, bad;
+        static uint8_t *sv;
+        static uint16_t *si;
+        static uint32_t svc, sic;
+        const uint32_t nv0 = B.nv, ni0 = B.ni;
+        const int r1 = batch_append_v1(e, idx, count, type);
+        const uint32_t vb = (B.nv - nv0) * B.stride, ib = B.ni - ni0;
+        if (vb > svc)
+            sv = realloc(sv, svc = vb + 4096);
+        if (ib > sic)
+            si = realloc(si, (sic = ib + 1024) * sizeof *si);
+        memcpy(sv, B.v + nv0 * B.stride, vb);
+        memcpy(si, B.idx + ni0, ib * sizeof *si);
+        const uint32_t nv1 = B.nv, ni1 = B.ni;
+        B.nv = nv0;
+        B.ni = ni0;
+        const int r0 = batch_append_v0(e, idx, count, type);
+        checked++;
+        if ((r0 != r1 || B.nv != nv1 || B.ni != ni1 || memcmp(sv, B.v + nv0 * B.stride, vb) ||
+             memcmp(si, B.idx + ni0, ib * sizeof *si)) && bad++ < 10)
+            rt_log("[verify] batch_append differs (%d %d, %u %u vertices)\n", r0, r1, B.nv, nv1);
+        if ((checked & 0x3fff) == 0)
+            rt_log("[verify] batch_append: %u calls checked, %u differ\n", checked, bad);
+        return r0;
+    }
+    static uint32_t turn;
+    const int v = ++turn & 1;
+    const uint32_t nv0 = B.nv;
+    const uint64_t a = v3k_icount();
+    const int r = v ? batch_append_v1(e, idx, count, type) : batch_append_v0(e, idx, count, type);
+    ren_ic_sum[0][v] += v3k_icount() - a;
+    ren_ic_n[0][v]++;
+    if (r)
+        ren_ic_v[v] += B.nv - nv0;
+    if ((turn & 0x3fff) == 0) {
+        rt_log("[renic] batch_append per call (instructions, the reading of the counter included): before %.1f, now %.1f "
+               "(%.2f / %.2f vertices a call)\n", (double)ren_ic_sum[0][0] / ren_ic_n[0][0],
+               (double)ren_ic_sum[0][1] / ren_ic_n[0][1], (double)ren_ic_v[0] / ren_ic_n[0][0],
+               (double)ren_ic_v[1] / ren_ic_n[0][1]);
+        ren_ic_sum[0][0] = ren_ic_sum[0][1] = ren_ic_n[0][0] = ren_ic_n[0][1] = ren_ic_v[0] = ren_ic_v[1] = 0;
+    }
+    return r;
 }
 
 static void batch_flush(void)
@@ -2910,7 +3068,33 @@ int renc_same_vbuffer(void *re, int i, uint64_t buf, uint32_t off)
 void renc_set_bytes(void *re, int frag, int i, uint64_t src, uint32_t n)
 {
     REnc *e = re;
-    set_bytes(frag ? &e->fb[i % MAX_VBUF] : &e->vb[i % MAX_VBUF], src, n);
+    Binding *b = frag ? &e->fb[i % MAX_VBUF] : &e->vb[i % MAX_VBUF];
+    if (__builtin_expect(!sb_mode && ren_ic != 1 && !b->obj, 1)) {     /* set_bytes_ext's common case */
+        b->buf = NULL;
+        b->offset = 0;
+        b->ext = G(src);
+        b->nbytes = n;
+        g_sb_n[5]++;
+        return;
+    }
+    if (__builtin_expect(ren_ic == 1, 0)) {
+        static uint32_t turn;
+        const int v = ++turn & 1;
+        const uint64_t a = v3k_icount();
+        if (v)
+            set_bytes_ext(b, src, n);
+        else
+            set_bytes(b, src, n);
+        ren_ic_sum[1][v] += v3k_icount() - a;
+        ren_ic_n[1][v]++;
+        if ((turn & 0x3fff) == 0) {
+            rt_log("[renic] DrawCall's set_bytes per call (instructions, the reading of the counter included): copied %.1f, "
+                   "not copied %.1f\n", (double)ren_ic_sum[1][0] / ren_ic_n[1][0], (double)ren_ic_sum[1][1] / ren_ic_n[1][1]);
+            ren_ic_sum[1][0] = ren_ic_sum[1][1] = ren_ic_n[1][0] = ren_ic_n[1][1] = 0;
+        }
+        return;
+    }
+    set_bytes_ext(b, src, n);
 }
 /* drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset: with c->x[0] the encoder, x[2..6] its arguments */
 void renc_draw_indexed(Ctx *c) { re_drawIndexed(c); }

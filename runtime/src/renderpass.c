@@ -56,6 +56,18 @@ static inline void copyn(void *d_, const void *s_, uint32_t n)       /* n a mult
 {
     uint8_t *d = d_;
     const uint8_t *s = s_;
+#if defined(__arm__)
+    extern int g_no_asm_copy;      /* game.c's copy_dc: 32 bytes a vld1/vst1 of four d registers */
+    if (!(n & 31) && !g_no_asm_copy) {     /* (MINA_VERIFY_COPY: these not compared) */
+        for (; n; n -= 32)
+            __asm__ volatile("vld1.8 {d16-d19}, [%1]!\n\t"
+                             "vst1.8 {d16-d19}, [%0]!"
+                             : "+r"(d), "+r"(s)
+                             :
+                             : "d16", "d17", "d18", "d19", "memory");
+        return;
+    }
+#endif
     for (uint32_t i = 0; i < n; i += 16)
         copy16(d + i, s + i);
 }
@@ -340,6 +352,75 @@ static void skip_check(Ctx *c)
         rt_log("[verify] sprites not called: %u checked, %u differ\n", checked, bad);
 }
 
+/* MINA_RENDER_STATS=1: Game::Render on the game thread in guest instructions (v3k_icount), per
+ * frame, each 120 frames: the whole, the render passes (by pass and view: the native's own part,
+ * its objects), the objects' Render by function (calls, instructions), the rest (Game::Render's
+ * own code, its allocations, ycCmdList::Finalize) */
+int g_rs_on = -1;
+typedef struct { uint32_t k, n; uint64_t ins, own; } RsE;
+static RsE rs_pass[256], rs_fn[64];
+uint64_t g_rsz[16][2];
+uint64_t g_rs_start, g_rs_last, rs_head, rs_gap, rs_tail, rs_gapmax[4];
+static uint64_t rs_total, rs_frames, rs_passes_ins, rs_calls;
+static RsE *rs_find(RsE *t, int cap, uint32_t k)
+{
+    uint32_t h = (k * 2654435761u) % (uint32_t)cap;
+    for (int i = 0; i < cap; i++, h = (h + 1) % (uint32_t)cap)
+        if (!t[h].n || t[h].k == k) {
+            t[h].k = k;
+            return &t[h];
+        }
+    return &t[0];
+}
+static void rs_top(const char *what, RsE *t, int cap, int top)
+{
+    for (int k = 0; k < top; k++) {
+        int b = -1;
+        for (int i = 0; i < cap; i++)
+            if (t[i].n && (b < 0 || t[i].ins > t[b].ins))
+                b = i;
+        if (b < 0)
+            break;
+        rt_log("[render]   %s %#x: %.1f calls, %.0f instructions (%.0f of its own)\n", what, t[b].k, t[b].n / (double)rs_frames,
+               t[b].ins / (double)rs_frames, t[b].own / (double)rs_frames);
+        t[b].n = 0;
+    }
+}
+void rs_frame(uint64_t ins)
+{
+    rs_total += ins;
+    rs_tail += g_rs_last ? g_rs_start + ins - g_rs_last : 0;
+    if (++rs_frames < 120)
+        return;
+    const double f = (double)rs_frames;
+    uint64_t objs = 0;
+    for (int i = 0; i < 64; i++)
+        objs += rs_fn[i].ins;
+    rt_log("[render] Game::Render per frame (%u): %.0f instructions; render passes %.0f (%.1f calls; their objects' Render %.0f); the rest %.0f\n",
+           (unsigned)rs_frames, rs_total / f, rs_passes_ins / f, rs_calls / f, objs / f, (rs_total - rs_passes_ins) / f);
+    static const char *zn[16] = { "cutter Render", "", "cutter list entry", "cutter template copy", "cutter billboard",
+                                  "cutter palette", "cutter matrix, snap, colours", "cutter skipped", "tile template copy", "tile palette",
+                                  "tile DrawCall" };
+    for (int i = 0; i < 16; i++)
+        if (g_rsz[i][0])
+            rt_log("[render]   %s: %.1f calls, %.0f instructions\n", zn[i], g_rsz[i][0] / f, g_rsz[i][1] / f);
+    {
+        const uint64_t z0 = v3k_icount();
+        const uint64_t z1 = v3k_icount();
+        rt_log("[render]   an icount pair: %llu instructions\n", (unsigned long long)(z1 - z0));
+    }
+    rt_log("[render]   Game::Render's own: before the first pass %.0f, between passes %.0f (largest gaps %llu %llu %llu), "
+           "after the last (ycCmdList::Finalize) %.0f\n", rs_head / f, rs_gap / f, (unsigned long long)rs_gapmax[0],
+           (unsigned long long)rs_gapmax[1], (unsigned long long)rs_gapmax[2], rs_tail / f);
+    rs_head = rs_gap = rs_tail = 0;
+    memset(rs_gapmax, 0, sizeof rs_gapmax);
+    memset(g_rsz, 0, sizeof g_rsz);
+    rs_top("pass:view", rs_pass, 256, 12);
+    rs_top("object Render 0x1", rs_fn, 64, 12);
+    memset(rs_pass, 0, sizeof rs_pass);
+    memset(rs_fn, 0, sizeof rs_fn);
+    rs_total = rs_frames = rs_passes_ins = rs_calls = 0;
+}
 /* each visible object's Render(obj, ctx), the context at S (the guest sp of the calls), with the
  * registers the game's call site leaves: x0, x1, x8 (the target), v0..v7 (V; v0..v3 then as the
  * callee before left them) */
@@ -380,11 +461,14 @@ static void rp_objects(Ctx *c, uint64_t RP, uint64_t v, uint64_t S, const V128 *
                 } else if (fn == TILELEVEL_RENDER)
                     st_tile++;
             }
+            const uint64_t oi0 = g_rs_on > 0 ? v3k_icount() : 0;
             if (fn == direct_cutter) {
                 /* a sprite that draws nothing: the native returns at once, writing nothing (memory,
                  * registers): not called (cutter_render's first tests, game.c) */
                 const uint8_t *ob = GP(obj);
                 if (cutter_skip && (!ob[0xfd] || !ob[0xdf] || !rt_ld32(GP(obj + 0xcc)) || !lp(obj + 0xb8))) {
+                    if (g_rs_on > 0)
+                        g_rsz[7][0]++;
                     if (rp_verify_on)
                         skip_check(c);
                     continue;
@@ -395,6 +479,13 @@ static void rp_objects(Ctx *c, uint64_t RP, uint64_t v, uint64_t S, const V128 *
                 nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(c);
             else
                 RT_CALL_IC(c, fn, ic[(fn >> 2) & 15]);
+            if (g_rs_on > 0) {
+                RsE *e = rs_find(rs_fn, 64, (uint32_t)fn - 0x1000000u);
+                const uint64_t d = v3k_icount() - oi0;
+                e->n++;
+                e->ins += d;
+                e->own += d;
+            }
         } while (--n);
     }
     st64(gm_, CUR_LIST, 0);
@@ -559,6 +650,41 @@ void nat__ZN12ycRenderPass6RenderEP15ycRenderCmdListPK16ycRenderDrawCally(Ctx *c
             int here;
             rt_log("[rp] g_mem %p (guest 0x6039f88 at %p), host stack %p, ctx %p\n", (void *)g_mem,
                    (void *)(g_mem + CUR_LIST), (void *)&here, (void *)c);
+        }
+    }
+    if (__builtin_expect(g_rs_on, 0)) {
+        if (g_rs_on < 0)
+            g_rs_on = getenv("MINA_RENDER_STATS") != NULL;
+        if (g_rs_on) {
+            const uint32_t key = ((uint32_t)c->x[0] & 0xfffffff) << 4 | ((uint32_t)c->x[3] & 15);
+            const uint64_t g0 = v3k_icount();
+            uint64_t objs0 = 0;
+            for (int i = 0; i < 64; i++)
+                objs0 += rs_fn[i].ins;
+            const uint64_t i0 = v3k_icount();
+            if (g_rs_last) {
+                const uint64_t gp = g0 - g_rs_last;
+                rs_gap += gp;
+                for (int q = 0; q < 4; q++)
+                    if (gp > rs_gapmax[q]) {
+                        rs_gapmax[q] = gp;
+                        break;
+                    }
+            } else
+                rs_head += g0 - g_rs_start;
+            rp_call(c);
+            const uint64_t ins = v3k_icount() - i0;
+            uint64_t objs1 = 0;
+            for (int i = 0; i < 64; i++)
+                objs1 += rs_fn[i].ins;
+            RsE *e = rs_find(rs_pass, 256, key);
+            e->n++;
+            e->ins += ins;
+            e->own += ins - (objs1 - objs0);
+            rs_passes_ins += ins;
+            rs_calls++;
+            g_rs_last = i0 + ins;
+            return;
         }
     }
     if (ab) {               /* by turns, call by call (135 call sites a frame: each pass in turn on

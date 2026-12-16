@@ -50,11 +50,79 @@ static inline void put_mat(void *dst, const float *m)
     vst1q_f32(d + 8, c);
     vst1q_f32(d + 12, e);
 }
-/* a draw call (0x220 bytes) with NEON: memcpy goes to sceClibMemcpy */
+/* a draw call (0x220 bytes) with NEON: memcpy goes to sceClibMemcpy. On the Vita 32 bytes a
+ * load and a store (vld1/vst1 of four d registers, any alignment, the address advanced by the
+ * instruction), two sets in turn so a store does not wait on the load just before it: 34
+ * instructions where GCC's code from the intrinsics took 8 per 32 bytes (~136; Game::Render
+ * makes ~1650 of these a frame in the spark tower). MINA_NO_ASM_COPY=1: the intrinsics. */
+#if defined(__arm__)
+int g_no_asm_copy = -1;
+static inline void copy_dc_asm(void *dst, const void *src)
+{
+    uint8_t *d = dst;
+    const uint8_t *q = src;
+    /* written out (not .rept: GCC sizes an asm by its lines, and a branch over a shorter
+     * estimate went out of range) */
+    __asm__ volatile("vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vld1.8 {d20-d23}, [%1]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!\n\t"
+                     "vld1.8 {d16-d19}, [%1]!\n\t"
+                     "vst1.8 {d20-d23}, [%0]!\n\t"
+                     "vst1.8 {d16-d19}, [%0]!"
+                     : "+r"(d), "+r"(q)
+                     :
+                     : "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "memory");
+}
+#endif
 static inline void copy_dc(void *dst, const void *src)
 {
     uint8_t *d = dst;
     const uint8_t *q = src;
+#if defined(__arm__)
+    if (__builtin_expect(g_no_asm_copy < 0, 0))
+        g_no_asm_copy = getenv("MINA_NO_ASM_COPY") ? 1 : getenv("MINA_VERIFY_COPY") ? 2 : 0;
+    if (!g_no_asm_copy) {
+        copy_dc_asm(d, q);
+        return;
+    }
+    if (g_no_asm_copy == 2) {      /* MINA_VERIFY_COPY=1: each copy compared with its source */
+        static uint32_t n, bad;
+        copy_dc_asm(d, q);
+        if (memcmp(d, q, 0x220))
+            bad++;
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] draw call copies: %u, %u differ\n", n, bad);
+        return;
+    }
+#endif
     for (int i = 0; i < 0x220; i += 32) {
         const uint8x16_t a = vld1q_u8(q + i), b = vld1q_u8(q + i + 16);
         vst1q_u8(d + i, a);
@@ -271,6 +339,143 @@ static volatile uint64_t bd_w_busy[2], bd_w_lat[2], bd_w_units[2], bd_w_wakes[2]
 static volatile uint64_t bd_par_t_sig;
 static uint64_t bd_render_us, bd_render_n, bd_render_nested;
 static int bd_in_update;
+/* The game thread's frame by its pieces (MINA_BREAKDOWN): the outermost fixed updates, Game::Update
+ * and Game::Render outside it, and the rest of its loop; each piece's time, instructions (the
+ * icount app, 0 elsewhere) and time blocked (mutexes, condition variables, semaphores, groups,
+ * sleeps). A frame: from one Game::Update to the next. The rest's time = its instructions at
+ * 240 M/s + its waits + what neither explains (host locks, spins, the limiter's sleeps between). */
+extern uint64_t g_spk_wait_us[32], g_gt_wait_k[6], g_gt_sem_us[4];
+extern uint32_t g_gt_wait_n[6], g_gt_sem_obj[4];
+static int gt_depth;
+static uint64_t gt_ic[3], gt_us[3], gt_wt[3], gt_n[3], gt_nested_fixed;
+static uint64_t gt_tot_ic, gt_tot_us, gt_tot_wt, gt_frames, gt_last_ic, gt_last_us, gt_last_wt;
+static uint64_t gt_wk0[6];        /* the game thread's waits by kind at the last piece's end */
+static uint64_t gt_rest_wk[6];    /* its waits by kind outside the pieces */
+/* the rest's instructions and time by what came last: 0 a fixed update, 1 Game::Update, 2 Game::Render,
+ * 3 a wait on the frame semaphore (gt_evt from threads.c, around the game thread's semaphore waits) */
+static uint64_t gt_seg_ic[4], gt_seg_us[4], gt_seg_n[4], gt_ev_ic, gt_ev_us;
+static int gt_ev = -1;
+static inline void gt_seg_close(void)
+{
+    const uint64_t ic = v3k_icount(), us = now_us();
+    if (gt_ev >= 0) {
+        gt_seg_ic[gt_ev] += ic - gt_ev_ic;
+        gt_seg_us[gt_ev] += us - gt_ev_us;
+        gt_seg_n[gt_ev]++;
+    }
+    gt_ev = -1;
+}
+static inline void gt_seg_open(int ev)
+{
+    gt_ev = ev;
+    gt_ev_ic = v3k_icount();
+    gt_ev_us = now_us();
+}
+void gt_evt(int before)           /* the game thread's semaphore waits */
+{
+    if (g_bd <= 0 || gt_depth)
+        return;
+    if (before)
+        gt_seg_close();
+    else
+        gt_seg_open(3);
+}
+typedef struct { uint64_t ic, us, wt; int on, d; } GtMark;
+static inline void gt_in(Ctx *c, GtMark *m)
+{
+    m->d = g_bd > 0;
+    m->on = m->d && gt_depth++ == 0;
+    if (!m->on)
+        return;
+    for (int k = 0; k < 6; k++)
+        gt_rest_wk[k] += g_gt_wait_k[k] - gt_wk0[k];
+    gt_seg_close();
+    m->wt = g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0];
+    m->us = now_us();
+    m->ic = v3k_icount();
+}
+static inline void gt_out(Ctx *c, const GtMark *m, int kind)
+{
+    if (!m->d)
+        return;
+    gt_depth--;
+    if (!m->on)
+        return;
+    gt_ic[kind] += v3k_icount() - m->ic;
+    gt_us[kind] += now_us() - m->us;
+    gt_wt[kind] += g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0] - m->wt;
+    gt_n[kind]++;
+    for (int k = 0; k < 6; k++)
+        gt_wk0[k] = g_gt_wait_k[k];
+    gt_seg_open(kind);
+}
+static inline void gt_frame(Ctx *c)       /* at each Game::Update, outside the pieces */
+{
+    if (g_bd <= 0 || gt_depth)
+        return;
+    const uint64_t ic = v3k_icount(), us = now_us(), wt = g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0];
+    if (gt_last_us) {
+        gt_tot_ic += ic - gt_last_ic;
+        gt_tot_us += us - gt_last_us;
+        gt_tot_wt += wt - gt_last_wt;
+        gt_frames++;
+    }
+    gt_last_ic = ic;
+    gt_last_us = us;
+    gt_last_wt = wt;
+}
+static void rpu_rank_report(int frames);
+static void gt_report(int frames)
+{
+    rpu_rank_report(frames);
+    if (!gt_frames)
+        return;
+    const double F = (double)gt_frames, M = 240000.0;    /* instructions a ms */
+    double in_us = 0, in_ic = 0, in_wt = 0;
+    for (int k = 0; k < 3; k++)
+        in_us += gt_us[k], in_ic += gt_ic[k], in_wt += gt_wt[k];
+    const double r_us = gt_tot_us - in_us, r_ic = gt_tot_ic - in_ic, r_wt = gt_tot_wt - in_wt;
+    rt_log("[bd] game thread per frame (%.0f of its frames, %.2f per presented one; ms, emulated; instructions in "
+           "M, at 240 M/s): %.2f (%.2f M = %.2f ms, waits %.2f) = fixed updates %.2f (%.2f calls; %.2f M = %.2f ms, "
+           "waits %.2f) + Game::Update %.2f (%.2f M = %.2f, waits %.2f) + Game::Render outside it %.2f (%.2f calls; "
+           "%.2f M = %.2f, waits %.2f) + the rest %.2f (%.3f M = %.2f ms, waits %.2f, neither %.2f)\n",
+           F, F / frames, gt_tot_us / 1000.0 / F, gt_tot_ic / 1e6 / F, gt_tot_ic / M / F, gt_tot_wt / 1000.0 / F,
+           gt_us[0] / 1000.0 / F, gt_n[0] / F, gt_ic[0] / 1e6 / F, gt_ic[0] / M / F, gt_wt[0] / 1000.0 / F,
+           gt_us[1] / 1000.0 / F, gt_ic[1] / 1e6 / F, gt_ic[1] / M / F, gt_wt[1] / 1000.0 / F, gt_us[2] / 1000.0 / F,
+           gt_n[2] / F, gt_ic[2] / 1e6 / F, gt_ic[2] / M / F, gt_wt[2] / 1000.0 / F, r_us / 1000.0 / F, r_ic / 1e6 / F,
+           r_ic / M / F, r_wt / 1000.0 / F, (r_us - r_ic / M * 1000.0 - r_wt) / 1000.0 / F);
+    static const char *const wk[6] = { "mutex", "condition", "semaphore", "group", "sleep", "other" };
+    char b[400];
+    int n = 0;
+    for (int k = 0; k < 6; k++)
+        n += snprintf(b + n, sizeof b - (size_t)n, " %s %.2f ms (%.2f)", wk[k], gt_rest_wk[k] / 1000.0 / F,
+                      g_gt_wait_n[k] / F);
+    n += snprintf(b + n, sizeof b - (size_t)n, "; semaphores (all its waits):");
+    for (int i = 0; i < 4 && g_gt_sem_obj[i]; i++)
+        n += snprintf(b + n, sizeof b - (size_t)n, " %#x %.2f ms", g_gt_sem_obj[i], g_gt_sem_us[i] / 1000.0 / F);
+    rt_log("[bd]   its waits outside the pieces per frame, by kind (calls in all its waits):%s; fixed updates nested "
+           "in Game::Update %.2f\n", b, gt_nested_fixed / F);
+    {
+        static const char *const sn[4] = { "a fixed update", "Game::Update", "Game::Render", "a semaphore wait" };
+        char sb[400];
+        int k2 = 0;
+        for (int e = 0; e < 4; e++)
+            k2 += snprintf(sb + k2, sizeof sb - (size_t)k2, " after %s %.3f M, %.2f ms (%.2f);", sn[e], gt_seg_ic[e] / 1e6 / F,
+                           gt_seg_us[e] / 1000.0 / F, gt_seg_n[e] / F);
+        rt_log("[bd]   the rest's work by what came before it (instructions, time and stretches per frame):%s\n", sb);
+        memset(gt_seg_ic, 0, sizeof gt_seg_ic);
+        memset(gt_seg_us, 0, sizeof gt_seg_us);
+        memset(gt_seg_n, 0, sizeof gt_seg_n);
+    }
+    memset(gt_ic, 0, sizeof gt_ic);
+    memset(gt_us, 0, sizeof gt_us);
+    memset(gt_wt, 0, sizeof gt_wt);
+    memset(gt_n, 0, sizeof gt_n);
+    memset(gt_rest_wk, 0, sizeof gt_rest_wk);
+    memset(g_gt_wait_n, 0, sizeof g_gt_wait_n);
+    memset(g_gt_sem_us, 0, sizeof g_gt_sem_us);
+    gt_tot_ic = gt_tot_us = gt_tot_wt = gt_frames = gt_nested_fixed = 0;
+}
 static inline int bd_init(void)
 {
     if (g_bd < 0) {
@@ -398,6 +603,7 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
            "(%.2f calls, %.2f inside Game::Update) + swap wait %.2f + the rest %.2f; %u updates\n",
            frame, upd + fx, fpf, fx, upd, ren, bd_render_n / (double)frames, bd_render_nested / (double)frames, sw,
            frame - upd - fx - (bd_render_n > bd_render_nested ? ren : 0) - sw, g_updates);
+    gt_report(frames);
     memset(bd_cb, 0, sizeof bd_cb);
     bd_fix_us = bd_fix_n = bd_fix_stamps = bd_fix_fine = bd_fix_us_c = bd_fix_stamps_c = 0;
     memset(bd_q, 0, sizeof bd_q);
@@ -683,6 +889,10 @@ static void rate_frame(uint64_t update_us)
 
 void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 {
+    {
+        void ains_snapshot(int k);
+        ains_snapshot(0);
+    }
     Spk spk;
     const int spk_ = spk_on();
     if (spk_)
@@ -693,6 +903,10 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
         bd_probe();
         bd_fine ^= 1;
     }
+    GtMark gm;
+    if (gt_depth)
+        gt_nested_fixed++;
+    gt_in(c, &gm);
     const uint64_t bs0 = bd_stamps;
     uint64_t t0 = now_us();
     uint32_t before = recalcs_total;
@@ -704,6 +918,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     g_game_stage = 0;
     g_in_fixed = 0;
     rate_step_us = now_us() - t0;
+    gt_out(c, &gm, 0);
     if (bd_s) {
         bd_fix_us += rate_step_us;
         if (!bd_fine) {
@@ -733,6 +948,9 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 void f_9a0638_orig(Ctx *c);
 void nat__ZN4Game6UpdateEf(Ctx *c)
 {
+    gt_frame(c);
+    GtMark gm;
+    gt_in(c, &gm);
     uint64_t t0 = now_us();
     Spk spk;
     const int spk_ = spk_on();
@@ -749,6 +967,7 @@ void nat__ZN4Game6UpdateEf(Ctx *c)
     bd_in_update = 0;
     g_game_stage = 0;
     g_update_us += now_us() - t0;
+    gt_out(c, &gm, 1);
     if (g_rate_auto)
         rate_frame(now_us() - t0);
     if (spk_)
@@ -804,10 +1023,16 @@ static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), cons
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, checked, bad);
 }
 
+static int g_bs_on;
+static void composite_stats(Ctx *c, const void *ra);
 void nat__ZNK11ycTransform9CompositeERKS_y(Ctx *c)
 {
     g_composites++;
     composites_total++;
+    if (__builtin_expect(g_bs_on != 0, 0)) {
+        composite_stats(c, __builtin_return_address(0));
+        return;
+    }
     if (verify_xform()) {
         verify_against(c, composite, f_1e4cdc_orig, "ycTransform::Composite", sizeof(XForm));
         return;
@@ -995,10 +1220,141 @@ static void update_bounds(Ctx *c)
         put_box(GP(p), box);
     }
 }
+/* MINA_BOUNDS_STATS=1: ycCutterAnimComponent::UpdateBounds and ycTransform::Composite (the game
+ * thread's) by caller (the host return address: a recompiled function or a native, resolved with
+ * addr2line on the binary) and the update queue's callback under way: calls and guest instructions
+ * per frame, the calls that left their outputs as they were, the calls on an object already done
+ * this frame (UpdateBounds), each 120 frames. The worker's (PostUpdate's split) only counted. */
+static uint32_t rwt_uq_fn;
+static Ctx *volatile g_par_wc;
+static int g_bs_on = -1;
+typedef struct { uint32_t ra, cb, kind, n, noop, again; uint64_t ins; } BsE;
+static BsE bs_tab[1024];
+static uint32_t bs_worker[2], bs_frame0, bs_seen_fr;
+static uint32_t bs_seen[8192];
+static inline int bs_on(void)
+{
+    if (__builtin_expect(g_bs_on < 0, 0))
+        g_bs_on = getenv("MINA_BOUNDS_STATS") != NULL;
+    return g_bs_on;
+}
+static void bs_report(void)
+{
+    const uint32_t fr = g_frames_mono - bs_frame0;
+    if (fr < 120)
+        return;
+    bs_frame0 = g_frames_mono;
+    uint64_t tot[2] = { 0, 0 }, ins[2] = { 0, 0 };
+    for (int i = 0; i < 1024; i++)
+        if (bs_tab[i].n) {
+            tot[bs_tab[i].kind] += bs_tab[i].n;
+            ins[bs_tab[i].kind] += bs_tab[i].ins;
+        }
+    rt_log("[bounds] per frame (%u): UpdateBounds %.1f (%.0f instructions), Composite %.1f (%.0f); the worker's %.1f / %.1f\n", fr,
+           (double)tot[0] / fr, (double)ins[0] / fr, (double)tot[1] / fr, (double)ins[1] / fr, (double)bs_worker[0] / fr,
+           (double)bs_worker[1] / fr);
+    for (int k = 0; k < 30; k++) {
+        int best = -1;
+        for (int i = 0; i < 1024; i++)
+            if (bs_tab[i].n && (best < 0 || bs_tab[i].ins > bs_tab[best].ins))
+                best = i;
+        if (best < 0)
+            break;
+        const BsE *e = &bs_tab[best];
+        rt_log("[bounds]   %s caller %#x callback 0x1%08x: %.1f calls (%.0f instructions), %.1f left as they were, %.1f again on the object\n",
+               e->kind ? "Composite" : "UpdateBounds", e->ra, e->cb - 0x1000000u, (double)e->n / fr, (double)e->ins / fr,
+               (double)e->noop / fr, (double)e->again / fr);
+        bs_tab[best].n = 0;
+    }
+    memset(bs_tab, 0, sizeof bs_tab);
+    bs_worker[0] = bs_worker[1] = 0;
+}
+static void bs_note(int kind, uint32_t ra, uint64_t ins, int noop, int again)
+{
+    const uint32_t cb = rwt_uq_fn;
+    uint32_t h = ((ra ^ cb * 31u ^ (uint32_t)kind) * 2654435761u) >> 22;
+    for (int i = 0; i < 1024; i++, h = (h + 1) & 1023) {
+        BsE *e = &bs_tab[h];
+        if (!e->n || (e->ra == ra && e->cb == cb && e->kind == (uint32_t)kind)) {
+            e->ra = ra, e->cb = cb, e->kind = (uint32_t)kind;
+            e->n++;
+            e->ins += ins;
+            e->noop += noop;
+            e->again += again;
+            break;
+        }
+    }
+    bs_report();
+}
+static void update_bounds(Ctx *c);
+static void update_bounds_stats(Ctx *c, const void *ra)
+{
+    if (c == g_par_wc) {
+        __atomic_add_fetch(&bs_worker[0], 1, __ATOMIC_RELAXED);
+        update_bounds(c);
+        return;
+    }
+    const uint32_t self = (uint32_t)c->x[0];
+    float before[4][6];
+    uint32_t outs[4], n = 0;
+    for (; n < 4; n++) {
+        outs[n] = rt_ld32(G(self + 0x80 + 8 * n));
+        if (!outs[n])
+            break;
+        memcpy(before[n], G(outs[n]), 24);
+    }
+    if (bs_seen_fr != g_frames_mono) {
+        memset(bs_seen, 0, sizeof bs_seen);
+        bs_seen_fr = g_frames_mono;
+    }
+    int again = 0;
+    for (uint32_t h = (self >> 3) * 2654435761u >> 19, k = 0; k < 8192; h = (h + 1) & 8191, k++) {
+        if (bs_seen[h] == self) {
+            again = 1;
+            break;
+        }
+        if (!bs_seen[h]) {
+            bs_seen[h] = self;
+            break;
+        }
+    }
+    const uint64_t i0 = v3k_icount();
+    update_bounds(c);
+    const uint64_t ins = v3k_icount() - i0;
+    int same = 1;
+    for (uint32_t i = 0; i < n; i++)
+        same &= !memcmp(before[i], G(outs[i]), 24);
+    bs_note(0, (uint32_t)(uintptr_t)ra, ins, same, again);
+}
+static void composite_stats(Ctx *c, const void *ra)
+{
+    if (!bs_on() || verify_xform()) {
+        if (verify_xform())
+            verify_against(c, composite, f_1e4cdc_orig, "ycTransform::Composite", sizeof(XForm));
+        else
+            composite(c);
+        return;
+    }
+    if (c == g_par_wc) {
+        __atomic_add_fetch(&bs_worker[1], 1, __ATOMIC_RELAXED);
+        composite(c);
+        return;
+    }
+    uint8_t before[40];
+    memcpy(before, G(c->x[0]), 40);
+    const uint64_t i0 = v3k_icount();
+    composite(c);
+    const uint64_t ins = v3k_icount() - i0;
+    bs_note(1, (uint32_t)(uintptr_t)ra, ins, !memcmp(before, G(c->x[0]), 40), 0);
+}
 void f_d3e24_orig(Ctx *c);
 void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
 {
     g_bounds++;
+    if (__builtin_expect(g_bs_on != 0, 0) && bs_on()) {
+        update_bounds_stats(c, __builtin_return_address(0));
+        return;
+    }
     if (verify_xform()) {
         /* the outputs are the boxes the object points at */
         static uint32_t checked, bad;
@@ -1126,6 +1482,7 @@ int rt_native_off(const char *name)
 }
 void f_9a65c4_orig(Ctx *c);
 static Ctx *volatile g_par_wc;     /* par_run's worker's (the game thread: any other) */
+Ctx *par_worker_ctx(void) { return g_par_wc; }
 /* ---- The object's render position hook (O+0x2b8, slot 0x60), called with x0 the hook, x1 the
  * object, x2 the position, x3 the scale, x4 the angle, x5 a bool out, s0 a shift. The spark tower's,
  * TowerScrollingGameAnimRenderPosModifier::ModifyRenderPos (0x100728850), done here: the sprite's
@@ -1970,9 +2327,14 @@ static void caller_count_(CallerHist *h, const void *ra)
 
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c);
 static int native_off_rwt;        /* MINA_NO_NATIVES covers GameAnim::RecalcWorldTransform: through its entry */
+int g_ts_rwt;                  /* (tower.c's MINA_TOWER_STATS: inside the tower's RefreshWorldTransform) */
+void ts_comp_note(uint32_t fn, uint64_t ins);
 static void refresh_world_transform(Ctx *c)
 {
     GM_BEGIN;
+    const int ts = g_ts_rwt == 1;
+    if (ts)
+        g_ts_rwt = 2;          /* (the nested ones are in their component's count) */
     {
         static int init;
         if (!init) {
@@ -2053,13 +2415,18 @@ static void refresh_world_transform(Ctx *c)
             c->x[0] = comp;
             c->x[1] = E + 0xc0;
             c->x[2] = sp + 0x50;
+            const uint64_t i0 = ts ? v3k_icount() : 0;
             if (fn == 0x19a65c4 && !native_off_rwt)   /* GameAnim::RecalcWorldTransform: the native, directly */
                 nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(c);
             else
                 RT_CALL_IC(c, fn, ic);
+            if (ts)
+                ts_comp_note((uint32_t)fn, v3k_icount() - i0);
         }
     }
     c->sp = saved_sp;
+    if (ts)
+        g_ts_rwt = 1;
 }
 extern uint64_t g_zone_us[8];
 static inline int zones_on(void);
@@ -2767,24 +3134,12 @@ static int rpu_memo_pre(uint8_t *gm_, uint64_t RP, uint32_t *in_len)
     return 0;
 }
 uint64_t g_rpu_slots;     /* object slots looked at, all calls (MINA_FPS logs it) */
+static uint64_t rpu_sort_ic[2];     /* the sorts' instructions by thread (MINA_BREAKDOWN) */
 static int g_rpu_old = -1;
-/* one view of a pass (camera at RP + 0x10 + 8v): its planes, the scan of the pass's objects, the
- * sort. fr: 0x80 bytes of the thread's guest stack (c->sp is fr), T: the thread's state. On the
- * worker (rpu_batch: passes whose key function is known), 1 when the view's lists are full: it
- * stops there, to be done again on the game thread (the lists grow). */
-static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, const uint64_t fr, RpuThr *T,
-                     const int stats, uint64_t *t_scan)
+/* a view's camera: its inverse at fr + 0x20 (the game's ycMtx4::Inverted, or the thread's cache of
+ * the cameras seen), its planes (rpu_view's part before the scan) */
+static CamCache *rpu_cam(Ctx *c, uint8_t *gm_, const uint64_t cam, const uint64_t fr, RpuThr *T, const int stats)
 {
-    const uint64_t cam = lp(RP + 0x10 + 8 * v);
-    if (!cam)
-        return 0;
-    if (stats)
-        rpu.views++;
-    if (__builtin_expect(g_cull_axis < 0, 0)) {
-        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
-        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
-    }
-    const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
     const float *A = GP(cam), *B = GP(cam + 0x40);
     /* the camera's matrices (A, B: 128 bytes) seen in an earlier call: its
      * inverse and planes again (the passes of a frame share a few cameras) */
@@ -2859,6 +3214,28 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         cc->soa[6][k] = on ? act[k].w : -__builtin_inff();
     }
     }
+    return cc;
+}
+/* one view of a pass (camera at RP + 0x10 + 8v): its planes, the scan of the pass's objects, the
+ * sort. fr: 0x80 bytes of the thread's guest stack (c->sp is fr), T: the thread's state. On the
+ * worker (rpu_batch: passes whose key function is known), 1 when the view's lists are full: it
+ * stops there, to be done again on the game thread (the lists grow). */
+static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, const uint64_t fr, RpuThr *T,
+                     const int stats, uint64_t *t_scan)
+{
+    const uint64_t cam = lp(RP + 0x10 + 8 * v);
+    if (!cam)
+        return 0;
+    if (stats)
+        rpu.views++;
+    if (__builtin_expect(g_cull_axis < 0, 0)) {
+        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
+        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
+    }
+    const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
+    CamCache *cc = rpu_cam(c, gm_, cam, fr, T, stats);
+    const PlaneA *act = cc->act;
+    const int nact = cc->nact;
     /* the planes by axis (MINA_NO_CULL_AXIS=1: never; MINA_CULL_AB=1: by turns of 512 views) */
     const int axis = cc->axis.ok && g_cull_axis && !(g_cull_ab && (++g_cull_turn & 512));
     const float *Binv = GP(fr + 0x20);
@@ -3055,14 +3432,448 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         rpu.scan_us += t_sort - *t_scan;
         rpu.sorted += n;
     }
-    if (lp(RP + 0x128) != 0x11e0ae4 && n >= 2)
+    if (lp(RP + 0x128) != 0x11e0ae4 && n >= 2) {
+        const uint64_t ic0 = g_bd > 0 ? v3k_icount() : 0;
         rpu_sort(gm_, RP, v, n, T);
+        if (g_bd > 0)
+            rpu_sort_ic[T != &rpu_thr[0]] += v3k_icount() - ic0;
+    }
     memcpy(GP(RP + 0x1c8 + 8 * v), &(uint64_t){ n }, 8);
     if (stats) {
         *t_scan = now_us();
         rpu.sort_us += *t_scan - t_sort;
     }
     return 0;
+}
+
+static int par_worker_on;
+static const uint32_t rpu_seq[26];
+/* ---- the big view split by pages (Game::Update's batch, rpu_batch). In the spark tower's heavy
+ * stretch one view (pass 0x60516a8: ~4500 objects) held ~85-90% of the passes' work, all on one
+ * thread. Its pages go in RPS_CH ranges (about as many objects each), units of par_run like the
+ * views: each range's scan (the same cull and keys as rpu_view, which calls no game code for the
+ * known key functions) into host lists of its own - every object's box, the visible ones' keys,
+ * objects and boxes - and its visible ones sorted by (key, position from last to first). Then here,
+ * in page order: the two bounds grown over the boxes one after the other (grow4: the order
+ * matters), the lists written (merged: the game's sort orders by key, ties by position from last to
+ * first, a total order, so the ranges' sorted runs merged give the same lists; a tie between ranges
+ * takes the later range first), the count. When the lists would grow (more visible objects than
+ * their room) or the sort is the game's buffers' (more than RPU_MAXN), the visible objects go into
+ * the lists in scan order, growing them where the game's scan does, then rpu_sort as before.
+ * The camera (ycMtx4::Inverted on a miss) is done here first. MINA_NO_RPU_SPLIT=1: not split.
+ * MINA_VERIFY_RPU_PAR=1 compares each such pass with the one-thread path, every frame. */
+enum { RPS_CH = 4, RPS_MIN = 1536 };
+/* ranges (MINA_RPU_SPLIT_CH, 2..4, default 2) and the first one's share of the objects in percent
+ * (MINA_RPU_SPLIT_FIRST, default 50; the game thread takes it, the worker the next and the rest) */
+static int rps_nch = -1, rps_first = 50;
+typedef struct {
+    uint32_t pg0, pg1, n_all, n_vis, cap, mn, mcap;
+    uint32_t *vis_box, *vis_key, *vis_obj, *mkeys;
+    uint16_t *morder;
+    uint64_t *pa, *pb, *srt;
+    uint64_t slots;
+} RpsChunk;
+typedef struct {
+    int on;
+    uint8_t k, v;
+    uint32_t sortfn, layers, skip_flag, objs, cost[RPS_CH];
+    int axis;
+    float cp[3], cd[3];
+    float ab[8];            /* the bounds of all objects (rps_allbounds): center 3, -, extent 3, - */
+    CamCache cc;
+    RpsChunk ch[RPS_CH];
+} RpsView;
+static RpsView rps;
+static uint64_t rps_views, rps_fallback;
+/* MINA_RPU_SPLIT_AB=1: split and not by turns, batch by batch: the game thread's time (par_run and
+ * the join) and its guest instructions (Vita3K-icount) for each, logged every 256 batches with a
+ * view of RPS_MIN objects or more */
+static int rps_ab = -1, rps_ab_turn, rps_ab_min;   /* MINA_RPU_SPLIT_AB=N: batches whose big view has N objects or more */
+static uint64_t rps_ab_us[2], rps_ab_ins[2], rps_ab_n[2], rps_ab_join, rps_ab_wait[2], rps_ab_units[2], rps_ab_wunits[2];
+static void rps_reserve(RpsChunk *C, uint32_t n)
+{
+    if (C->cap >= n)
+        return;
+    C->cap = n + 256;
+    C->vis_box = realloc(C->vis_box, 4 * (size_t)C->cap);
+    C->vis_key = realloc(C->vis_key, 4 * (size_t)C->cap);
+    C->vis_obj = realloc(C->vis_obj, 4 * (size_t)C->cap);
+    C->pa = realloc(C->pa, 8 * (size_t)C->cap);
+    C->pb = realloc(C->pb, 8 * (size_t)C->cap);
+}
+/* a range's visible objects sorted by (key, ~position): the last order kept (the same keys:
+ * the same order; else the last order checked for strictly increasing pairs, as rpu_sort) */
+static void rps_sort(RpsChunk *C)
+{
+    const uint32_t n = C->n_vis;
+    const uint32_t *keys = C->vis_key;
+    uint64_t *pa = C->pa, *pb = C->pb;
+    for (uint32_t j = 0; j < n; j++)
+        pa[j] = (uint64_t)keys[j] << 32 | (uint32_t)~j;
+    C->srt = pa;
+    if (n < 2)
+        return;
+    uint32_t i;
+    for (i = 1; i < n && pa[i - 1] < pa[i]; i++)
+        ;
+    if (i == n)
+        return;
+    if (C->mn == n) {
+        if (!memcmp(C->mkeys, keys, 4 * (size_t)n)) {
+            for (uint32_t j = 0; j < n; j++)
+                pb[j] = pa[C->morder[j]];
+            C->srt = pb;
+            return;
+        }
+        uint32_t j;
+        pb[0] = pa[C->morder[0]];
+        for (j = 1; j < n; j++) {
+            pb[j] = pa[C->morder[j]];
+            if (!(pb[j - 1] < pb[j]))
+                break;
+        }
+        if (j == n) {
+            memcpy(C->mkeys, keys, 4 * (size_t)n);
+            C->srt = pb;
+            return;
+        }
+    }
+    uint64_t *src = pa, *dst = pb;
+    for (uint32_t w = 1; w < n; w *= 2) {
+        for (uint32_t s0 = 0; s0 < n; s0 += 2 * w) {
+            const uint32_t mid = s0 + w < n ? s0 + w : n, end = s0 + 2 * w < n ? s0 + 2 * w : n;
+            uint32_t x = s0, y = mid, d = s0;
+            while (x < mid && y < end)
+                dst[d++] = src[x] < src[y] ? src[x++] : src[y++];
+            while (x < mid)
+                dst[d++] = src[x++];
+            while (y < end)
+                dst[d++] = src[y++];
+        }
+        uint64_t *t = src;
+        src = dst;
+        dst = t;
+    }
+    C->srt = src;
+    if (C->mcap < n) {
+        C->mcap = n + 256;
+        C->mkeys = realloc(C->mkeys, 4 * (size_t)C->mcap);
+        C->morder = realloc(C->morder, 2 * (size_t)C->mcap);
+    }
+    memcpy(C->mkeys, keys, 4 * (size_t)n);
+    for (uint32_t j = 0; j < n; j++)
+        C->morder[j] = (uint16_t)~(uint32_t)src[j];
+    C->mn = n;
+}
+/* the bounds of all the view's objects, page after page (a unit of its own: every object's box,
+ * the order of the scan; it needs nothing of the cull) */
+static void rps_allbounds(uint8_t *gm_)
+{
+    RpsView *S = &rps;
+    const uint64_t RP = rpu_seq[S->k];
+    const float neg_max = hexf(0xfe7fffff);
+    float32x4_t abc = vdupq_n_f32(0.0f), abe = vdupq_n_f32(neg_max);
+    const uint32_t np = (uint32_t)lp(RP + 0x138);
+    for (uint32_t pg = 0; pg < np; pg++) {
+        const uint32_t pages = (uint32_t)lp(RP + 0x130);
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        const uint32_t *slot = GP(page);
+        const float *box = GP(page + 0x4800);
+        for (uint32_t j = 0; left; j++, slot += 2, box += 6) {
+            if (!slot[0])
+                continue;
+            left--;
+            grow4(&abc, &abe, vld1q_f32(box), vld1q_f32(box + 3));
+        }
+    }
+    vst1q_f32(S->ab, abc);
+    vst1q_f32(S->ab + 4, abe);
+}
+/* one range of pages: rpu_view's loop, into the range's lists (no game code, no guest writes) */
+static void rps_scan(uint8_t *gm_, int ci)
+{
+    RpsView *S = &rps;
+    RpsChunk *C = &S->ch[ci];
+    const uint64_t RP = rpu_seq[S->k];
+    const CamCache *cc = &S->cc;
+    const PlaneA *act = cc->act;
+    const int nact = cc->nact, axis = S->axis;
+    const uint32_t layers = S->layers, skip_flag = S->skip_flag, sortfn = S->sortfn;
+    const float cp0 = S->cp[0], cp1 = S->cp[1], cp2 = S->cp[2], cd0 = S->cd[0], cd1 = S->cd[1], cd2 = S->cd[2];
+    uint32_t na = 0, nv = 0;
+    uint32_t *const vis_box = C->vis_box, *const vis_key = C->vis_key,
+                   *const vis_obj = C->vis_obj;
+    uint64_t slots = 0;
+    for (uint32_t pg = C->pg0; pg < C->pg1; pg++) {
+        const uint32_t pages = (uint32_t)lp(RP + 0x130);
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        uint32_t cullm = 0;
+        uint32_t j = 0;
+        for (; left; j++) {
+            if (!(j & 15) && nact) {
+                if (axis)
+                    cullm = cull16_axis(GP(page + 0x4800 + 0x18 * j), &cc->axis, act, nact);
+                else
+                    cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
+            }
+            const uint32_t obj = rt_ld32(GP(page + 8 * j));
+            if (!obj)
+                continue;
+            left--;
+            const uint32_t boxa = page + 0x4800 + 0x18 * j;
+            na++;
+            const uint8_t layer = *(uint8_t *)GP(page + 8 * j + 0x6001);
+            if (!(layers & layer))
+                continue;
+            const uint64_t fa = page + 8 * j + 0x6000;
+            const uint8_t f = *(uint8_t *)GP(fa);
+            if (f & skip_flag)
+                continue;
+            if ((f & 1) && (cullm >> (j & 15) & 1))
+                continue;
+            const float *box = GP(boxa);
+            uint32_t key;
+            if (f & 6) {
+                key = (f >> 1 & 1) - 1u;
+            } else if (sortfn == 0x11e0ae4u) {
+                key = 0;
+            } else {
+                float kf;
+                if (sortfn == 0x11e28e0u) {
+                    kf = box[2] + 100.0f;
+                } else {
+                    kf = (box[0] - cp0) * cd0;
+                    const float k1 = (box[1] - cp1) * cd1, k2 = (box[2] - cp2) * cd2;
+                    kf = kf + k1;
+                    kf = kf + k2;
+                    kf = ldfp(fa + 4) + kf;
+                }
+                if (sortfn == 0x11e28e0u)
+                    kf = kf + ldfp(fa + 4);
+                kf = kf > 0.0f ? kf : 0.0f;
+                memcpy(&key, &kf, 4);
+                if (sortfn != 0x11e2894u)
+                    key = ~key;
+            }
+            vis_key[nv] = key;
+            vis_obj[nv] = obj;
+            vis_box[nv] = boxa;
+            nv++;
+        }
+        slots += j;
+    }
+    C->n_all = na;
+    C->n_vis = nv;
+    C->slots = slots;
+    if (sortfn != 0x11e0ae4u)
+        rps_sort(C);
+}
+/* the split view set up here before the batch: 1 when it is split */
+static int rps_setup(Ctx *c, uint8_t *gm_, int k, uint32_t v, uint32_t objs)
+{
+    static int off = -1;
+    if (off < 0) {
+        off = getenv("MINA_NO_RPU_SPLIT") != NULL;
+        const char *e = getenv("MINA_RPU_SPLIT_CH");
+        rps_nch = e ? atoi(e) : 2;
+        rps_nch = rps_nch < 2 ? 2 : rps_nch > RPS_CH ? RPS_CH : rps_nch;
+        e = getenv("MINA_RPU_SPLIT_FIRST");
+        rps_first = e ? atoi(e) : 50;
+        rps_first = rps_first < 10 ? 10 : rps_first > 90 ? 90 : rps_first;
+        rt_log("[rpu] the big view split: %s (%d ranges, the first %d%%)\n", off ? "off" : "on", rps_nch, rps_first);
+    }
+    if (off || g_rpu_old || objs < RPS_MIN || rps.on || !par_worker_on)
+        return 0;
+    if (rps_ab > 0 && rps_ab_turn)
+        return 0;
+    const uint64_t RP = rpu_seq[k], cam = lp(RP + 0x10 + 8 * v);
+    if (__builtin_expect(g_cull_axis < 0, 0)) {
+        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
+        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
+    }
+    if (g_cull_ab)
+        return 0;
+    const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
+    c->sp = fr;
+    CamCache *cc = rpu_cam(c, gm_, cam, fr, &rpu_thr[0], 0);
+    c->sp = saved_sp;
+    RpsView *S = &rps;
+    S->cc = *cc;
+    S->axis = cc->axis.ok && g_cull_axis;
+    const float *Binv = GP(fr + 0x20);
+    S->cp[0] = Binv[12];
+    S->cp[1] = Binv[13];
+    S->cp[2] = Binv[14];
+    memcpy(S->cd, GP(cam + 0x10c), 12);
+    {   /* (rpu_view leaves them on the guest stack: the same) */
+        float *campos = GP(fr), *camdir = GP(fr + 0x10);
+        memcpy(campos, S->cp, 12);
+        memcpy(camdir, S->cd, 12);
+    }
+    S->k = (uint8_t)k;
+    S->v = (uint8_t)v;
+    S->sortfn = (uint32_t)lp(RP + 0x128);
+    S->layers = *(uint8_t *)GP(RP + 0x8);
+    S->skip_flag = ((1u << v) & *(uint8_t *)GP(RP + 0x9)) ? 8 : 0;
+    S->objs = objs;
+    /* the ranges: the first rps_first percent of the objects, the rest in equal parts */
+    const uint32_t pages = (uint32_t)lp(RP + 0x130), np = (uint32_t)lp(RP + 0x138);
+    uint32_t pg = 0, acc = 0;
+    const uint32_t first = (uint32_t)((uint64_t)objs * rps_first / 100);
+    for (int ci = 0; ci < RPS_CH; ci++) {
+        RpsChunk *C = &S->ch[ci];
+        C->pg0 = pg;
+        const uint32_t target = ci == 0 ? first : first + (uint32_t)((uint64_t)(objs - first) * ci / (rps_nch - 1));
+        uint32_t n = 0;
+        while (pg < np && ci < rps_nch && (ci == rps_nch - 1 || acc < target)) {
+            const uint32_t m = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+            acc += m;
+            n += m;
+            pg++;
+        }
+        C->pg1 = pg;
+        C->n_all = C->n_vis = 0;
+        C->slots = 0;
+        S->cost[ci] = n + 1;
+        rps_reserve(C, n + 1);
+    }
+    S->on = 1;
+    rps_views++;
+    return 1;
+}
+/* after the batch: bounds, lists, count, in page order (here) */
+static void rps_join(Ctx *c, uint8_t *gm_)
+{
+    RpsView *S = &rps;
+    S->on = 0;
+    const uint64_t RP = rpu_seq[S->k];
+    const uint32_t v = S->v;
+    const float neg_max = hexf(0xfe7fffff);
+    float32x4_t vcc = vdupq_n_f32(0.0f), vce = vdupq_n_f32(neg_max);
+    uint32_t N = 0;
+    for (int ci = 0; ci < RPS_CH; ci++) {
+        const RpsChunk *C = &S->ch[ci];
+        for (uint32_t i = 0; i < C->n_vis; i++) {
+            const float *box = GP(C->vis_box[i]);
+            grow4(&vcc, &vce, vld1q_f32(box), vld1q_f32(box + 3));
+        }
+        N += C->n_vis;
+        rpu_thr[0].slots += C->slots;
+    }
+    {
+        float ab[8];
+        float *abm = GP(RP + 0xb0 + 0x18 * v);
+        memcpy(ab, S->ab, sizeof ab);
+        abm[0] = ab[0]; abm[1] = ab[1]; abm[2] = ab[2];
+        abm[3] = ab[4]; abm[4] = ab[5]; abm[5] = ab[6];
+        static int poison = -1;
+        if (poison < 0)
+            poison = getenv("MINA_POISON_ALLBOUNDS") != NULL;
+        if (poison)
+            for (int k = 0; k < 6; k++)
+                abm[k] = __builtin_nanf("");
+        float *vb = GP(RP + 0x150 + 0x18 * v);
+        vst1q_f32(ab, vcc);
+        vst1q_f32(ab + 4, vce);
+        vb[0] = ab[0]; vb[1] = ab[1]; vb[2] = ab[2];
+        vb[3] = ab[4]; vb[4] = ab[5]; vb[5] = ab[6];
+    }
+    const uint32_t cap = (uint32_t)lp(RP + 0x148);
+    const int nullsort = S->sortfn == 0x11e0ae4u;
+    if (N > cap || N > RPU_MAXN || nullsort || N < 2) {
+        /* in scan order, the lists growing where the scan grows them, then the sort as before */
+        if (N > cap || N > RPU_MAXN)
+            rps_fallback++;
+        const uint64_t saved_sp = c->sp;
+        c->sp = saved_sp - 0x80;
+        uint32_t n = 0, cp = cap;
+        uint32_t *keyl = GP(lp(RP + 0x1f0 + 8 * v));
+        uint8_t *objl = GP(lp(RP + 0x218 + 8 * v));
+        for (int ci = 0; ci < RPS_CH; ci++) {
+            const RpsChunk *C = &S->ch[ci];
+            for (uint32_t i = 0; i < C->n_vis; i++) {
+                if (n == cp) {
+                    c->x[0] = RP;
+                    c->x[1] = (uint64_t)n * 2;
+                    f_1e0ca0(c);
+                    cp = (uint32_t)lp(RP + 0x148);
+                    keyl = GP(lp(RP + 0x1f0 + 8 * v));
+                    objl = GP(lp(RP + 0x218 + 8 * v));
+                }
+                memcpy((uint8_t *)keyl + 4 * (size_t)n, &C->vis_key[i], 4);
+                const uint64_t o64 = C->vis_obj[i];
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+                n++;
+            }
+        }
+        c->sp = saved_sp;
+        if (!nullsort && N >= 2)
+            rpu_sort(gm_, RP, v, N, &rpu_thr[0]);
+    } else {
+        /* the ranges' runs merged: the smallest key first, a tie to the later range */
+        uint8_t *keyl = GP(lp(RP + 0x1f0 + 8 * v));
+        uint8_t *objl = GP(lp(RP + 0x218 + 8 * v));
+        uint32_t h[RPS_CH] = { 0 };
+        if (rps_nch == 2) {
+            const RpsChunk *A = &S->ch[0], *B = &S->ch[1];
+            const uint64_t *sa = A->srt, *sb = B->srt;
+            const uint32_t na = A->n_vis, nb = B->n_vis;
+            uint32_t x = 0, y = 0, n = 0;
+            while (x < na && y < nb) {
+                const uint32_t ka = (uint32_t)(sa[x] >> 32), kb = (uint32_t)(sb[y] >> 32);
+                uint32_t kk, o;
+                if (kb <= ka) {          /* a tie: the later range first */
+                    kk = kb;
+                    o = B->vis_obj[~(uint32_t)sb[y++]];
+                } else {
+                    kk = ka;
+                    o = A->vis_obj[~(uint32_t)sa[x++]];
+                }
+                memcpy(keyl + 4 * (size_t)n, &kk, 4);
+                const uint64_t o64 = o;
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+                n++;
+            }
+            for (; x < na; x++, n++) {
+                const uint32_t kk = (uint32_t)(sa[x] >> 32);
+                const uint64_t o64 = A->vis_obj[~(uint32_t)sa[x]];
+                memcpy(keyl + 4 * (size_t)n, &kk, 4);
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+            }
+            for (; y < nb; y++, n++) {
+                const uint32_t kk = (uint32_t)(sb[y] >> 32);
+                const uint64_t o64 = B->vis_obj[~(uint32_t)sb[y]];
+                memcpy(keyl + 4 * (size_t)n, &kk, 4);
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+            }
+        } else
+        for (uint32_t n = 0; n < N; n++) {
+            int best = -1;
+            uint32_t bk = 0;
+            for (int ci = RPS_CH - 1; ci >= 0; ci--) {
+                const RpsChunk *C = &S->ch[ci];
+                if (h[ci] == C->n_vis)
+                    continue;
+                const uint32_t kk = (uint32_t)(C->srt[h[ci]] >> 32);
+                if (best < 0 || kk < bk) {
+                    best = ci;
+                    bk = kk;
+                }
+            }
+            RpsChunk *C = &S->ch[best];
+            const uint32_t at = ~(uint32_t)C->srt[h[best]++];
+            memcpy(keyl + 4 * (size_t)n, &bk, 4);
+            const uint64_t o64 = C->vis_obj[at];
+            memcpy(objl + 8 * (size_t)n, &o64, 8);
+        }
+    }
+    memcpy(GP(RP + 0x1c8 + 8 * v), &(uint64_t){ N }, 8);
 }
 
 static void render_pass_update(Ctx *c)
@@ -3178,8 +3989,8 @@ static const uint32_t rpu_seq[26] = {
     0x604f200, 0x604e610, 0x60516a8, 0x604f460, 0x604f6c0, 0x604fb80, 0x604fde0, 0x604d6e8, 0x604f920,
     0x604d9c0, 0x604d460, 0x6050040, 0x6039ff0, 0x60453a0, 0x6045600, 0x6045140, 0x6045860,
 };
-typedef struct { uint8_t k, v, redo; uint32_t cost; } RpuUnit;
-static RpuUnit rpu_units[26 * 5];
+typedef struct { uint8_t k, v, redo, ch; uint32_t cost; } RpuUnit;   /* ch: a range of the split view (0xff: none) */
+static RpuUnit rpu_units[26 * 5 + 8];
 static uint8_t *rpu_pend[26];            /* each pass's inputs for its memo (rpu_gbuf serves one pass) */
 static uint32_t rpu_pend_cap[26], rpu_in_len[26];
 static uint64_t rpu_lists_before[26];
@@ -3198,7 +4009,7 @@ static volatile ParFn par_fn;
 /* job number << 22 | units << 11 | next unit */
 static volatile uint32_t par_claim;
 static volatile uint32_t par_ndone, par_by_worker;
-static int par_worker_on = -1;
+static int par_worker_on = -1;     /* (declared above: rps_setup) */
 static int par_take(uint32_t job)
 {
     uint32_t v = __atomic_load_n(&par_claim, __ATOMIC_ACQUIRE);
@@ -3228,6 +4039,10 @@ static int par_worker_main(SceSize args, void *argp)
     wc->thread_id = par_wtid;
     g_par_wc = wc;
     for (;;) {
+        {
+            void ains_snapshot(int k);
+            ains_snapshot(2);
+        }
         if (sceKernelWaitSema(par_sem, 1, NULL) < 0)
             break;
         const uint32_t job = __atomic_load_n(&par_claim, __ATOMIC_ACQUIRE) >> 22;
@@ -3277,6 +4092,8 @@ static void par_start(Ctx *c)
 #endif
 }
 volatile int g_par_active;     /* par_run with the worker (MINA_VERIFY_URF=2's log) */
+static int g_par_wait_on;         /* (MINA_RPU_SPLIT_AB) the game thread's instructions waiting for the worker */
+static uint64_t g_par_wait_ins;
 static void par_run(Ctx *c, ParFn fn, int n)
 {
     static uint32_t job;
@@ -3323,8 +4140,11 @@ static void par_run(Ctx *c, ParFn fn, int n)
     c->sp = sp;
     __atomic_fetch_add(&par_ndone, (uint32_t)mine, __ATOMIC_RELEASE);
     const uint64_t tb = bd ? bd_now() : 0;
+    const uint64_t wi0 = g_par_wait_on ? v3k_icount() : 0;
     while (__atomic_load_n(&par_ndone, __ATOMIC_ACQUIRE) < (uint32_t)n)
         __asm__ volatile("yield");
+    if (g_par_wait_on)
+        g_par_wait_ins += v3k_icount() - wi0;
     if (bd) {
         const uint64_t tc = bd_now();
         bd_par_us[tag] += tc - ta;
@@ -3336,17 +4156,60 @@ static void par_run(Ctx *c, ParFn fn, int n)
     g_par_active = 0;
 }
 
+/* MINA_BREAKDOWN: Game::Update's views by their rank (0: the biggest, taken first; 1; the others):
+ * instructions (the icount app), those of the sort, objects of the pass, visible ones, which thread */
+static uint64_t rpu_r_ic[3], rpu_r_sort[3], rpu_r_objs[3], rpu_r_vis[3], rpu_r_n[3], rpu_r_gt[3];
 static void rpu_par_unit(Ctx *c, int i, int thr)
 {
     GM_BEGIN;
     RpuUnit *u = &rpu_units[i];
+    if (u->ch != 0xff) {
+        if (u->ch == 0x80)
+            rps_allbounds(gm_);
+        else
+            rps_scan(gm_, u->ch);
+        if (thr)
+            rpu_by_worker++;
+        return;
+    }
     const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
     c->sp = fr;
     uint64_t t = 0;
+    const int bd = g_bd > 0;
+    const uint64_t ic0 = bd ? v3k_icount() : 0;
+    if (bd)
+        rpu_sort_ic[thr] = 0;
     u->redo = rpu_view(c, gm_, rpu_seq[u->k], u->v, fr, &rpu_thr[thr], 0, &t);
+    if (bd) {
+        const int r = i < 2 ? i : 2;
+        rpu_r_ic[r] += v3k_icount() - ic0;
+        rpu_r_sort[r] += rpu_sort_ic[thr];
+        rpu_r_objs[r] += u->cost - 1;
+        rpu_r_vis[r] += lp(rpu_seq[u->k] + 0x1c8 + 8 * u->v);
+        rpu_r_n[r]++;
+        rpu_r_gt[r] += !thr;
+        if (i == 0) {
+            static uint32_t seen;
+            if (seen++ % 4096 == 0)
+                rt_log("[bd] the biggest view: pass %u (%#x) view %u, %u objects\n", u->k, rpu_seq[u->k], u->v, u->cost - 1);
+        }
+    }
     if (thr)
         rpu_by_worker++;
     c->sp = saved_sp;
+}
+static void rpu_rank_report(int frames)
+{
+    static const char *const rn[3] = { "the biggest", "the second", "the others" };
+    for (int r = 0; r < 3; r++) {
+        if (!rpu_r_n[r])
+            continue;
+        const double N = (double)rpu_r_n[r];
+        rt_log("[bd] Game::Update's views, %s: %.2f a frame, each %.1f k instructions (sort %.1f k), %.0f objects, %.0f visible; "
+               "%.0f%% on the game thread\n", rn[r], N / frames, rpu_r_ic[r] / N / 1000, rpu_r_sort[r] / N / 1000,
+               rpu_r_objs[r] / N, rpu_r_vis[r] / N, 100.0 * rpu_r_gt[r] / N);
+        rpu_r_ic[r] = rpu_r_sort[r] = rpu_r_objs[r] = rpu_r_vis[r] = rpu_r_n[r] = rpu_r_gt[r] = 0;
+    }
 }
 static void rpu_run_pass(Ctx *c, uint64_t P)
 {
@@ -3423,7 +4286,11 @@ static int rpu_batch(Ctx *c)
         return 0;
     GM_BEGIN;
     const uint64_t t0 = now_us();
-    int nu = 0;
+    int nu = 0, big = 0;
+    if (rps_ab < 0) {
+        rps_ab = getenv("MINA_RPU_SPLIT_AB") != NULL;
+        rps_ab_min = rps_ab ? atoi(getenv("MINA_RPU_SPLIT_AB")) : 0;
+    }
     for (int k = 0; k < 26; k++) {
         const uint64_t P = rpu_seq[k];
         rpu_did[k] = 0;
@@ -3448,6 +4315,8 @@ static int rpu_batch(Ctx *c)
         const uint32_t pages = (uint32_t)lp(P + 0x130), np = (uint32_t)lp(P + 0x138);
         for (uint32_t pg = 0; pg < np; pg++)
             objs += *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (objs >= (uint32_t)rps_ab_min && objs >= RPS_MIN && rpu_known_sort((uint32_t)lp(P + 0x128)))
+            big = 1;
         if (!rpu_known_sort((uint32_t)lp(P + 0x128))) {
             rpu_run_pass(c, P);
             continue;
@@ -3456,18 +4325,33 @@ static int rpu_batch(Ctx *c)
         for (uint32_t v = 0; v < 5; v++) {
             if (!lp(P + 0x10 + 8 * v))
                 continue;
-            int at = nu++;
-            while (at && rpu_units[at - 1].cost < objs + 1) {    /* the biggest first, else in order */
-                rpu_units[at] = rpu_units[at - 1];
-                at--;
+            const int split = rps_setup(c, gm_, k, v, objs);
+            for (int ch = 0; ch < (split ? rps_nch + 1 : 1); ch++) {
+                const uint32_t cost = !split ? objs + 1 : ch < rps_nch ? rps.cost[ch] : objs / 4 + 1;
+                int at = nu++;
+                while (at && rpu_units[at - 1].cost < cost) {    /* the biggest first, else in order */
+                    rpu_units[at] = rpu_units[at - 1];
+                    at--;
+                }
+                rpu_units[at] = (RpuUnit){ (uint8_t)k, (uint8_t)v, 0,
+                                           !split ? 0xff : ch < rps_nch ? (uint8_t)ch : 0x80, cost };
             }
-            rpu_units[at] = (RpuUnit){ (uint8_t)k, (uint8_t)v, 0, objs + 1 };
         }
     }
     rpu_units_all += nu;
     const uint64_t t1 = now_us();
+    const uint64_t i1 = rps_ab > 0 ? v3k_icount() : 0;
+    g_par_wait_on = rps_ab > 0;
+    g_par_wait_ins = 0;
+    const uint32_t byw0 = rpu_by_worker;
     par_tag = 1;
     par_run(c, rpu_par_unit, nu);
+    if (rps.on) {
+        const uint64_t j0 = rps_ab > 0 ? v3k_icount() : 0;
+        rps_join(c, gm_);
+        if (rps_ab > 0)
+            rps_ab_join += v3k_icount() - j0;
+    }
     const uint64_t t2 = now_us();
     for (int u = 0; u < nu; u++)          /* the views whose lists were full on the worker */
         if (rpu_units[u].redo) {
@@ -3478,6 +4362,33 @@ static int rpu_batch(Ctx *c)
     const uint64_t t3 = now_us();
     rpu_t_pre += t1 - t0;
     rpu_t_mine += t2 - t1;
+    if (rps_ab > 0 && big) {
+        const int m = rps_ab_turn;
+        rps_ab_us[m] += t2 - t1;
+        rps_ab_ins[m] += v3k_icount() - i1 - g_par_wait_ins;
+        rps_ab_wait[m] += g_par_wait_ins;
+        rps_ab_units[m] += nu;
+        rps_ab_wunits[m] += rpu_by_worker - byw0;
+        if (++rps_ab_n[m] == 256 && rps_ab_n[!m] >= 256) {
+            rt_log("[rpu] split by turns, per batch with a big view: split %.3f ms, %.0f instructions on the game "
+                   "thread (the join %.0f); not split %.3f ms, %.0f instructions (%llu split views, %llu by the scan's order)\n",
+                   rps_ab_us[0] / 256000.0, rps_ab_ins[0] / 256.0, rps_ab_join / 256.0, rps_ab_us[1] / 256000.0,
+                   rps_ab_ins[1] / (double)rps_ab_n[1], (unsigned long long)rps_views, (unsigned long long)rps_fallback);
+            memset(rps_ab_us, 0, sizeof rps_ab_us);
+            memset(rps_ab_ins, 0, sizeof rps_ab_ins);
+            rt_log("[rpu]   waiting for the worker: split %.0f instructions, not split %.0f; units %.1f (worker %.1f) and %.1f "
+                   "(worker %.1f)\n", rps_ab_wait[0] / 256.0, rps_ab_wait[1] / (double)rps_ab_n[1], rps_ab_units[0] / 256.0,
+                   rps_ab_wunits[0] / 256.0, rps_ab_units[1] / (double)rps_ab_n[1], rps_ab_wunits[1] / (double)rps_ab_n[1]);
+            memset(rps_ab_wait, 0, sizeof rps_ab_wait);
+            memset(rps_ab_units, 0, sizeof rps_ab_units);
+            memset(rps_ab_wunits, 0, sizeof rps_ab_wunits);
+            memset(rps_ab_n, 0, sizeof rps_ab_n);
+            rps_ab_join = 0;
+        }
+    }
+    g_par_wait_on = 0;
+    if (rps_ab > 0)
+        rps_ab_turn = !rps_ab_turn;
     rpu_t_wait += t3 - t2;
     for (int k = 0; k < 26; k++) {
         const uint64_t P = rpu_seq[k];
@@ -3849,6 +4760,7 @@ void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
  * +0xf8's), the tile's +0xa0 object and its listeners, +0xa8's position, the barriers' anims. */
 void f_721e44_orig(Ctx *c);
 void f_723f7c_orig(Ctx *c);
+void f_1b4914(Ctx *c);
 typedef struct { uint32_t self, entry, tiles, map, cells, quarter, age; int32_t whole, w[10]; } TowerKey;
 static TowerKey g_tower[4];
 void nat__ZN16TowerScrollingBg10ResetTilesEv(Ctx *c)
@@ -3991,7 +4903,618 @@ static void tower_take(uint32_t n, int k)
         for (uint32_t i = n; i-- > 0;)
             memcpy(G(tw_reg[i].at), tw_buf[0] + tw_reg[i].off, tw_reg[i].len);
 }
+/* ---- TowerScrollingBg::Update, the whole call in C (the calls where something moved) ------------
+ * The recompiled original line by line (0x100721e44): the manager's entry of the tower's name, the
+ * quarter of the angle, then every tile of the window (+0x180: rows +0x800, columns +0x7fc + 2) and
+ * each tile's anims (+0xc0 of them, 0x20 apart): visible or not (the row inside the map's), the
+ * palette (+0x814; the cell's for the anims after the first), the quarter, the cell's frame (the
+ * anim's frame list searched for the cell's id), the tile's +0xa0 object (the edge's offsets at
+ * +0xa8, the cell at +0xb0, its listeners' boxes); then the barriers (+0x7b0). The same loads,
+ * compares and stores, the same calls (ycPaletteTexture::Set, ycCutterAnimComponent::UpdateRenderFrame)
+ * in the same order with the same arguments, on 32-bit values where the arm64 code used 32-bit ones.
+ * In the climb a call where the angle crossed a quarter looks at ~1100 anims: the recompiled loop
+ * was ~360 guest instructions an anim besides the calls.
+ * MINA_NO_TOWER_FULL=1: the original. MINA_VERIFY_TOWER_FULL=1: each such call run both ways from
+ * the same memory with the two callees recorded, not run (their arguments and the anim's frame
+ * fields at each call), then the original for real: the calls and the memory the loop writes
+ * (MINA_VERIFY_TOWER's regions) compared. */
+#define TL8(a) (*(uint8_t *)G(a))
+#define TL32(a) rt_ld32(G(a))
+#define TL64(a) rt_ld64(G(a))
+static int tf_log;       /* (MINA_VERIFY_TOWER_FULL: each store's address and old bytes, to put back) */
+typedef struct { uint32_t a, n; uint8_t old[8], now[8]; } TfUndo;
+enum { TF_UNDO = 1 << 16 };
+static TfUndo *tf_undo;
+static uint32_t tf_n;
+static void tf_note(uint64_t a, uint32_t n)
+{
+    if (tf_n < TF_UNDO) {
+        tf_undo[tf_n].a = (uint32_t)a;
+        tf_undo[tf_n].n = n;
+        memcpy(tf_undo[tf_n].old, G(a), n);
+    }
+    tf_n++;
+}
+#define TS8(a, v) do { if (__builtin_expect(tf_log, 0)) tf_note((a), 1); *(uint8_t *)G(a) = (uint8_t)(v); } while (0)
+#define TS32(a, v) do { if (__builtin_expect(tf_log, 0)) tf_note((a), 4); rt_st32(G(a), (uint32_t)(v)); } while (0)
+#define TS64(a, v) do { if (__builtin_expect(tf_log, 0)) tf_note((a), 8); rt_st64(G(a), (uint64_t)(v)); } while (0)
+/* m mod w as the game's (sdiv, then the sign fixed): with no division when m is within (-w, w),
+ * the common case (no integer divide on the Cortex-A9: a library call) */
+static inline uint32_t tf_mod(uint32_t m, uint32_t w)
+{
+    if ((int32_t)w > 0 && (int32_t)m < (int32_t)w && (int32_t)m > -(int32_t)w)
+        return (int32_t)m < 0 ? m + w : m;
+    m = m - sdiv32(m, w) * w;
+    return (w & (uint32_t)((int32_t)m >> 31)) + m;
+}
+enum { PAL_TABLE = 0x1ddebb0u };
+static inline void tf_set(Ctx *c, uint64_t sp, uint64_t a0, uint64_t a1)
+{
+    c->x[0] = a0;
+    c->x[1] = a1;
+    c->sp = sp;
+    f_1b4914(c);
+}
+static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
+{
+    c->x[0] = a0;
+    c->sp = sp;
+    f_d3d2c(c);
+}
+/* 1: done; 0: a path left to the original (the +0x7d0 link of the second tower, no manager) */
+static uint64_t tf_searched;    /* (MINA_TOWER_STATS: the anims called twice in a row, after the frame search and the quarter) */
+uint32_t tf_double;
+static int tower_full(Ctx *c)
+{
+    const uint64_t O = c->x[0];
+    const uint64_t sp = c->sp - 0x140;
+    uint64_t x8 = TL64(O + 360), x9, x10, x11;
+    x9 = TL64(x8 + 1032);
+    if (x9 && !TL8(x9 + 56))
+        return 1;
+    if (TL8(O + 2072) && !TL64(O + 2000))
+        return 0;
+    x9 = TL64(O + 168);
+    if (!x9)
+        return 1;
+    x9 = TL64(x9 + 64);
+    if (!x9)
+        return 1;
+    const uint64_t mgr = TL64(x8 + 1032);
+    if (!mgr)
+        return 0;
+    x9 = TL64(x9);
+    const uint32_t id = x9 ? TL32(x9 + 48) : 0;
+    uint64_t E;
+    x10 = TL64(mgr + 112);
+    for (x11 = 0;;) {
+        if (!x10)
+            return 1;
+        E = x10 + TL64(mgr + 64) + TL64(mgr + 72) * x11;
+        if (TL32(E) == id)
+            break;
+        x11++;
+        if (x11 == TL64(x10 + 16)) {
+            x10 = TL64(x10 + 8);
+            x11 = 0;
+        }
+    }
+    /* L_721f24 */
+    const uint32_t angle_u = TL32(O + 368);
+    const float angle = u2f(angle_u);
+    float r = fmodf(angle, 1.0f);
+    {
+        const uint32_t fa = f2u(r);
+        /* (the arm64 code's fcmp/fcsel: 1 when below zero or unordered, not at zero) */
+        const float add = !(((int32_t)fa > 0 && fa <= 0x7f800000u) || (fa & 0x7fffffffu) == 0) ? 1.0f : 0.0f;
+        r = r + add;
+    }
+    uint32_t q = cvt_u32((double)r * 4.0, 'z');
+    q = q < 3u ? q : 3u;     /* x26 */
+    const uint64_t rows = TL32(O + 2048);
+    if ((int32_t)rows >= 1) {
+        const uint64_t cols0 = (uint64_t)(int64_t)(int32_t)TL32(O + 2044);
+        const uint64_t cols = (uint32_t)((uint32_t)cols0 + 2u);
+        if ((int32_t)cols >= 1) {
+            const int64_t e180 = (int32_t)TL32(E + 180), e172 = (int32_t)TL32(E + 172);
+            const uint32_t base52 = TL32(E + 168) + ~(uint32_t)cvt_s32((double)angle, 'z');
+            const float v8 = (float)q * 0.25f, v10 = v8 + -1.0f;
+            const uint64_t x15 = (uint32_t)((uint32_t)cols0 + 1u);
+            const uint32_t q12 = q | 0xcu;
+            for (uint64_t row = 0;; ) {
+                const uint64_t rc = row * cols;
+                const int64_t ry = (int64_t)(row + (uint64_t)e172);
+                const uint32_t x22 = (ry >= 0 && ry < e180) ? 1u : 0u;
+                for (uint64_t x23 = 0; x23 != cols; x23++) {
+                    const uint64_t tiles = TL64(O + 384);
+                    const uint64_t x21 = tiles + (x23 + rc) * 0xc8u;
+                    const int inner = x23 != 0 && !((int64_t)x23 > (int64_t)cols0);
+                    const uint32_t cnt = TL32(x21 + 192);
+                    uint64_t x28 = 1;
+                    if ((int32_t)cnt > 0) {
+                        const uint64_t s144 = x23 == x15 ? 1 : 2;
+                        if (TL8(x21 + 24) != x22) {
+                            TS8(x21 + 24, x22);
+                            const uint64_t a = TL64(x21);
+                            TS8(a + 652, x22);
+                            const uint64_t p = TL64(a + 512);
+                            uint32_t v = x22;
+                            if (p) {
+                                v = (TL8(a + 504) >> 3) & 1u;
+                                if ((v | (x22 ^ 1u)) & 1u)
+                                    v &= x22;
+                                else
+                                    v = TL8(p + 204) != 0;
+                            }
+                            TS8(a + 341, v);
+                        }
+                        const uint32_t s124 = base52 + (uint32_t)x23;
+                        uint32_t x9w = 0, x8w = 0;
+                        uint64_t x25 = 0;
+                        uint32_t x20 = q;
+                        int sub1 = 0;     /* 1: on to L_722320 with x8w, x9w, x25, x20 */
+                        if (x22) {
+                            if (TL32(x21 + 16) != TL32(O + 2068)) {
+                                const uint32_t pal = TL32(O + 2068);
+                                tf_set(c, sp, TL64(TL64(x21) + 296), TL64(PAL_TABLE + (uint64_t)pal * 0x50u));
+                                TS32(x21 + 16, TL32(O + 2068));
+                            }
+                            if (TL32(x21 + 20) != q) {
+                                TS32(x21 + 20, q);
+                                const uint64_t a = TL64(x21);
+                                TS32(a + 344, q);
+                                TS32(a + 356, 0);
+                                TS8(a + 372, 1);
+                                tf_urf(c, sp, a);
+                            }
+                            if (cnt != 1) {
+                                uint32_t m = s124 - (x23 == x15 ? 1u : 0u);
+                                const uint32_t w = TL32(O + 2052);
+                                m = tf_mod(m, w);
+                                m = m + w * (uint32_t)(row + (uint64_t)e172);
+                                const uint64_t cells = TL64(E + 184);
+                                x25 = cells + (uint64_t)m * 0x30u;
+                                const uint64_t l = TL64(x25);
+                                x28 = x23 == x15 ? l : 1;
+                                if (x23 == 0) {
+                                    x8w = TL32(x25 + 20);
+                                    x20 = x8w == 0 ? q : q12;
+                                } else {
+                                    x8w = x23 != x15 ? TL32(x25 + 16) : TL32(x25 + 24);
+                                    x20 = q;
+                                }
+                                x9w = x8w != 0;
+                                sub1 = 1;
+                            }
+                        } else if (cnt != 1) {
+                            x9w = 0;
+                            x8w = 0;
+                            x25 = 0;
+                            x20 = q;
+                            x28 = 1;
+                            sub1 = 1;
+                        }
+                        if (sub1) {
+                            /* L_722320: the second anim (+0x20) */
+                            int go = 1;
+                            if (TL8(x21 + 56) != x9w) {
+                                TS8(x21 + 56, x9w);
+                                const uint64_t a = TL64(x21 + 32);
+                                TS8(a + 652, x9w);
+                                const uint64_t p = TL64(a + 512);
+                                uint32_t v = x9w;
+                                if (p) {
+                                    const uint32_t f = TL32(a + 504);
+                                    v = x9w & (f >> 3);
+                                    if (!((f >> 3) & 1) && ((x9w ^ 1u) & 1u) == 0)
+                                        v = TL8(p + 204) != 0;
+                                }
+                                TS8(a + 341, v);
+                            }
+                            if (!x9w)
+                                go = 0;
+                            if (go) {
+                                if (x22 & 1) {
+                                    if (x23 == x15)
+                                        x28 = TL64(x25);
+                                    if (TL32(x21 + 40) != x8w) {
+                                        TS32(x21 + 40, x8w);
+                                        const uint64_t a = TL64(x21 + 32);
+                                        const uint64_t h = TL64(TL64(a + 64) + 16);
+                                        const uint64_t n = (TL64(h + 40) >> 34) & 0x3fffffffu;
+                                        if (n) {
+                                            const uint64_t lst = TL64(h + 48);
+                                            for (uint64_t i = 0; n > i; i = (uint32_t)(i + 1)) {
+                                                if (TL32(lst + i * 0x38u) == x8w) {
+                                                    const uint32_t iw = (uint32_t)i;
+                                                    if (iw != 0xffffffffu && TL32(a + 380) != iw) {
+                                                        TS32(a + 380, iw);
+                                                        TS64(a + 352, 0);
+                                                        TS64(a + 360, 0);
+                                                        TS64(a + 344, 0);
+                                                        TS32(a + 368, 0xffffffffu);
+                                                        TS32(a + 376, 0);
+                                                        TS8(a + 372, 1);
+                                                        tf_urf(c, sp, a), tf_searched = a;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    /* L_722454 */
+                                    const uint32_t f28 = TL32(x25 + 28);
+                                    if (TL32(x21 + 44) != f28 || TL32(x21 + 48) != TL32(O + 2068)) {
+                                        const uint32_t pal = TL32(O + 2068);
+                                        const uint32_t k = f28 + 1u;
+                                        tf_set(c, sp, TL64(TL64(x21 + 32) + 296),
+                                               TL64(PAL_TABLE + (uint64_t)pal * 0x50u + ((uint64_t)(int64_t)(int32_t)k << 3)));
+                                        TS32(x21 + 44, TL32(x25 + 28));
+                                        TS32(x21 + 48, TL32(O + 2068));
+                                    }
+                                } else if (TL32(x21 + 48) != TL32(O + 2068)) {
+                                    const uint32_t pal = TL32(O + 2068);
+                                    tf_set(c, sp, TL64(TL64(x21 + 32) + 296), TL64(PAL_TABLE + (uint64_t)pal * 0x50u));
+                                    TS32(x21 + 48, TL32(O + 2068));
+                                }
+                                /* L_7224b4 */
+                                const uint32_t fq = inner ? q : x20;
+                                if (TL32(x21 + 52) != fq) {
+                                    TS32(x21 + 52, fq);
+                                    const uint64_t a = TL64(x21 + 32);
+                                    TS32(a + 344, fq);
+                                    TS32(a + 356, 0);
+                                    TS8(a + 372, 1);
+                                    tf_urf(c, sp, a), tf_double += tf_searched == a;
+                                }
+                            }
+                            /* L_7223d4 / L_7224ec: the anims from the third */
+                            for (uint64_t k = 2; cnt != 2 && k != (uint64_t)cnt; k++) {
+                                uint32_t y8 = 0, y9 = 0, y20 = q;
+                                uint64_t x27 = 0;
+                                if (x22) {
+                                    const uint32_t d = x23 == x15 ? (uint32_t)k - 2u : 1u - (uint32_t)k;
+                                    uint32_t m = s124 + d;
+                                    const uint32_t w = TL32(O + 2052);
+                                    m = tf_mod(m, w);
+                                    m = m + w * (uint32_t)(row + (uint64_t)e172);
+                                    const uint64_t cells = TL64(E + 184);
+                                    x27 = cells + (uint64_t)m * 0x30u;
+                                    const uint64_t l = TL64(x27);
+                                    x28 = k == s144 ? l : x28;
+                                    if (x23 == 0 || x23 == x15) {
+                                        uint32_t t;
+                                        if (x23 == 0) {
+                                            y8 = TL32(x27 + 20);
+                                            t = 0x10u - ((uint32_t)k << 2);
+                                        } else {
+                                            y8 = TL32(x27 + 24);
+                                            t = (((uint32_t)k & 0x3fffffffu) << 2) - 4u;
+                                        }
+                                        t |= q;
+                                        y20 = y8 == 0 ? q : t;
+                                    } else {
+                                        y8 = TL32(x27 + 12);
+                                        y20 = q;
+                                    }
+                                    y9 = y8 != 0;
+                                }
+                                const uint64_t x19 = x21 + (k << 5);
+                                if (TL8(x19 + 24) != y9) {
+                                    TS8(x19 + 24, y9);
+                                    const uint64_t a = TL64(x19);
+                                    TS8(a + 652, y9);
+                                    const uint64_t p = TL64(a + 512);
+                                    uint32_t v = y9;
+                                    if (p) {
+                                        const uint32_t f = TL32(a + 504);
+                                        v = y9 & (f >> 3);
+                                        if (!((f >> 3) & 1) && ((y9 ^ 1u) & 1u) == 0)
+                                            v = TL8(p + 204) != 0;
+                                    }
+                                    TS8(a + 341, v);
+                                }
+                                if (!y9)
+                                    continue;
+                                if (x22) {
+                                    if (k == s144)
+                                        x28 = TL64(x27);
+                                    if (TL32(x19 + 8) != y8) {
+                                        TS32(x19 + 8, y8);
+                                        const uint64_t a = TL64(x19);
+                                        const uint64_t h = TL64(TL64(a + 64) + 16);
+                                        const uint64_t n = (TL64(h + 40) >> 34) & 0x3fffffffu;
+                                        if (n) {
+                                            const uint64_t lst = TL64(h + 48);
+                                            for (uint64_t i = 0; n > i; i = (uint32_t)(i + 1)) {
+                                                if (TL32(lst + i * 0x38u) == y8) {
+                                                    const uint32_t iw = (uint32_t)i;
+                                                    if (iw != 0xffffffffu && TL32(a + 380) != iw) {
+                                                        TS32(a + 380, iw);
+                                                        TS64(a + 352, 0);
+                                                        TS64(a + 360, 0);
+                                                        TS64(a + 344, 0);
+                                                        TS32(a + 368, 0xffffffffu);
+                                                        TS32(a + 376, 0);
+                                                        TS8(a + 372, 1);
+                                                        tf_urf(c, sp, a), tf_searched = a;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    /* L_72271c */
+                                    const uint32_t f28 = TL32(x27 + 28);
+                                    if (TL32(x19 + 12) != f28 || TL32(x19 + 16) != TL32(O + 2068)) {
+                                        const uint32_t pal = TL32(O + 2068);
+                                        const uint32_t kk = f28 + 1u;
+                                        tf_set(c, sp, TL64(TL64(x19) + 296),
+                                               TL64(PAL_TABLE + (uint64_t)pal * 0x50u + ((uint64_t)(int64_t)(int32_t)kk << 3)));
+                                        TS32(x19 + 12, TL32(x27 + 28));
+                                        TS32(x19 + 16, TL32(O + 2068));
+                                    }
+                                } else if (TL32(x19 + 16) != TL32(O + 2068)) {
+                                    const uint32_t pal = TL32(O + 2068);
+                                    tf_set(c, sp, TL64(TL64(x19) + 296), TL64(PAL_TABLE + (uint64_t)pal * 0x50u));
+                                    TS32(x19 + 16, TL32(O + 2068));
+                                }
+                                /* L_722784 */
+                                const uint32_t fq = inner ? q : y20;
+                                if (TL32(x19 + 20) != fq) {
+                                    TS32(x19 + 20, fq);
+                                    const uint64_t a = TL64(x19);
+                                    TS32(a + 344, fq);
+                                    TS32(a + 356, 0);
+                                    TS8(a + 372, 1);
+                                    tf_urf(c, sp, a), tf_double += tf_searched == a;
+                                }
+                            }
+                        }
+                    }
+                    /* L_7221e8: the tile's +0xa0 object */
+                    const uint64_t t = x21;
+                    const uint64_t ob = TL64(t + 160);
+                    if (!ob)
+                        continue;
+                    if (q != TL32(t + 188)) {
+                        const float a0 = x23 == 1 ? -1.0f : v10;
+                        const float a1 = x23 == x15 ? 1.0f : v8;
+                        TS32(t + 188, q);
+                        const float k08 = u2f(0x3f4ccccdu);
+                        const float v3 = (a0 + a1) * k08;
+                        const float v2 = v3 + u2f(TL32(t + 184));
+                        TS32(TL64(t + 168), f2u(v2));
+                        const float v0 = (a1 - a0) * k08;
+                        TS32(TL64(t + 168) + 12, f2u(v0));
+                    }
+                    if (TL64(t + 176) == x28)
+                        continue;
+                    TS64(t + 176, x28);
+                    const uint64_t o = TL64(t + 160);
+                    for (uint64_t nd = TL64(o + 296); nd; nd = TL64(nd + 24)) {
+                        const uint64_t a = TL64(nd + 8);
+                        if ((TL8(a + 133) >> 6) & 1)
+                            continue;
+                        TS64(a + 8, x28);
+                        const uint64_t b = TL64(a);
+                        if (!b)
+                            continue;
+                        TS64(b + 456, 0);
+                        TS64(b + 464, 0);
+                        uint64_t lo = 0;
+                        const uint64_t l0 = TL64(b + 296);
+                        if (l0) {
+                            uint64_t hi = 0;
+                            for (uint64_t l = l0; l; l = TL64(l + 24)) {
+                                const uint64_t s = TL64(l + 8);
+                                lo |= TL64(s + 8);
+                                hi |= TL64(s + 16);
+                            }
+                            TS64(b + 456, lo);
+                            TS64(b + 464, hi);
+                        }
+                        TS64(TL64(b + 248) + 40, lo);
+                        TS64(TL64(b + 248) + 48, TL64(b + 464));
+                    }
+                    TS64(o + 456, x28);
+                    TS64(TL64(o + 248) + 40, x28);
+                }
+                row++;
+                if (row == rows)
+                    break;
+            }
+        }
+    }
+    /* L_7227c8: the barriers */
+    if (!TL64(O + 1976))
+        return 1;
+    for (uint32_t i = 0; TL64(O + 1976) > i; i++) {
+        for (uint32_t j = 0; TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 344) > j; j++) {
+            const uint64_t a = TL64(TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 0x150) + ((uint64_t)j << 5));
+            TS32(a + 344, q);
+            TS32(a + 356, 0);
+            TS8(a + 372, 1);
+            tf_urf(c, sp, a);
+        }
+        for (uint32_t j = 0; TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 472) > j; j++) {
+            const uint64_t a = TL64(TL64(TL64(O + 1968) + ((uint64_t)i << 9) + 0x1d0) + ((uint64_t)j << 3));
+            TS32(a + 344, q);
+            TS32(a + 356, 0);
+            TS8(a + 372, 1);
+            tf_urf(c, sp, a);
+        }
+    }
+    return 1;
+}
+
+/* the callees while MINA_VERIFY_TOWER_FULL compares: recorded, not run (tower.c's Set too) */
+int g_tw_stub;
+enum { TW_EV = 8192 };
+uint32_t g_tw_ev[TW_EV][6], g_tw_ev_n;
+static uint32_t tw_ev_mine[TW_EV][6];
+void tw_stub_ev(uint32_t k, uint32_t a, uint32_t b, uint32_t c3, uint32_t d, uint32_t e)
+{
+    if (g_tw_ev_n < TW_EV) {
+        uint32_t *v = g_tw_ev[g_tw_ev_n];
+        v[0] = k, v[1] = a, v[2] = b, v[3] = c3, v[4] = d, v[5] = e;
+    }
+    g_tw_ev_n++;
+}
+int g_tw_rec;       /* the callees recorded and run (the game's code, verified against) */
+extern int g_ts_on;
+extern uint64_t g_ts[32];
+static void tower_miss(Ctx *c)
+{
+    static int on = -1, ver;
+    static uint32_t checked, bad, calls_n, stores_n;
+    if (on < 0) {
+        on = getenv("MINA_NO_TOWER_FULL") == NULL;
+        ver = getenv("MINA_VERIFY_TOWER_FULL") != NULL;
+        if (ver)
+            tf_undo = malloc(sizeof(TfUndo) * TF_UNDO);
+        rt_log("[natives] TowerScrollingBg::Update where something moved: %s\n", !on ? "the game's" : ver ? "native, verified" : "native");
+    }
+    if (!on) {
+        f_721e44_orig(c);
+        return;
+    }
+    const Ctx in = *c;
+    if (__builtin_expect(g_ts_on > 0, 0) && !ver) {
+        /* MINA_TOWER_STATS: each tower's calls alternately the game's and this way, their own
+         * instructions (without UpdateRenderFrame's and Set's) by way */
+        static uint32_t abo[4], abn[4];
+        uint32_t k = 0;
+        while (k < 3 && abo[k] && abo[k] != (uint32_t)in.x[0])
+            k++;
+        abo[k] = (uint32_t)in.x[0];
+        const int way = abn[k]++ & 1;
+        const uint64_t i0 = v3k_icount(), u0 = g_ts[23], p0 = g_ts[22];
+        if (!way || !tower_full(c)) {
+            *c = in;
+            f_721e44_orig(c);
+        }
+        g_ts[27 + way]++;
+        g_ts[29 + way] += v3k_icount() - i0 - (g_ts[23] - u0) - (g_ts[22] - p0);
+        return;
+    }
+    if (!ver || !tf_undo) {
+        if (!tower_full(c)) {
+            *c = in;
+            f_721e44_orig(c);
+        }
+        return;
+    }
+    /* this way, the callees recorded and not run, each store logged */
+    tf_n = 0;
+    tf_log = 1;
+    g_tw_stub = 1;
+    g_tw_ev_n = 0;
+    Ctx m = in;
+    const int done = tower_full(&m);
+    g_tw_stub = 0;
+    tf_log = 0;
+    const uint32_t ns = tf_n < TF_UNDO ? tf_n : TF_UNDO, nm = g_tw_ev_n;
+    for (uint32_t i = 0; i < ns; i++)
+        memcpy(tf_undo[i].now, G(tf_undo[i].a), tf_undo[i].n);
+    for (uint32_t i = ns; i-- > 0;)
+        memcpy(G(tf_undo[i].a), tf_undo[i].old, tf_undo[i].n);
+    if (!done) {
+        *c = in;
+        f_721e44_orig(c);
+        return;
+    }
+    memcpy(tw_ev_mine, g_tw_ev, sizeof(uint32_t) * 6 * (nm < TW_EV ? nm : TW_EV));
+    /* the game's, for real, its callees' calls recorded */
+    g_tw_ev_n = 0;
+    g_tw_rec = 1;
+    *c = in;
+    f_721e44_orig(c);
+    g_tw_rec = 0;
+    const uint32_t no = g_tw_ev_n;
+    const char *why = NULL;
+    uint32_t at = 0, i;
+    if (nm != no || nm > TW_EV || tf_n > TF_UNDO)
+        why = nm > TW_EV || tf_n > TF_UNDO ? "too many to compare" : "the number of calls";
+    for (i = 0; !why && i < nm; i++)
+        if (memcmp(tw_ev_mine[i], g_tw_ev[i], 24)) {
+            why = "a call";
+            at = i;
+        }
+    /* what this way stored, as the game's left it: but an anim's frame fields (+344..+383), which
+     * UpdateRenderFrame (run by the game's, not by this way) may change, compared in the calls */
+    static uint32_t aset[8192];     /* the anims called, as a set */
+    memset(aset, 0, sizeof aset);
+    for (uint32_t e = 0; e < nm && e < TW_EV; e++)
+        if (tw_ev_mine[e][0] == 'U')
+            for (uint32_t h = (tw_ev_mine[e][1] >> 3) * 2654435761u >> 19;; h = (h + 1) & 8191)
+                if (!aset[h] || aset[h] == tw_ev_mine[e][1]) {
+                    aset[h] = tw_ev_mine[e][1];
+                    break;
+                }
+    for (i = 0; !why && i < ns; i++) {
+        const uint32_t ad = tf_undo[i].a;
+        int frame = 0;
+        /* the anim whose +344..+383 it would be: at ad - 344 - (0..39); anims are 8-aligned */
+        for (uint32_t d = 344 + (ad & 7u); d < 384 && !frame; d += 8)
+            for (uint32_t h = ((ad - d) >> 3) * 2654435761u >> 19; aset[h]; h = (h + 1) & 8191)
+                if (aset[h] == ad - d) {
+                    frame = 1;
+                    break;
+                }
+        if (!frame && memcmp(tf_undo[i].now, G(ad), tf_undo[i].n)) {
+            why = "a store";
+            at = i;
+        }
+    }
+    checked++;
+    stores_n += ns;
+    calls_n += no;
+    if (why && ++bad <= 20) {
+        if (!strcmp(why, "a store")) {
+            uint64_t mv = 0, gv = 0;
+            memcpy(&mv, tf_undo[at].now, tf_undo[at].n);
+            memcpy(&gv, G(tf_undo[at].a), tf_undo[at].n);
+            rt_log("[verify] TowerScrollingBg::Update (native) differs: store %u of %u at %#x (%u bytes): %#llx, the game's %#llx\n", at, ns,
+                   tf_undo[at].a, tf_undo[at].n, (unsigned long long)mv, (unsigned long long)gv);
+        } else if (!strcmp(why, "a call"))
+            rt_log("[verify] TowerScrollingBg::Update (native) differs: call %u of %u: %c %#x %#x %#x %#x %#x / the game's %c %#x %#x %#x %#x %#x\n",
+                   at, nm, tw_ev_mine[at][0], tw_ev_mine[at][1], tw_ev_mine[at][2], tw_ev_mine[at][3], tw_ev_mine[at][4], tw_ev_mine[at][5],
+                   g_tw_ev[at][0], g_tw_ev[at][1], g_tw_ev[at][2], g_tw_ev[at][3], g_tw_ev[at][4], g_tw_ev[at][5]);
+        else
+            rt_log("[verify] TowerScrollingBg::Update (native) differs: %s (%u calls, the game's %u; %u stores)\n", why, nm, no, tf_n);
+    }
+    if (checked % 16 == 0 || !(checked & (checked - 1)))
+        rt_log("[verify] TowerScrollingBg::Update (native): %u calls checked (%u callee calls, %u stores), %u differ\n", checked, calls_n, stores_n, bad);
+}
+static int tower_was_hit;
+static void tower_update(Ctx *c);
+extern int g_ts_on;
+extern uint64_t g_ts[32];
 void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
+{
+    if (g_ts_on <= 0) {
+        tower_update(c);
+        return;
+    }
+    tower_was_hit = 0;
+    const uint64_t i0 = v3k_icount();
+    const int tr = g_tw_trace_on;
+    if (!tr) {                  /* (the UpdateRenderFrame and palette Set calls counted) */
+        g_tw_trace_n = g_tw_pal_n = 0;
+        g_tw_trace_on = 1;
+    }
+    tower_update(c);
+    if (!tr) {
+        g_tw_trace_on = 0;
+        g_ts[20] += g_tw_trace_n;
+        g_ts[21] += g_tw_pal_n;
+    }
+    const int k = tower_was_hit ? 16 : 18;     /* (tower.c's TS_UPD_HIT, TS_UPD_MISS) */
+    g_ts[k]++;
+    g_ts[k + 1] += v3k_icount() - i0;
+}
+static void tower_update(Ctx *c)
 {
     static int on = -1, verify;
     static uint32_t hits, calls, bad, refresh;
@@ -4073,7 +5596,7 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
     if (verify && calls % 256 == 0)
         rt_log("[verify] TowerScrollingBg::Update: %u calls, %u with nothing moved, %u differ, %u bytes compared (last)\n", calls, hits, bad, tw_bytes);
     if (!hit) {
-        f_721e44_orig(c);
+        tower_miss(c);
         k.w[8] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0x14)) : 0;
         k.w[9] = k.tiles ? (int32_t)rt_ld32(G(k.tiles + 0xbc)) : 0;
         k.age = age + 1;
@@ -4081,6 +5604,7 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
         return;
     }
     hits++;
+    tower_was_hit = 1;
     if (!verify) {
         tower_hit(c, O, k.quarter);
         return;
@@ -4195,7 +5719,26 @@ static inline int ptr_ok_heap_first(uint32_t a)
 {
     return a - g_ok_lo[1] < g_ok_len[1] || a - g_ok_lo[0] < g_ok_len[0];
 }
+static void urf_body(Ctx *c);
+extern int g_ts_on;
+extern uint64_t g_ts[32];
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
+{
+    if (__builtin_expect(g_tw_stub | g_tw_rec, 0)) {
+        const uint32_t a = (uint32_t)c->x[0];
+        tw_stub_ev('U', a, rt_ld32(G(a + 344)), rt_ld32(G(a + 356)), *(uint8_t *)G(a + 372), rt_ld32(G(a + 380)));
+        if (g_tw_stub)
+            return;
+    }
+    if (__builtin_expect(g_ts_on > 0 && g_tw_trace_on, 0)) {   /* (MINA_TOWER_STATS: its instructions in the tower's Update) */
+        const uint64_t i0 = v3k_icount();
+        urf_body(c);
+        g_ts[23] += v3k_icount() - i0;
+        return;
+    }
+    urf_body(c);
+}
+static void urf_body(Ctx *c)
 {
     CALLS(3);
     if (__builtin_expect(g_tw_trace_on, 0) && g_tw_trace_n < TW_TRACE)
@@ -4334,12 +5877,20 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
             us[orig] += now_us() - t0;
             return;
         }
-        const int k = stats ? shapes_stats(c) : 0;
+        extern int g_core_ic;
+        extern uint64_t g_shapes_ic[2][16], g_shapes_icn[2][16];
+        const int ic = g_core_ic > 0;
+        const int k = stats || ic ? shapes_stats(c) : 0;
+        const uint64_t i0 = ic ? v3k_icount() : 0;
         const int fast = shapes_fast(c);
         if (!fast)
             f_987cac_orig(c);
         else
             CALLS(6);
+        if (ic) {
+            g_shapes_ic[!fast][k] += v3k_icount() - i0;
+            g_shapes_icn[!fast][k]++;
+        }
         if (stats)
             shapes_stats_done(k, fast);
         return;
@@ -4819,9 +6370,47 @@ void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
     if ((checked & 0xfff) == 0)
         rt_log("[verify] CombatCore::Update: %u checked, %u differ\n", checked, bad);
 }
+/* MINA_CORE_IC=1: CombatCore::Update's instructions by part (v3k_icount, the icount Vita3K):
+ * 0 timers, 1 defense shapes, 2 UpdateCoreDefenseData, 3 attack shapes, 4 UpdateCoreAttackData,
+ * 5 UpdateDamageDesc; and UpdateShapes' own by case (native / the game's), see shapes_ic */
+int g_core_ic = -1;
+static uint64_t core_ic[8], core_icn[8];
+uint64_t g_shapes_ic[2][16], g_shapes_icn[2][16];
+#define CORE_IC(k) do { if (g_core_ic) { const uint64_t t_ = v3k_icount(); core_ic[k] += t_ - ic0; core_icn[k]++; ic0 = t_; } } while (0)
+static void core_ic_log(void)
+{
+    static uint32_t n;
+    if ((++n & 8191) != 0)
+        return;
+    static const char *const part[6] = { "timers", "defense shapes", "UpdateCoreDefenseData", "attack shapes",
+                                         "UpdateCoreAttackData", "UpdateDamageDesc" };
+    uint64_t tot = 0;
+    for (int k = 0; k < 6; k++)
+        tot += core_ic[k];
+    rt_log("[core-ic] 8192 CombatCore::Update: %llu instructions (%.0f a call)\n", (unsigned long long)tot, tot / 8192.0);
+    for (int k = 0; k < 6; k++)
+        rt_log("[core-ic]   %-22s %5.1f%%  %llu calls, %.0f instructions a call\n", part[k], tot ? 100.0 * core_ic[k] / tot : 0.0,
+               (unsigned long long)core_icn[k], core_icn[k] ? (double)core_ic[k] / core_icn[k] : 0.0);
+    static const char *const cls[10] = { "st8", "st10", "noA", "A!=60", "bd", "e254", "frame", "scale", "rot", "same" };
+    for (int k = 0; k < 10; k++)
+        if (g_shapes_icn[0][k] || g_shapes_icn[1][k])
+            rt_log("[core-ic]   UpdateShapes %-6s native %llu calls %.0f a call | the game's %llu calls %.0f a call (%.1f%% of the core's)\n",
+                   cls[k], (unsigned long long)g_shapes_icn[0][k],
+                   g_shapes_icn[0][k] ? (double)g_shapes_ic[0][k] / g_shapes_icn[0][k] : 0.0,
+                   (unsigned long long)g_shapes_icn[1][k],
+                   g_shapes_icn[1][k] ? (double)g_shapes_ic[1][k] / g_shapes_icn[1][k] : 0.0,
+                   tot ? 100.0 * g_shapes_ic[1][k] / tot : 0.0);
+    memset(core_ic, 0, sizeof core_ic);
+    memset(core_icn, 0, sizeof core_icn);
+    memset(g_shapes_ic, 0, sizeof g_shapes_ic);
+    memset(g_shapes_icn, 0, sizeof g_shapes_icn);
+}
 static void core_update(Ctx *c)
 {
     GM_BEGIN;
+    if (g_core_ic < 0)
+        g_core_ic = getenv("MINA_CORE_IC") != NULL && v3k_icount_on();
+    uint64_t ic0 = g_core_ic ? v3k_icount() : 0;
     const uint64_t O = c->x[0];
     const float dt = ldfp(c->x[1] + 8) * ldfp(lp(O + 0x10) + 0x68);
     stfp(O + 0x1e4, ldfp(O + 0x1e0));
@@ -4841,20 +6430,33 @@ static void core_update(Ctx *c)
         rt_st32(GP(O + 0x1c8), n - 1);
         i--;
     }
+    CORE_IC(0);
     const uint64_t D = lp(O + 0xd8);
     if (D && core_shape(c, gm_, O, 0xd8, 0xc0, 0xcc, dt)) {
+        CORE_IC(1);
         c->x[0] = O;
         f_982398(c);
-    }
+        CORE_IC(2);
+    } else
+        CORE_IC(1);
     const uint64_t A = lp(O + 0xd0);
-    if (!A)
+    if (!A) {
+        if (g_core_ic)
+            core_ic_log();
         return;
+    }
     if (core_shape(c, gm_, O, 0xd0, 0xb8, 0xc8, dt)) {
+        CORE_IC(3);
         c->x[0] = O;
         f_98245c(c);
-    }
+        CORE_IC(4);
+    } else
+        CORE_IC(3);
     c->x[0] = O;
     f_982588(c);
+    CORE_IC(5);
+    if (g_core_ic)
+        core_ic_log();
 }
 
 /* ---- ShipIntroBossArm::ApplySpline ------------------------------------------------------------
@@ -5205,7 +6807,13 @@ void f_1df70c(Ctx *c);     /* ycRenderCmdList::DrawCall */
 static inline uint32_t rotr32_(uint32_t v, int n) { return v >> n | v << (32 - n); }
 static uint64_t cmdlist_alloc(Ctx *c, uint64_t L);
 static int cutter_direct = 1;     /* the draw call made in the command list's entry (0: on the stack, then copied) */
-static void cutter_render(Ctx *c)
+extern int g_rs_on;
+extern uint64_t g_rsz[16][2];
+#define RSZ(i, stmt) do { if (__builtin_expect(g_rs_on > 0, 0)) { const uint64_t z0_ = v3k_icount(); stmt; \
+    g_rsz[i][0]++; g_rsz[i][1] += v3k_icount() - z0_; } else { stmt; } } while (0)
+static void cutter_render_(Ctx *c);
+static void cutter_render(Ctx *c) { RSZ(0, cutter_render_(c)); }
+static void cutter_render_(Ctx *c)
 {
     GM_BEGIN;
     const uint64_t O = c->x[0], CTX = c->x[1];
@@ -5222,12 +6830,12 @@ static void cutter_render(Ctx *c)
     c->sp = fr;
     const uint64_t cmdlist = lp(CTX + 0x10);
     uint64_t entry = 0, D = fr + 0x40;
-    if (cutter_direct) {
-        entry = cmdlist_alloc(c, cmdlist);
+    if (cutter_direct)
+        RSZ(2, entry = cmdlist_alloc(c, cmdlist));
+    if (entry)
         D = entry + 8;
-    }
     uint8_t *d = GP(D);
-    copy_dc(d, GP(CTX + 0xb0));
+    RSZ(3, copy_dc(d, GP(CTX + 0xb0)));
     if (ob[0xfe])
         rt_st32(d + 0x208, 0x01010101u);
     /* white and opaque, no added colour: 0 (the code reuses the register for
@@ -5324,10 +6932,11 @@ static void cutter_render(Ctx *c)
         c->x[1] = mtx;
         c->x[2] = lp(CTX + 8);
         c->x[3] = ob[0xe0];
-        f_1b6a48(c);
+        RSZ(4, f_1b6a48(c));
         mtx = c->x[0];
     }
     float *k = GP(cb);
+    const uint64_t z6 = g_rs_on > 0 ? v3k_icount() : 0;
     put_mat(k, GP(mtx));
     {   /* the offset snapped to whole pixels */
         const float s1 = ldfp(0x6039f5c), s0 = ldfp(0x6039f58);
@@ -5358,11 +6967,15 @@ static void cutter_render(Ctx *c)
         k[16 + i] = (float)ob[0xdc + i] / 255.0f;
         k[20 + i] = (float)ob[0xd8 + i] / 255.0f;
     }
+    if (g_rs_on > 0) {
+        g_rsz[6][0]++;
+        g_rsz[6][1] += v3k_icount() - z6;
+    }
     if (pal) {
         c->x[0] = pal;
         c->x[1] = D;
         c->x[2] = cb + 0x60;
-        f_1b5b10(c);
+        RSZ(5, f_1b5b10(c));
         d = GP(D);
         k = GP(cb);
     }
@@ -5488,7 +7101,21 @@ static void cmdlist_draw_call(Ctx *c)
 
 /* MINA_VERIFY_CUTTER: each sprite's draw call made by both, captured at
  * ycRenderCmdList::DrawCall (not drawn), compared (the struct but its constant
- * pointers, and the 0x100 bytes of constants), then the native's is drawn */
+ * pointers, and the 0x100 bytes of constants), then the native's is drawn.
+ * The constants are the next 0x100 bytes of the command list's memory, and
+ * neither writes all of them: 0x68..0x6f and 0x80..0xff never, 0x70..0x77 only
+ * with a second palette (O+0xe8) or a UV rect (O+0x98 < O+0x9c), 0x78..0x7f
+ * only with the rect (the game's code: the stores to x22+112..124 at d5cf8 and
+ * d5d18..d5d40). What is there is what an earlier frame left in that memory,
+ * different for the two runs (each takes its own 0x100 bytes): so before each
+ * run those bytes are filled with the same pattern, and all 0x100 compared
+ * (a run that makes a new block of memory first: not filled, those bytes left
+ * out). Before this, ~20% of sprites differed in 0x78..0x7f (constants byte
+ * 0x7e): the leftovers, not the native. Whether each draws (the list it draws
+ * to, 0: none) is compared too, and only a draw the native made is drawn: the
+ * list was left from the last sprite, and a sprite that draws nothing drew a
+ * zeroed draw call (the renderer then read through its null pointers: the
+ * invalid reads of MINA_VERIFY_CUTTER runs). */
 void f_1df70c_orig(Ctx *c);
 static int cutter_capture;           /* 1, 2: the call that DrawCall records */
 static uint8_t cutter_dc[2][0x220], cutter_k[2][0x100];
@@ -5506,6 +7133,20 @@ void nat__ZN15ycRenderCmdList8DrawCallEPK16ycRenderDrawCall(Ctx *c)
     }
     cmdlist_draw_call(c);
 }
+/* the constants' 0x100 bytes the next sprite will take, filled with a pattern;
+ * 0 when it will make a new block (as cutter_render decides) */
+static int cutter_prefill(void)
+{
+    GM_BEGIN;
+    const uint64_t cl = lp(0x6039f88), blk = lp(cl + 0x50);
+    if (!blk)
+        return 0;
+    const uint64_t cb = lp(blk + 8);
+    if (!(blk - cb + 0x80000 > 0xff))
+        return 0;
+    memset(GP(cb), 0xa5, 0x100);
+    return 1;
+}
 void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
 {
     static int verify = -1;
@@ -5515,13 +7156,17 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
         cutter_render(c);
         return;
     }
-    static uint32_t checked, bad;
+    static uint32_t checked, bad, unfilled;
     cutter_direct = 0;
     Ctx save = *c;
     memset(cutter_dc, 0, sizeof cutter_dc);
+    memset(cutter_list, 0, sizeof cutter_list);   /* (was left from the last sprite: one that draws
+                                                   * nothing then drew a zeroed draw call) */
+    const int pf0 = cutter_prefill();
     cutter_capture = 1;
     cutter_render(c);
     *c = save;
+    const int pf1 = cutter_prefill();
     cutter_capture = 2;
     f_d589c_orig(c);
     cutter_capture = 0;
@@ -5531,10 +7176,11 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
     memcpy(b, cutter_dc[1], sizeof b);
     memset(a + 0x50, 0, 16);         /* the constants' block and address */
     memset(b + 0x50, 0, 16);
-    memset(cutter_k[0] + 0x68, 0, 8);   /* written by neither (SetOnDrawCall writes 0x60..0x67) */
-    memset(cutter_k[1] + 0x68, 0, 8);
-    memset(cutter_k[0] + 0x80, 0, 0x80);
-    memset(cutter_k[1] + 0x80, 0, 0x80);
+    if (!pf0 || !pf1) {                    /* not filled: the bytes neither writes left out */
+        unfilled++;
+        memset(cutter_k[0] + 0x68, 0, 0x98);
+        memset(cutter_k[1] + 0x68, 0, 0x98);
+    }
     if ((memcmp(a, b, sizeof a) || memcmp(cutter_k[0], cutter_k[1], 0x100) || cutter_list[0] != cutter_list[1]) &&
         bad++ < 10) {
         int i = 0;
@@ -5547,8 +7193,9 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
                i < 0x220 ? a[i] : 0, i < 0x220 ? b[i] : 0, j);
     }
     if ((checked & 0x3ff) == 0)
-        rt_log("[verify] cutter render: %u checked, %u differ\n", checked, bad);
-    if (cutter_dc[0][0] || cutter_list[0]) {     /* the native's draw call, drawn */
+        rt_log("[verify] cutter render: %u checked, %u differ (%u with the constants not filled: 0x68..0xff "
+               "left out)\n", checked, bad, unfilled);
+    if (cutter_list[0]) {     /* the native's draw call, drawn (if it made one) */
         memcpy(G(save.sp - 0x2b0 + 0x40), cutter_dc[0], 0x220);
         c->x[0] = cutter_list[0];
         c->x[1] = save.sp - 0x2b0 + 0x40;
@@ -6077,7 +7724,16 @@ static inline float gt_sel(float a, float b, float t, float f) { return a > b ? 
 static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
 
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg);
-static void phys_overlap(Ctx *c, int dry)
+static int phys_ic_on;
+static uint64_t phys_ic_mid;   /* MINA_PHYS_IC: the counter where the dry Overlap's pool scan ended */
+static void phys_ic(Ctx *c, void (*nat)(Ctx *, int), void (*nat0)(Ctx *, int), int w);
+static void phys_overlap_v0(Ctx *c, int dry);
+static void phys_sweep_v0(Ctx *c, int dry);
+/* v = 1: the slot filters in the order that rejects soonest (the climb: of ~1080 live slots a
+ * query, ~400 pass the mask, ~380 the owner and z, ~350 x, ~3 y): mask, y, x, then owner and z.
+ * They only read memory, so the order changes which reads are made, not what is found or called.
+ * v = 0: the previous order (mask, owner, z, x, y), kept for MINA_PHYS_IC's comparison */
+static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry, const int v)
 {
     GM_BEGIN;
     const uint64_t T = c->x[0], S = c->x[2], L = c->x[4];
@@ -6197,28 +7853,43 @@ static void phys_overlap(Ctx *c, int dry)
                         if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
                             continue;
                         const uint64_t O = (uint32_t)(ob + (j << 6));
+#define OV_OWNZ                                                                                   \
+                        if (L64(O + 0x20) == ign)                                                 \
+                            continue;                                                             \
+                        if (zz) {                                                                 \
+                            uint32_t dz = zz - L32(O + 0x3c);                                     \
+                            if ((int32_t)dz < 0)                                                  \
+                                dz = -dz;                                                         \
+                            if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))               \
+                                continue;                                                         \
+                        }
+#define OV_X                                                                                      \
+                        {                                                                         \
+                            const float t = ldfa(gm_ + (uint32_t)(O + 0x10)) + ldfa(gm_ + (uint32_t)(O + 0x8)), hw = ldfa(gm_ + (uint32_t)(O));         \
+                            const float lo = t - hw, hi = hw + t;                                 \
+                            if (s9 > hi || lo > s10)                                              \
+                                continue;                                                         \
+                        }
+#define OV_Y                                                                                      \
+                        {                                                                         \
+                            const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));   \
+                            const float lo = t - hh, hi = hh + t;                                 \
+                            if (s12 > hi || lo > s11)                                             \
+                                continue;                                                         \
+                        }
+                        if (v) {
+                            OV_Y
+                            OV_X
+                            OV_OWNZ
+                        } else {
+                            OV_OWNZ
+                            OV_X
+                            OV_Y
+                        }
+#undef OV_OWNZ
+#undef OV_X
+#undef OV_Y
                         const uint64_t own = L64(O + 0x20);
-                        if (own == ign)
-                            continue;
-                        if (zz) {
-                            uint32_t dz = zz - L32(O + 0x3c);
-                            if ((int32_t)dz < 0)
-                                dz = -dz;
-                            if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))
-                                continue;
-                        }
-                        {
-                            const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);
-                            const float lo = t - hw, hi = hw + t;
-                            if (s9 > hi || lo > s10)
-                                continue;
-                        }
-                        {
-                            const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);
-                            const float lo = t - hh, hi = hh + t;
-                            if (s12 > hi || lo > s11)
-                                continue;
-                        }
                         for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                             const uint64_t cp = L64(nd + 8);
                             for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
@@ -6280,6 +7951,8 @@ static void phys_overlap(Ctx *c, int dry)
             w9 = nw;
         }
     }
+    if (dry && phys_ic_on > 0)
+        phys_ic_mid = v3k_icount();
     if (kind == 1) {
         if (!dry) {
             rt_st64(GP(L + 0x8), T);
@@ -6373,6 +8046,8 @@ done:
     ret = L64(L + 0x1480) != 0;
     c->x[0] = ret;
 }
+static void phys_overlap(Ctx *c, int dry) { phys_overlap_v(c, dry, 1); }
+static void phys_overlap_v0(Ctx *c, int dry) { phys_overlap_v(c, dry, 0); }
 
 #ifdef MINA_PROBE
 static void phys_overlap0(Ctx *c) { phys_overlap(c, 0); }
@@ -6384,6 +8059,12 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0) {
         phys_verify(c, phys_overlap, f_9748c0_orig, "Overlap", 5);
+        return;
+    }
+    if (phys_ic_on < 0)
+        phys_ic_on = getenv("MINA_PHYS_IC") != NULL;
+    if (phys_ic_on > 0) {
+        phys_ic(c, phys_overlap, phys_overlap_v0, 0);
         return;
     }
 #ifdef MINA_PROBE
@@ -6416,7 +8097,8 @@ void nat__ZN18TileLevelCollision14TileLayerSweepEPN26TileLevelCollisionCallback1
     f_7bd5bc_orig(c);
 }
 
-static void phys_sweep(Ctx *c, int dry)
+/* v: as Overlap's (phys_overlap_v) */
+static inline __attribute__((always_inline)) void phys_sweep_v(Ctx *c, int dry, const int v)
 {
     GM_BEGIN;
     const uint64_t T = c->x[0], S = c->x[2], G = c->x[4], L = c->x[5];
@@ -6561,28 +8243,43 @@ static void phys_sweep(Ctx *c, int dry)
                     if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
                         continue;
                     const uint64_t O = (uint32_t)(ob + (j << 6));
+#define SW_OWNZ                                                                                   \
+                    if (L64(O + 0x20) == ign)                                                     \
+                        continue;                                                                 \
+                    if (zz) {                                                                     \
+                        uint32_t dz = zz - L32(O + 0x3c);                                         \
+                        if ((int32_t)dz < 0)                                                      \
+                            dz = -dz;                                                             \
+                        if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))                   \
+                            continue;                                                             \
+                    }
+#define SW_X                                                                                      \
+                    {                                                                             \
+                        const float t = ldfa(gm_ + (uint32_t)(O + 0x10)) + ldfa(gm_ + (uint32_t)(O + 0x8)), hw = ldfa(gm_ + (uint32_t)(O));             \
+                        const float l = t - hw, h = hw + t;                                       \
+                        if (s8 > h || l > s9)                                                     \
+                            continue;                                                             \
+                    }
+#define SW_Y                                                                                      \
+                    {                                                                             \
+                        const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));       \
+                        const float l = t - hh, h = hh + t;                                       \
+                        if (s11 > h || l > s10)                                                   \
+                            continue;                                                             \
+                    }
+                    if (v) {
+                        SW_Y
+                        SW_X
+                        SW_OWNZ
+                    } else {
+                        SW_OWNZ
+                        SW_X
+                        SW_Y
+                    }
+#undef SW_OWNZ
+#undef SW_X
+#undef SW_Y
                     const uint64_t own = L64(O + 0x20);
-                    if (own == ign)
-                        continue;
-                    if (zz) {
-                        uint32_t dz = zz - L32(O + 0x3c);
-                        if ((int32_t)dz < 0)
-                            dz = -dz;
-                        if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))
-                            continue;
-                    }
-                    {
-                        const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);
-                        const float l = t - hw, h = hw + t;
-                        if (s8 > h || l > s9)
-                            continue;
-                    }
-                    {
-                        const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);
-                        const float l = t - hh, h = hh + t;
-                        if (s11 > h || l > s10)
-                            continue;
-                    }
                     for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                         const uint64_t cp = L64(nd + 8);
                         for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
@@ -6739,6 +8436,75 @@ static void phys_sweep(Ctx *c, int dry)
 done:
     c->x[0] = L64(L + 0x1480) != 0;
 }
+static void phys_sweep(Ctx *c, int dry) { phys_sweep_v(c, dry, 1); }
+static void phys_sweep_v0(Ctx *c, int dry) { phys_sweep_v(c, dry, 0); }
+
+/* MINA_PHYS_IC=1 (Vita3K's counter build): each Overlap/Sweep call runs this one's scan dry first
+ * (the slots and tile layers it would test, nothing called) on the same state, then for real;
+ * logged per 4096 calls of each: instructions of the dry scan and of the whole call (callees in) */
+static int phys_ic_on = -1;
+static void phys_ic(Ctx *c, void (*nat)(Ctx *, int), void (*nat0)(Ctx *, int), int w)
+{
+    static uint32_t calls[2], bad[2];
+    static uint64_t dry_i[2], all_i[2], recs[2], pool_i, ref_i[2];
+    static PhysRec ref[512];
+    static const char *const name[2] = {"Overlap", "Sweep"};
+    const Ctx save = *c;
+    /* the previous filter order first, dry: its records and instructions */
+    phys_rec_n[1] = 0;
+    const uint64_t r0 = v3k_icount();
+    nat0(c, 1);
+    ref_i[w] += v3k_icount() - r0;
+    const int nref = phys_rec_n[1];
+    memcpy(ref, phys_rec_buf[1], sizeof(PhysRec) * (nref < 512 ? nref : 512));
+    *c = save;
+    phys_rec_n[1] = 0;
+    phys_ic_mid = 0;
+    const uint64_t i0 = v3k_icount();
+    nat(c, 1);
+    const uint64_t i1 = v3k_icount();
+    recs[w] += (uint64_t)phys_rec_n[1];
+    if (phys_rec_n[1] != nref || memcmp(ref, phys_rec_buf[1], sizeof(PhysRec) * (nref < 512 ? nref : 512)))
+        if (bad[w]++ < 10)
+            rt_log("[physic] %s: the two orders' tests differ (%d against %d)\n", name[w], phys_rec_n[1], nref);
+    *c = save;
+    const uint64_t i2 = v3k_icount();
+    nat(c, 0);
+    const uint64_t i3 = v3k_icount();
+    dry_i[w] += i1 - i0;
+    if (w == 0)
+        pool_i += (phys_ic_mid ? phys_ic_mid : i1) - i0;
+    all_i[w] += i3 - i2;
+    if ((++calls[w] & 1023) == 0) {
+        /* the pools' shape: buckets in use, pools, words a pool, words with a live slot, live slots */
+        GM_BEGIN;
+        const uint64_t T = save.x[0];
+        const uint32_t nw = L32(T + 0x2e4);
+        uint32_t nb = 0, np = 0, wl = 0, ls = 0;
+        for (uint32_t b = 0; b < 12; b++) {
+            const uint64_t cnt = L64(T + (uint64_t)b * 32 + 0x168);
+            if (!cnt || !nw)
+                continue;
+            nb++;
+            const uint64_t arr = L64(T + (uint64_t)b * 32 + 0x160);
+            for (uint64_t q = 0; q < cnt; q++) {
+                const uint64_t pool = L64(arr + q * 8);
+                np++;
+                for (uint32_t k = 0; k < nw; k++) {
+                    const uint64_t bits = L64(L64(pool) + (uint64_t)k * 8);
+                    wl += bits != ~0ull;
+                    ls += __builtin_popcountll(~bits);
+                }
+            }
+        }
+        rt_log("[physic] %s: %u buckets in use, %u pools of %u words, %u words with live slots, %u live slots\n",
+               w ? "Sweep" : "Overlap", nb, np, nw, wl, ls);
+        rt_log("[physic] %s, %u calls: the scan (dry) %.0f instructions a call (the pools %.0f), the previous order's "
+               "%.0f; the whole call %.0f; %.2f tests a call, %u calls where the orders' tests differ\n", name[w],
+               calls[w], dry_i[w] / (double)calls[w], w == 0 ? pool_i / (double)calls[w] : 0.0,
+               ref_i[w] / (double)calls[w], all_i[w] / (double)calls[w], recs[w] / (double)calls[w], bad[w]);
+    }
+}
 
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg)
 {
@@ -6775,12 +8541,18 @@ void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQ
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0)
         phys_verify(c, phys_sweep, f_974fe0_orig, "Sweep", 6);
-    else
+    else {
+        if (phys_ic_on < 0)
+            phys_ic_on = getenv("MINA_PHYS_IC") != NULL;
+        if (phys_ic_on > 0)
+            phys_ic(c, phys_sweep, phys_sweep_v0, 1);
+        else
 #ifdef MINA_PROBE
-        pr_probe(c, 41, "PhysicsManager::Sweep", phys_sweep0);
+            pr_probe(c, 41, "PhysicsManager::Sweep", phys_sweep0);
 #else
-        phys_sweep(c, 0);
+            phys_sweep(c, 0);
 #endif
+    }
 }
 
 /* ---- ycBezier::GetLengthAppox ------------------------------------------------------------------
@@ -9831,13 +11603,31 @@ ZONE_NATIVE(nat__ZN9HUDCamera6UpdateEv, f_9b30f0_orig, 4)
 void f_9a0b2c_orig(Ctx *c);
 void nat__ZN4Game6RenderEv(Ctx *c)
 {
+    extern int g_rs_on;
+    if (__builtin_expect(g_rs_on != 0, 0)) {
+        if (g_rs_on < 0)
+            g_rs_on = getenv("MINA_RENDER_STATS") != NULL;
+        if (g_rs_on > 0) {
+            void rs_frame(uint64_t ins);
+            extern uint64_t g_rs_start, g_rs_last;
+            const uint64_t i0 = v3k_icount();
+            g_rs_start = i0;
+            g_rs_last = 0;
+            f_9a0b2c_orig(c);
+            rs_frame(v3k_icount() - i0);
+            return;
+        }
+    }
     if (!zones_on() && bd_init() <= 0) {
         f_9a0b2c_orig(c);
         return;
     }
+    GtMark gm;
+    gt_in(c, &gm);
     const uint64_t t = now_us();
     f_9a0b2c_orig(c);
     const uint64_t us = now_us() - t;
+    gt_out(c, &gm, 2);
     g_zone_us[7] += us;
     bd_render_us += us;
     bd_render_n++;
@@ -9870,7 +11660,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     }
     const uint64_t list = L64(c->x[1] + 0x10);
     const uint64_t saved_sp = c->sp, D = saved_sp - 0x270;
-    copy_dc(GP(D), GP(T));             /* NEON (memcpy: the library's, a call and a loop) */
+    RSZ(8, copy_dc(GP(D), GP(T)));             /* NEON (memcpy: the library's, a call and a loop) */
     /* the pipeline */
     {
         const uint64_t pal = L64(O + 0x98);
@@ -9968,7 +11758,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     c->x[1] = D;
     c->x[2] = cur + 0x60;
     c->sp = D;
-    f_1b5b10(c);
+    RSZ(9, f_1b5b10(c));
     uint8_t *d = GP(D);
     d[0x1e9] = 0;
     {
@@ -10012,7 +11802,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         c->x[0] = list;
         c->x[1] = D;
         c->sp = D;
-        f_1df70c(c);
+        RSZ(10, f_1df70c(c));
     }
     c->sp = saved_sp;
 }

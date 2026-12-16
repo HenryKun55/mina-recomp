@@ -493,7 +493,14 @@ void objc_msgSend_site(Ctx *c, uint32_t sel, const void **site)
     }
     Class *k;
     int meta;
-    resolve_receiver(recv, &k, &meta);
+    {   /* (a host object, the commonest receiver: resolve_receiver's first test, here) */
+        Obj *o = obj_tagged(recv);
+        if (o) {
+            k = o->cls;
+            meta = 0;
+        } else
+            resolve_receiver(recv, &k, &meta);
+    }
     const CacheEnt *e = __atomic_load_n((const CacheEnt **)site, __ATOMIC_RELAXED);
     if (!e || e->cls != k || e->meta != meta || e->sel != sel || g_trace_imports) {
         Imp imp;

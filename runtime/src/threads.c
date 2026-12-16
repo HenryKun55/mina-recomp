@@ -476,7 +476,31 @@ static void imp_pthread_mutex_destroy(Ctx *c)
 uint64_t g_spk_wait_us[32];
 uint64_t a_now(void);
 #define WAIT_T0 const uint64_t wt0_ = a_now()
-#define WAIT_T1 (g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0] += a_now() - wt0_)
+#define WAIT_T1 WAIT_T1K(5)
+/* the game thread's waits by kind (MINA_BREAKDOWN: mutex, condition variable, semaphore, group,
+ * sleep, other), and the semaphores it waits on most (by guest object) */
+extern uint32_t g_game_tid;
+uint64_t g_gt_wait_k[6];
+uint32_t g_gt_wait_n[6];
+uint32_t g_gt_sem_obj[4];
+uint64_t g_gt_sem_us[4];
+static inline void gt_wait_note(Ctx *c, int k, uint64_t us, uint32_t obj)
+{
+    if (c->thread_id != g_game_tid)
+        return;
+    g_gt_wait_k[k] += us;
+    g_gt_wait_n[k]++;
+    if (k == 2)
+        for (int i = 0; i < 4; i++)
+            if (g_gt_sem_obj[i] == obj || !g_gt_sem_obj[i]) {
+                g_gt_sem_obj[i] = obj;
+                g_gt_sem_us[i] += us;
+                break;
+            }
+}
+#define WAIT_T1K(k) WAIT_T1KO(k, 0)
+#define WAIT_T1KO(k, o) do { const uint64_t wus_ = a_now() - wt0_; \
+        g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0] += wus_; gt_wait_note(c, k, wus_, o); } while (0)
 static void imp_pthread_mutex_lock(Ctx *c)
 {
     pthread_mutex_t *m = host_mutex((uint32_t)A0, 0);
@@ -486,7 +510,7 @@ static void imp_pthread_mutex_lock(Ctx *c)
     }
     WAIT_T0;
     const int r = pthread_mutex_lock(m);
-    WAIT_T1;
+    WAIT_T1K(0);
     RET(r);
 }
 static void imp_pthread_mutex_trylock(Ctx *c) { RET(pthread_mutex_trylock(host_mutex((uint32_t)A0, 0))); }
@@ -526,7 +550,7 @@ static void imp_pthread_cond_wait(Ctx *c)
 {
     WAIT_T0;
     const int r = pthread_cond_wait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0));
-    WAIT_T1;
+    WAIT_T1K(1);
     RET(r);
 }
 static void imp_pthread_cond_timedwait(Ctx *c)
@@ -536,7 +560,7 @@ static void imp_pthread_cond_timedwait(Ctx *c)
     ts.tv_nsec = (long)rt_ld64(G(A2 + 8));
     WAIT_T0;
     int r = pthread_cond_timedwait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0), &ts);
-    WAIT_T1;
+    WAIT_T1K(1);
     RET(r == ETIMEDOUT ? 60 : r);   /* macOS ETIMEDOUT = 60 */
 }
 
@@ -705,9 +729,15 @@ static void imp_dispatch_semaphore_wait(Ctx *c)
     if (on < 0)
         on = getenv("MINA_SEMWHO") != NULL;
     if (!on) {
+        void gt_evt(int before);
+        const int gt = c->thread_id == g_game_tid;
+        if (gt)
+            gt_evt(1);
         WAIT_T0;
         const int r = hsem_wait(dobj_host(A0), A1);
-        WAIT_T1;
+        if (gt)
+            gt_evt(0);
+        WAIT_T1KO(2, (uint32_t)A0);
         RET(r);
         return;
     }
@@ -909,7 +939,7 @@ static void imp_dispatch_group_wait(Ctx *c)
     while (g->pending > 0)
         pthread_cond_wait(&g->cv, &g->m);
     pthread_mutex_unlock(&g->m);
-    WAIT_T1;
+    WAIT_T1K(3);
     RET(0);
 }
 
@@ -926,13 +956,13 @@ static void main_q_init(uint32_t a) { rt_st32(G(a), DOBJ_QUEUE); }
 
 /* ---- misc ------------------------------------------------------------------------- */
 
-static void imp_usleep(Ctx *c) { WAIT_T0; usleep((useconds_t)A0); WAIT_T1; RET(0); }
+static void imp_usleep(Ctx *c) { WAIT_T0; usleep((useconds_t)A0); WAIT_T1K(4); RET(0); }
 static void imp_nanosleep(Ctx *c)
 {
     struct timespec ts = { (time_t)rt_ld64(G(A0)), (long)rt_ld64(G(A0 + 8)) };
     WAIT_T0;
     nanosleep(&ts, NULL);
-    WAIT_T1;
+    WAIT_T1K(4);
     RET(0);
 }
 static void imp_sched_yield(Ctx *c) { sched_yield(); RET(0); }

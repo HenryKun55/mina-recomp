@@ -36,21 +36,7 @@ static int vorbis_mode(void)           /* 0: the game's, 1: native, 2: native an
 }
 
 /* MINA_VORBIS_AB=1: the calls alternate between the game's code and the native, and each side's
- * guest instructions are summed (our Vita3K fork, Vita3K-icount.app: sceKernelGetThreadCpuAffinityMask
- * answers the UID 0x56334B21 with the calling thread's executed instructions, as v3k_icount in
- * e5b5c7b; 0 elsewhere, and no count is asked for unless the probe answers) */
-#if defined(__vita__)
-extern uint64_t vb_affinity_call(int32_t uid, uint32_t arg) __asm__("sceKernelGetThreadCpuAffinityMask");
-static uint64_t vb_icount(void)
-{
-    static int on = -1;
-    if (on < 0)
-        on = (uint32_t)vb_affinity_call(0x56334B21, 0x50524F42) == 0x56334B21u;
-    return on ? vb_affinity_call(0x56334B21, 0) : 0;
-}
-#else
-static uint64_t vb_icount(void) { return 0; }
-#endif
+ * guest instructions are summed (v3k_icount: Vita3K-icount.app; 0 elsewhere) */
 static int vorbis_ab(void)
 {
     static int ab = -1;
@@ -186,12 +172,12 @@ void nat_decode_packed_entry_number(Ctx *c)
     const int mode = vorbis_mode();
     if (mode == 1 && vorbis_ab()) {
         const int side = ab_side(&ab_dpen);
-        const uint64_t i0 = vb_icount();
+        const uint64_t i0 = v3k_icount();
         if (side)
             RET(dpen_native(A0, A1));
         else
             f_8c24c_orig(c);
-        ab_add(&ab_dpen, "decode_packed_entry_number", side, vb_icount() - i0, 1u << 20);
+        ab_add(&ab_dpen, "decode_packed_entry_number", side, v3k_icount() - i0, 1u << 20);
         return;
     }
     if (mode == 1) {
@@ -647,12 +633,12 @@ void nat_mapping0_inverse(Ctx *c)
         /* the floor and residue it calls are the game's either way (their decode_packed_entry_number
          * calls alternate on their own) */
         const int side = ab_side(&ab_m0);
-        const uint64_t i0 = vb_icount();
+        const uint64_t i0 = v3k_icount();
         if (side)
             m0_native(c);
         else
             f_8e6b0_orig(c);
-        ab_add(&ab_m0, "mapping0_inverse", side, vb_icount() - i0, 1024);
+        ab_add(&ab_m0, "mapping0_inverse", side, v3k_icount() - i0, 1024);
         return;
     }
     if (mode == 1) {
