@@ -52,6 +52,12 @@ uint32_t g_gxd_frame;                           /* the renderer's presents (meta
 static int turn_bit;                            /* g_gxd_frame's A/B turn (0, 1), set after each present */
 static int fast_ab;                             /* MINA_GXD_FAST_AB: gxd_SetFragmentTexture's own path by turns */
 static int fast_verify;                         /* MINA_VERIFY_FAST */
+/* runtime/vitagl/vprog-memo.patch: on in this frame (set after each present), checked; its entries'
+ * generation (vitaGL's links and shader releases, and here a program unregistered) */
+int mina_vpm_on, mina_vpm_verify;
+uint32_t g_gxd_vpm_gen;
+static int vpm_mode = -1, vpm_ab;
+static uint64_t vpm_checked, vpm_bad;
 static uint64_t fv_left, fv_bad;
 int g_gxd_count;                                /* MINA_VGLCOUNT on (scenelog.c): gxd counts the streams */
 uint32_t g_gxd_skipped;
@@ -105,11 +111,22 @@ void gxd_turn_tag(void)
     int mina_pack_mode(void);
     extern int g_pack_ab;
     (void)mina_pack_mode();
-    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab) || g_gxd_frame % gxd_turn)
+    if (vpm_mode < 0) {
+        const char *e = getenv("MINA_NO_VPM"), *ab = getenv("MINA_VPM_AB");
+        vpm_ab = ab && *ab && *ab != '0';
+        vpm_mode = e && *e && *e != '0' ? 0 : 1;
+        mina_vpm_verify = getenv("MINA_VERIFY_VPM") != NULL;
+        rt_log("[vpm] glDrawElements' vertex program %s%s\n",
+               !vpm_mode ? "asked of vitaGL each draw (MINA_NO_VPM)" : vpm_ab ? "kept by turns (MINA_VPM_AB)" : "kept per program",
+               mina_vpm_verify ? "; checked (MINA_VERIFY_VPM)" : "");
+    }
+    mina_vpm_on = vpm_mode && (!vpm_ab || turn_bit);
+    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab && !vpm_ab) || g_gxd_frame % gxd_turn)
         return;
     char b[48];
     int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn),
-                     fast_ab ? (turn_bit ? "leftout" : "made")
+                     vpm_ab ? (mina_vpm_on ? "leftout" : "made")
+                     : fast_ab ? (turn_bit ? "leftout" : "made")
                      : g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");
     SceUID fd = sceIoOpen("ux0:data/mina/gxd_turn.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
@@ -506,7 +523,20 @@ int gxd_ShaderPatcherCreateMaskUpdateFragmentProgram(SceGxmShaderPatcher *sp, Sc
 int gxd_ShaderPatcherForceUnregisterProgram(SceGxmShaderPatcher *sp, SceGxmShaderPatcherId id)
 {
     forget_programs();
+    g_gxd_vpm_gen++;
     return sceGxmShaderPatcherForceUnregisterProgram(sp, id);
+}
+/* MINA_VERIFY_VPM: at a draw the memo serves, what vitaGL picks all the same */
+void mina_vpm_check(const SceGxmVertexProgram *memo, int memo_one, const SceGxmVertexProgram *made, int made_one)
+{
+    vpm_checked++;
+    if ((memo != made || memo_one != made_one) && vpm_bad++ < 8)
+        rt_log("[verify] vpm: draw %llu: the memo's program %p (%s stream), vitaGL's %p (%s)\n",
+               (unsigned long long)vpm_checked, (const void *)memo, memo_one ? "one" : "a stream an attribute",
+               (const void *)made, made_one ? "one" : "a stream an attribute");
+    if ((vpm_checked & 65535) == 0)
+        rt_log("[verify] vpm: %llu draws checked, %llu differ\n", (unsigned long long)vpm_checked,
+               (unsigned long long)vpm_bad);
 }
 
 /* the fixed-function setters */

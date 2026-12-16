@@ -185,7 +185,8 @@ if(VITA)
   # custom_shaders.c patched in a copy (build/vitagl/) and built with tools/build_vitagl.sh's flags
   # (unpatched, that build's custom_shaders.o, instruction for instruction), put in a copy of the
   # archive in place of its own; deps/vitaGL is left as it is. The patches, in order: the packed
-  # stream, MINA_VGLCOUNT's marks (runtime/src/scenelog.c)
+  # stream, MINA_VGLCOUNT's marks (runtime/src/scenelog.c), glDrawElements'
+  # vertex program memo (runtime/src/gxd.c has its runtime)
   option(MINA_PACK "vitaGL's packed attributes through one vertex stream (runtime/vitagl/packed-stream.patch)" ON)
   set(VGL_DIR ${CMAKE_SOURCE_DIR}/deps/vitaGL)
   if(MINA_GXD AND MINA_PACK AND EXISTS "${VGL_DIR}/source/custom_shaders.c" AND EXISTS "${MINA_VITAGL_LIB}")
@@ -196,6 +197,7 @@ if(VITA)
       COMMAND ${CMAKE_COMMAND} -E copy ${VGL_DIR}/source/custom_shaders.c ${PACK_DIR}/source/custom_shaders.c
       COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch
       COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/vglcount-marks.patch
+      COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/vprog-memo.patch
       COMMAND ${CMAKE_C_COMPILER} -g -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types
               -Wno-stringop-overflow -mfp16-format=ieee "-DVGL_GIT_HASH=\"464876a\"" -I${VGL_DIR}/source
               -DSKIP_SPLASHSCREEN -DDISABLE_CLIB -DHAVE_SHARK_LOG -DLOG_ERRORS -DSTORE_DEPTH_STENCIL -DHAVE_SHADER_CACHE
@@ -203,7 +205,8 @@ if(VITA)
       COMMAND ${CMAKE_COMMAND} -E copy ${MINA_VITAGL_LIB} ${PACK_LIB}
       COMMAND ${CMAKE_AR} r ${PACK_LIB} ${PACK_DIR}/custom_shaders.o
       DEPENDS ${MINA_VITAGL_LIB} ${VGL_DIR}/source/custom_shaders.c ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch
-              ${CMAKE_SOURCE_DIR}/runtime/vitagl/vglcount-marks.patch)
+              ${CMAKE_SOURCE_DIR}/runtime/vitagl/vglcount-marks.patch
+              ${CMAKE_SOURCE_DIR}/runtime/vitagl/vprog-memo.patch)
     set(GXD_IN ${PACK_LIB})
   else()
     set(GXD_IN ${MINA_VITAGL_LIB})
