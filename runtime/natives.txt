@@ -97,6 +97,8 @@ __ZNK9SpawnBase17GetPropertyEqualsEPKcPS1_yi
 
 # the renderer, in C (runtime/src/metal_natives.c)
 __ZN14ycRenderDevice8DrawCallEPv
+# its command lists' walk: the generated code with a loop over runs of draws (runtime/src/execute.c)
+__ZN15ycRenderCmdList7ExecuteEv
 
 # threads pinned to cores (runtime/src/game.c)
 __ZN12ycGameThread10ThreadMainEPv
