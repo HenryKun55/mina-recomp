@@ -15,7 +15,7 @@ rm -f "$D/warp.txt" "$D/mina.log"
 (MHZ=${MHZ:-240} GPU_SCALE=0 "$ROOT/tools/run_vita3k.sh" 3000 > /dev/null 2>&1 &)
 # (a loaded machine starts Vita3K slowly: wait for its process, not a fixed time)
 pid=; t=0
-until [ -n "$pid" ] || [ $t -gt 60 ]; do
+until [ -n "$pid" ] || [ $t -gt 180 ]; do
     sleep 1; t=$((t + 1))
     pid=$(pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" | head -1)
 done
