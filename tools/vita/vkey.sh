@@ -5,13 +5,13 @@
 # usage: tools/vita/vkey.sh OUT.png [key[:seconds] ...]   keys: up down left right x c z v enter w a s d
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$1; shift
-pid=$(pgrep -f "MacOS/Vita3K -c .* -r MINA00001" | head -1)
+V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
+pid=$(pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" | head -1)
 [ -n "$pid" ] || { echo "no Vita3K running" >&2; exit 1; }
 if [ -z "${VKEY_FOCUS:-}" ]; then
     # Keys through the game itself (runtime: ux0:data/mina/input.txt): the
     # emulator's window is never brought to the front (the user's desktop stays
     # theirs). VKEY_FOCUS=1: macOS key events instead.
-    V3=${MINA_VITA3K:-$HOME/Documents/workspace/games/vita3k-mina}
     D="$V3/fs/ux0/data/mina"
     if [ $# -gt 0 ]; then
         echo "$*" > "$D/input.tmp" && mv "$D/input.tmp" "$D/input.txt"
@@ -20,7 +20,7 @@ if [ -z "${VKEY_FOCUS:-}" ]; then
         sleep "$secs"
     fi
     # the window as it is (behind others: fine; minimized: no picture)
-    id=$("$ROOT/build/winid" | /usr/bin/grep "MINA00001" | head -1 | cut -d' ' -f1)
+    id=$("$ROOT/build/winid" | awk -v p="$pid" '$2 == p && /MINA00001/ { print $1; exit }')
     [ -n "$id" ] && [ -n "$OUT" ] && screencapture -x -o -l "$id" "$OUT"
     exit 0
 fi
@@ -42,5 +42,5 @@ for k in "$@"; do
     end tell" > /dev/null
     sleep 0.25
 done
-id=$("$ROOT/build/winid" | /usr/bin/grep "MINA00001" | head -1 | cut -d' ' -f1)
+id=$("$ROOT/build/winid" | awk -v p="$pid" '$2 == p && /MINA00001/ { print $1; exit }')
 [ -n "$id" ] && [ -n "$OUT" ] && screencapture -x -o -l "$id" "$OUT"

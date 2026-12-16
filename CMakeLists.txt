@@ -129,6 +129,7 @@ endif()
 file(GLOB RUNTIME_SOURCES runtime/src/*.c)
 # the game's hot code ported to C (runtime/src/game.c): worth the bigger build
 set_source_files_properties(runtime/src/game.c PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(runtime/src/tower.c PROPERTIES COMPILE_OPTIONS "-O3")
 if(MINA_MEMTRACE AND VITA)
   # the traced accesses' branches: Thumb's conditional branches no longer reach in the biggest functions
   target_compile_options(mina_gen PRIVATE -marm)
