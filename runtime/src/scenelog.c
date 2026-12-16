@@ -87,9 +87,11 @@ static inline int vglc_on(void)
  * attributes' data, 5 index sources, 6 the vertex program, 7 uniforms, 8 streams), by A/B turn.
  * Each mark is an import and some instructions: an empty stretch (MINA_VGLMARKS=2 marks twice at
  * 8, the second's count in 9) is what a mark adds. Within the first: 10 the fragment program,
- * 11 a fragment texture unit's work, 12 its sceGxmSetFragmentTexture (through gxd), 1 the rest */
+ * 11 a fragment texture unit's work, 12 its sceGxmSetFragmentTexture (through gxd), 1 the rest.
+ * Within the vertex program's: 13 the packed stream's decision, 14 vglCreateVertexProgram, 6 its
+ * sceGxmSetVertexProgram (through gxd) */
 int mina_vgl_marks;
-static uint64_t mk_ic[2][13], mk_c[2][13], mk_n[2], mk_last;
+static uint64_t mk_ic[2][15], mk_c[2][15], mk_n[2], mk_last;
 void mina_vgl_mark(int k)
 {
     const uint64_t t = v3k_icount();
@@ -104,16 +106,6 @@ void mina_vgl_mark(int k)
         mk_ic[turn][9] += t2 - mk_last;
         mk_last = t2;
     }
-}
-
-/* MINA_VGLMARKS: the default uniform buffers glDrawElements uploads ([0] vertex, [1] fragment), and
- * those whose bytes the buffer bound before (the last upload's) already holds */
-static uint64_t un_up[2], un_same[2];
-void mina_unif_seen(int k, const void *bound, const void *bytes, uint32_t size)
-{
-    un_up[k]++;
-    if (bound && !memcmp(bound, bytes, size))
-        un_same[k]++;
 }
 
 /* metal_present: a frame ends */
@@ -135,10 +127,9 @@ void scenelog_frame(int frame)
             rt_log("[vgl] turn %d, the first stage: fragment program %.0f a draw; %.2f fragment textures a draw, each %.0f "
                    "before its sceGxmSetFragmentTexture and %.0f in it; the rest %.0f a draw\n", t, mk_ic[t][10] / n,
                    mk_c[t][12] / n, mk_ic[t][11] / u, mk_ic[t][12] / u, mk_ic[t][1] / n);
+            rt_log("[vgl] turn %d, the vertex program stage: the packed stream's decision %.0f, vglCreateVertexProgram %.0f, "
+                   "sceGxmSetVertexProgram %.0f a draw\n", t, mk_ic[t][13] / n, mk_ic[t][14] / n, mk_ic[t][6] / n);
         }
-        rt_log("[vgl] default uniform buffers uploaded: vertex %llu (%llu with the bytes the bound one holds), fragment %llu (%llu)\n",
-               (unsigned long long)un_up[0], (unsigned long long)un_same[0], (unsigned long long)un_up[1],
-               (unsigned long long)un_same[1]);
     }
     if (vglc > 0 && frame % 300 == 0) {
         double d[2];

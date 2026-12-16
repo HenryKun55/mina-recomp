@@ -1,0 +1,115 @@
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -495,6 +495,55 @@
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
+ 
++// Mina: glDrawElements' vertex program memo (runtime/src/gxd.c has its runtime: mina_vpm_on, set at
++// each present: MINA_NO_VPM, MINA_VPM_AB; MINA_VERIFY_VPM). What the draw picks is a function of: the
++// attributes and streams it hands to the patcher (its words: every field), whether the data is
++// packed, the packed stream's mode, the VAO's enabled attributes, the program's attribute map
++// (constant from its link) and its vertex shader. vglCreateVertexProgram gives, for the same words,
++// the program its cache holds; a program is let go only with its shader (release_shader) or
++// through gxd's sceGxmShaderPatcherForceUnregisterProgram, and a link can change the attribute
++// map: each makes g_gxd_vpm_gen change and every entry stale. An entry is kept only when the
++// patcher succeeded.
++extern int mina_vpm_on, mina_vpm_verify;
++extern uint32_t g_gxd_vpm_gen;
++extern void mina_vpm_check(const SceGxmVertexProgram *memo, int memo_one, const SceGxmVertexProgram *made, int made_one);
++typedef struct {
++	program *p;
++	SceGxmShaderPatcherId id;
++	uint32_t gen, state;
++	uint8_t packed, mode, one, n;
++	SceGxmVertexProgram *prog;
++	uint32_t a[2 * VERTEX_ATTRIBS_NUM];
++	uint32_t s[VERTEX_ATTRIBS_NUM];
++} vpm_t;
++static vpm_t vpm[64];
++static inline __attribute__((always_inline)) int vpm_hit(const vpm_t *m, program *p, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams, int packed, int mode) {
++	const int n = p->attr_num;
++	if (m->p != p || m->gen != g_gxd_vpm_gen || m->id != p->vshader->id || m->n != n || m->packed != packed ||
++		m->mode != mode || m->state != cur_vao->vertex_attrib_state)
++		return 0;
++	const uint32_t *a = (const uint32_t *)attributes, *s = (const uint32_t *)streams;
++	for (int i = 0; i < n; i++)
++		if (a[2 * i] != m->a[2 * i] || a[2 * i + 1] != m->a[2 * i + 1] || s[i] != m->s[i])
++			return 0;
++	return 1;
++}
++static inline __attribute__((always_inline)) void vpm_put(vpm_t *m, program *p, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams, int packed, int mode, int one, SceGxmVertexProgram *prog) {
++	const int n = p->attr_num;
++	const uint32_t *a = (const uint32_t *)attributes, *s = (const uint32_t *)streams;
++	m->p = p, m->id = p->vshader->id, m->gen = g_gxd_vpm_gen, m->state = cur_vao->vertex_attrib_state;
++	m->n = n, m->packed = packed, m->mode = mode, m->one = one, m->prog = prog;
++	for (int i = 0; i < n; i++)
++		m->a[2 * i] = a[2 * i], m->a[2 * i + 1] = a[2 * i + 1], m->s[i] = s[i];
++}
++// patch_vertex_program, its result told
++static inline __attribute__((always_inline)) int vpm_patch(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
++	int r = vglCreateVertexProgram(id, attr, attr_num, stream, stream_num, prog);
++	if (r)
++		vgl_log("Vertex shader patching failed (%s) on shader 0x%X with %d attributes and %d streams.\n", get_gxm_error_literal(r), id, attr_num, stream_num);
++	return r;
++}
++
+ // Mina: MINA_VGLCOUNT's marks (runtime/src/scenelog.c: Vita3K's instruction count at each, the
+ // instructions between two marks summed by the later one's number)
+ extern int mina_vgl_marks;
+@@ -558,6 +607,7 @@
+ void release_shader(shader *s) {
+ 	// Deallocating shader and unregistering it from sceGxmShaderPatcher
+ 	if (s->prog) {
++		g_gxd_vpm_gen++;
+ 		vglVertexProgramCacheInvalidate(s->id);
+ 		vgl_free((void *)s->prog);
+ 		while (s->mat) {
+@@ -1708,13 +1758,35 @@
+ #if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	if (mina_pack_verify)
+ 		pack_report(p, attributes, streams, is_packed, ptrs);
+-	const int one_stream = is_packed && mina_pack_mode() && pack_one_stream(p, attributes, streams);
++	const int pk_mode = mina_pack_mode();
++	vpm_t *vm = &vpm[(p - progs) & 63];
++	int one_stream;
++	if (mina_vpm_on && vpm_hit(vm, p, attributes, streams, is_packed, pk_mode)) {
++		one_stream = vm->one;
++		p->vprog = vm->prog;
++		if (mina_vpm_verify) {
++			SceGxmVertexProgram *made = NULL;
++			const int made_one = is_packed && pk_mode && pack_one_stream(p, attributes, streams);
++			if (made_one)
++				vpm_patch(p->vshader->id, pack_attrs, p->attr_num, streams, 1, &made);
++			else
++				vpm_patch(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &made);
++			mina_vpm_check(vm->prog, vm->one, made, made_one);
++		}
++	} else {
++		one_stream = is_packed && pk_mode && pack_one_stream(p, attributes, streams);
++		int r;
++		if (one_stream)
++			r = vpm_patch(p->vshader->id, pack_attrs, p->attr_num, streams, 1, &p->vprog);
++		else
++			r = vpm_patch(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
++		if (mina_vpm_on && !r)
++			vpm_put(vm, p, attributes, streams, is_packed, pk_mode, one_stream, p->vprog);
++	}
+ 	VGL_MARK(13)
+-	if (one_stream)
+-		patch_vertex_program(p->vshader->id, pack_attrs, p->attr_num, streams, 1, &p->vprog);
+-	else
+-#endif
++#else
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
++#endif
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
+ #endif
+@@ -2442,6 +2514,7 @@
+ 
+ void glLinkProgram(GLuint progr) {
+ 	THREAD_SAFE()
++	g_gxd_vpm_gen++;
+ 
+ 	// Grabbing passed program
+ 	program *p = &progs[progr - 1];
