@@ -2078,6 +2078,7 @@ static void batch_key(BKey *k, REnc *e, MPipeline *p)
  * reference, cull/winding, viewport/scissor, depth bias, a texture, a sampler, a texture other
  * than the first binding: the palettes) */
 uint32_t g_key_why[8];
+uint32_t g_key_same[3];
 static void key_why(const BKey *a, const BKey *b)
 {
     if (a->ds != b->ds)
@@ -2100,6 +2101,20 @@ static void key_why(const BKey *a, const BKey *b)
     g_key_why[5] += tex;
     g_key_why[6] += samp;
     g_key_why[7] += later;
+    if (later && !(a->tex[0] != b->tex[0])) {
+        /* only bindings past the first differ: the same bytes in each (0), other bytes (1), unknown (2) */
+        int kind = 0;
+        for (int i = 1; i < 8 && kind < 2; i++) {
+            if (a->tex[i] == b->tex[i])
+                continue;
+            const MTexture *x = a->tex[i] ? objc_host(a->tex[i]) : NULL, *y = b->tex[i] ? objc_host(b->tex[i]) : NULL;
+            if (!x || !y || !x->chash_ok || !y->chash_ok)
+                kind = 2;
+            else if (x->chash != y->chash || x->format != y->format || x->width != y->width || x->height != y->height)
+                kind = 1;
+        }
+        g_key_same[kind]++;
+    }
     /* MINA_KEYLOG=K: each texture change of every K-th frame (the one after a MINA_FRAMELOG one) */
     static int keylog = -1;
     if (keylog < 0) {

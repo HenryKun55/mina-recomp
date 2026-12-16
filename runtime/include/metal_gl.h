@@ -111,6 +111,10 @@ typedef struct MTexture {
      * contents are in that display buffer (screen_mem), not in its own memory */
     int standin, no_standin, on_screen, materialized;
     void *screen_mem;
+    /* MINA_FPS: a small texture's contents, hashed when uploaded whole (chash_ok); a key break
+     * whose differing bindings past the first all hold the same bytes is counted */
+    uint64_t chash;
+    int chash_ok;
 } MTexture;
 
 /* Vita: a texture is about to be written / read outside a render pass, or freed
