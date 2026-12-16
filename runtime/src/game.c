@@ -92,6 +92,7 @@ static inline void put_box(void *dst, const float *b)
 /* MINA_FPS: fixed updates (Game::FixedUpdate) and updates per presented frame,
  * and the time spent in them */
 uint32_t g_fixed_updates, g_updates;
+static uint32_t g_frames_mono, g_fixed_mono;   /* the same, never reset (MINA_FPS's lines reset those) */
 /* Memory asked for ahead of its use (PLD): the Vita's Cortex-A9 runs with its data prefetcher
  * off, every line of the objects walked each step is a wait of its own. Only hints: the same
  * results (the console: 3-11% less a step in 44 of 46 comparisons; Vita3K, without caches, shows
@@ -696,6 +697,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     uint64_t t0 = now_us();
     uint32_t before = recalcs_total;
     g_fixed_updates++;
+    g_fixed_mono++;
     g_in_fixed = 1;
     g_game_stage = 2;
     f_99f430_orig(c);
@@ -737,6 +739,7 @@ void nat__ZN4Game6UpdateEf(Ctx *c)
     if (spk_)
         spk_take(c, &spk);
     g_updates++;
+    g_frames_mono++;
     g_game_stage = 1;
     bd_in_update = 1;
     const uint64_t tu = now_us();
@@ -1583,9 +1586,154 @@ static void rwt_replay(uint8_t *gm_, uint64_t O, const RwtEnt *e)
         put_box(GP(p), e->box);
     }
 }
+const char *guest_func_at_host(const void *pc);
+/* ---- MINA_RWT_REPEAT=1: who recalculates which object how often in a frame ----------------------
+ * Each recalculation is counted under its origin: the update queue's callback under way (its guest
+ * address: 0x1b66874 is World::UpdateSpawnManager, 0x19a7b04 GameAnim::PostUpdate; the game's
+ * address is that + 0xff000000) and the host return address into the code that called
+ * ycEntity::RefreshWorldTransform or GameAnim::RecalcWorldTransform (resolve it with the ELF's
+ * symbols; tail calls skip frames), or a native's tag. An object recalculated again in the same frame (Game::Update to the next) is a
+ * repeat: its memory (the object, its matrices, hook floats and boxes) is photographed before and
+ * after that run; the same bytes after is a no-op (the call changed nothing). Logged every 100
+ * frames: calls, objects and repeats a frame, by origin, and the pairs (the earlier call's origin ->
+ * the repeat's). Counts are the game thread's: run with MINA_NO_PU_PAR=1 (else the worker's
+ * recalculations are not counted). */
+const char *g_rwt_tag;            /* set around a native's call of RefreshWorldTransform */
+static int rwt_rep_on = -1;
+static const void *rwt_org_ra;    /* the origin of the recalculations under way */
+static const char *rwt_org_tag;
+static int rwt_in_refresh;
+enum { RWT_ORGS = 64, RWT_SEEN = 8192 };
+typedef struct { const void *ra; const char *tag; uint32_t uq, calls, rep, noop; } RwtOrg;
+static uint32_t rwt_uq_fn;        /* the update queue's callback under way (its guest address), or 0 */
+static RwtOrg rwt_org[RWT_ORGS];
+static int rwt_norg;
+static uint32_t rwt_pair[RWT_ORGS][RWT_ORGS], rwt_pair_noop[RWT_ORGS][RWT_ORGS];
+typedef struct { uint32_t O, stamp; uint8_t org, n; } RwtSeen;
+static RwtSeen rwt_seen[RWT_SEEN];
+static uint32_t rwt_frame0, rwt_fixed0, rwt_n, rwt_objs, rwt_rep, rwt_noop, rwt_max;
+static int rwt_org_of(const void *ra, const char *tag)
+{
+    const uint32_t uq = rwt_uq_fn;
+    for (int i = 0; i < rwt_norg; i++)
+        if (rwt_org[i].ra == ra && rwt_org[i].tag == tag && rwt_org[i].uq == uq)
+            return i;
+    if (rwt_norg == RWT_ORGS)
+        return RWT_ORGS - 1;
+    rwt_org[rwt_norg].ra = ra;
+    rwt_org[rwt_norg].tag = tag;
+    rwt_org[rwt_norg].uq = uq;
+    return rwt_norg++;
+}
+static const char *rwt_org_name(int i)
+{
+    /* the update queue's callback (a guest address), then the tag or the host return address (resolve
+     * with the ELF's symbols; tail calls skip frames: the nearest caller that is not one) */
+    static char buf[4][160];
+    static int k;
+    char *o = buf[k++ & 3];
+    if (rwt_org[i].tag)
+        snprintf(o, sizeof buf[0], "uq %#x, %s", rwt_org[i].uq, rwt_org[i].tag);
+    else
+        snprintf(o, sizeof buf[0], "uq %#x, ra %p", rwt_org[i].uq, rwt_org[i].ra);
+    return o;
+}
+static void rwt_rep_log(void)
+{
+    const uint32_t fr = g_frames_mono - rwt_frame0, fx = g_fixed_mono - rwt_fixed0;
+    rt_log("[rwt-rep] %u frames (%u fixed updates): %.1f recalculations a frame, %.1f objects, %.1f repeats "
+           "(%.1f of them no-ops), at most %u of one object in a frame\n",
+           fr, fx, (double)rwt_n / fr, (double)rwt_objs / fr, (double)rwt_rep / fr, (double)rwt_noop / fr, rwt_max);
+    for (int k = 0; k < 12; k++) {
+        int best = -1;
+        for (int i = 0; i < rwt_norg; i++)
+            if (rwt_org[i].calls && (best < 0 || rwt_org[i].calls > rwt_org[best].calls))
+                best = i;
+        if (best < 0)
+            break;
+        rt_log("[rwt-rep]   %7.1f a frame, repeats %6.1f (no-ops %6.1f): %s\n", (double)rwt_org[best].calls / fr,
+               (double)rwt_org[best].rep / fr, (double)rwt_org[best].noop / fr, rwt_org_name(best));
+        rwt_org[best].calls = rwt_org[best].rep = rwt_org[best].noop = 0;
+    }
+    for (int k = 0; k < 10; k++) {
+        int bi = -1, bj = -1;
+        for (int i = 0; i < rwt_norg; i++)
+            for (int j = 0; j < rwt_norg; j++)
+                if (rwt_pair[i][j] && (bi < 0 || rwt_pair[i][j] > rwt_pair[bi][bj])) {
+                    bi = i;
+                    bj = j;
+                }
+        if (bi < 0)
+            break;
+        rt_log("[rwt-rep]   pair %6.1f a frame (no-ops %6.1f): %s -> %s\n", (double)rwt_pair[bi][bj] / fr,
+               (double)rwt_pair_noop[bi][bj] / fr, rwt_org_name(bi), rwt_org_name(bj));
+        rwt_pair[bi][bj] = rwt_pair_noop[bi][bj] = 0;
+    }
+    memset(rwt_pair, 0, sizeof rwt_pair);
+    memset(rwt_pair_noop, 0, sizeof rwt_pair_noop);
+    rwt_n = rwt_objs = rwt_rep = rwt_noop = rwt_max = 0;
+    rwt_frame0 = g_frames_mono;
+    rwt_fixed0 = g_fixed_mono;
+}
+static void rwt_run_counted(Ctx *c)
+{
+    const uint32_t O = (uint32_t)c->x[0], stamp = g_frames_mono + 1;   /* (0: an empty slot) */
+    if (g_frames_mono - rwt_frame0 >= 100 && rwt_n)
+        rwt_rep_log();
+    const int org = rwt_org_of(rwt_org_ra, rwt_org_tag);
+    rwt_n++;
+    rwt_org[org].calls++;
+    uint32_t h = (O >> 4) * 2654435761u >> 19;
+    RwtSeen *e;
+    for (;; h = (h + 1) & (RWT_SEEN - 1)) {
+        e = &rwt_seen[h];
+        if (e->stamp != stamp || e->O == O)
+            break;
+    }
+    if (e->stamp != stamp || e->O != O) {
+        e->O = O;
+        e->stamp = stamp;
+        e->org = (uint8_t)org;
+        e->n = 1;
+        rwt_objs++;
+        rwt_run(c);
+        return;
+    }
+    static RwtSnap before, after;
+    memset(&before, 0, sizeof before);
+    memset(&after, 0, sizeof after);
+    rwt_take(O, &before);
+    rwt_run(c);
+    rwt_take(O, &after);
+    const int noop = memcmp(&before, &after, sizeof before) == 0;
+    rwt_rep++;
+    rwt_noop += noop;
+    rwt_org[org].rep++;
+    rwt_org[org].noop += noop;
+    rwt_pair[e->org][org]++;
+    rwt_pair_noop[e->org][org] += noop;
+    e->org = (uint8_t)org;
+    if (e->n < 255)
+        e->n++;
+    if (e->n > rwt_max)
+        rwt_max = e->n;
+}
+static inline int rwt_rep_enabled(void)
+{
+    if (__builtin_expect(rwt_rep_on < 0, 0)) {
+        rwt_rep_on = getenv("MINA_RWT_REPEAT") != NULL;
+        if (rwt_rep_on)
+            rt_log("[rwt-rep] counting the recalculations (MINA_RWT_REPEAT)\n");
+    }
+    return rwt_rep_on;
+}
 static void recalc_world_transform(Ctx *c)
 {
     CALLS(0);
+    if (__builtin_expect(rwt_rep_enabled(), 0) && c != g_par_wc) {
+        rwt_run_counted(c);
+        return;
+    }
     static int on = -1, ver;
     if (__builtin_expect(on < 0, 0)) {
         ver = getenv("MINA_VERIFY_RWT_MEMO") != NULL;
@@ -1691,7 +1839,22 @@ stats:
                rwt_hooked, rwt_hits, rwt_tower, rwt_tower_hits);
 }
 static int arm_defer(Ctx *c);
+static void nat_recalc(Ctx *c);
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
+{
+    if (__builtin_expect(rwt_rep_on > 0, 0) && !rwt_in_refresh && c != g_par_wc) {
+        const void *ra = rwt_org_ra;
+        const char *tag = rwt_org_tag;
+        rwt_org_ra = __builtin_return_address(0);
+        rwt_org_tag = NULL;
+        nat_recalc(c);
+        rwt_org_ra = ra;
+        rwt_org_tag = tag;
+        return;
+    }
+    nat_recalc(c);
+}
+static void nat_recalc(Ctx *c)
 {
     recalcs_total++;
     if (arm_defer(c))
@@ -1884,6 +2047,19 @@ void nat__ZN8ycEntity21RefreshWorldTransformEb(Ctx *c)
         rm_trace_rwt((uint32_t)c->x[0]);
     static CallerHist h = { "ycEntity::RefreshWorldTransform" };
     caller_count(&h, __builtin_return_address(0));
+    if (__builtin_expect(rwt_rep_on > 0, 0) && c != g_par_wc) {
+        const void *ra = rwt_org_ra;
+        const char *tag = rwt_org_tag;
+        const int in = rwt_in_refresh;
+        rwt_org_ra = g_rwt_tag ? NULL : __builtin_return_address(0);
+        rwt_org_tag = g_rwt_tag;
+        rwt_in_refresh = 1;
+        refresh_world_transform(c);
+        rwt_org_ra = ra;
+        rwt_org_tag = tag;
+        rwt_in_refresh = in;
+        return;
+    }
     static int depth;
     if (depth || !zones_on()) {
         refresh_world_transform(c);
@@ -3076,6 +3252,7 @@ static void par_start(Ctx *c)
     (void)c;
 #endif
 }
+volatile int g_par_active;     /* par_run with the worker (MINA_VERIFY_URF=2's log) */
 static void par_run(Ctx *c, ParFn fn, int n)
 {
     static uint32_t job;
@@ -3109,6 +3286,7 @@ static void par_run(Ctx *c, ParFn fn, int n)
         bd_par_t_sig = ta;
     __atomic_store_n(&par_claim, job << 22 | (uint32_t)n << 11, __ATOMIC_RELEASE);
 #if defined(__vita__)
+    g_par_active = 1;
     sceKernelSignalSema(par_sem, 1);
 #endif
     int i, mine = 0;
@@ -3131,6 +3309,7 @@ static void par_run(Ctx *c, ParFn fn, int n)
         if (tag == 0)
             bd_h(&bd_h_pwait, tc - tb);
     }
+    g_par_active = 0;
 }
 
 static void rpu_par_unit(Ctx *c, int i, int thr)
@@ -4057,14 +4236,51 @@ bad:
     urf_bad(c, O);
 }
 
-/* ---- CombatShape::UpdateShapes(dt, names, n): its "nothing changed" return natively ----------
- * Most calls find the owner's anim (S+0x58) at the same position, animation, frame, scale as
- * the last time (and no rotation to compare, S+0x40 clear) and nothing moved: the timers
- * (+0x44, +0x48) advance, the motion (+0x90..0x98) is stored, the bounds' offset (+0xc0, +0xc8)
- * cleared, 0 returned. That decided from reads only; anything else runs the original untouched.
- * The arithmetic in the original's order (fp-contract off). MINA_NO_NATIVES=ShapesFast. */
+/* ---- CombatShape::UpdateShapes(dt, names, n): its common cases natively -----------------------
+ * - the owner's anim (S+0x58) at the same position, animation, frame, scale (and rotation, when
+ *   S+0x40 asks for it: the game's acosf) as the last time and nothing moved: the timers
+ *   (+0x44, +0x48) advance, the motion (+0x90..0x98) is stored, the bounds' offset (+0xc0, +0xc8)
+ *   cleared, 0 returned;
+ * - the same, but moved, with every shape kept: the shapes moved and the bounds made again, 1;
+ * - no anim (S+0x58 clear, ~2/3 of the calls in the tower climb): the position from the entity,
+ *   the shapes moved (those flagged so) and the bounds made again, 1.
+ * That decided from reads only; anything else (a new frame, a shape not kept yet: the property
+ * lookups) runs the original untouched. The arithmetic in the original's order (fp-contract off).
+ * MINA_NO_NATIVES=ShapesFast. MINA_VERIFY_SHAPES=1: each native return checked against the
+ * original. MINA_SHAPES_STATS=1: the calls by case, and how many of each ran the original. */
 void f_987cac_orig(Ctx *c);
 static int shapes_fast(Ctx *c);
+/* MINA_SHAPES_STATS=1: the calls by case (the order of shapes_fast's checks) */
+static uint32_t shst_r[16], shst_f[16], shst_tot;
+static int shapes_stats(Ctx *c)
+{
+    GM_BEGIN;
+    const uint64_t S = c->x[0];
+    const uint32_t st = rt_ld32(GP(S + 0xb4));
+    const uint64_t A = lp(S + 0x58);
+    int k;
+    if (st & 8) k = 0;
+    else if (!A) k = 2;
+    else if ((st >> 3) & 2) k = 1;
+    else if (rt_ld64(GP(S + 0x60)) != A) k = 3;
+    else if (*(uint8_t *)GP(S + 0xbd)) k = 4;
+    else if (*(uint8_t *)GP(lp(S + 0x38) + 0x254)) k = 5;
+    else if (rt_ld32(GP(S + 0x68)) != rt_ld32(GP(A + 0x17c)) || rt_ld32(GP(S + 0xb0)) != rt_ld32(GP(A + 0x158))) k = 6;
+    else if (!(ldfp(S + 0x9c) == ldfp(A + 0x190)) || !(ldfp(S + 0xa0) == ldfp(A + 0x194)) || !(ldfp(S + 0xa4) == ldfp(A + 0x198))) k = 7;
+    else if (*(uint8_t *)GP(S + 0x40)) k = 8;
+    else k = 9;
+    shst_r[k]++;
+    return k;
+}
+static void shapes_stats_done(int k, int fast)
+{
+    shst_f[k] += !fast;
+    if ((++shst_tot & 0x3fff) == 0)
+        rt_log("[shapes] %u calls; class: calls/to the game: st8 %u/%u st10 %u/%u noA %u/%u A!=60 %u/%u bd %u/%u e254 %u/%u "
+               "frame %u/%u scale %u/%u rot %u/%u same %u/%u\n", shst_tot, shst_r[0], shst_f[0], shst_r[1], shst_f[1],
+               shst_r[2], shst_f[2], shst_r[3], shst_f[3], shst_r[4], shst_f[4], shst_r[5], shst_f[5], shst_r[6], shst_f[6],
+               shst_r[7], shst_f[7], shst_r[8], shst_f[8], shst_r[9], shst_f[9]);
+}
 void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
 {
     CALLS(5);
@@ -4072,18 +4288,53 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
     if (verify < 0)
         verify = getenv("MINA_VERIFY_SHAPES") != NULL;
     if (!verify) {
-        if (!shapes_fast(c))
+        static int stats = -1, ab;
+        if (stats < 0) {
+            stats = getenv("MINA_SHAPES_STATS") != NULL;
+            ab = getenv("MINA_SHAPES_AB") != NULL;
+        }
+        if (ab) {
+            /* MINA_SHAPES_AB=1: the game's code and this by turns, call by call, each timed on
+             * the game's clock */
+            static uint32_t n;
+            static uint64_t us[2];
+            const int orig = n & 1;
+            if ((++n & 65535) == 0) {
+                rt_log("[shapes] 32768 calls each: the game's code %.2f ms, the native %.2f ms\n", us[1] / 1000.0,
+                       us[0] / 1000.0);
+                us[0] = us[1] = 0;
+            }
+            const uint64_t t0 = now_us();
+            if (orig || !shapes_fast(c))
+                f_987cac_orig(c);
+            us[orig] += now_us() - t0;
+            return;
+        }
+        const int k = stats ? shapes_stats(c) : 0;
+        const int fast = shapes_fast(c);
+        if (!fast)
             f_987cac_orig(c);
         else
             CALLS(6);
+        if (stats)
+            shapes_stats_done(k, fast);
         return;
     }
-    /* MINA_VERIFY_SHAPES=1: a fast return checked against the original on the same object */
+    /* MINA_VERIFY_SHAPES=1: a fast return checked against the original on the same object: the
+     * shape (0x1a0 bytes), its kept shapes' data (0x18 bytes each) and the return */
     GM_BEGIN;
-    static uint32_t checked, bad;
-    static uint8_t s0[0x100], s1[0x100];
+    static uint32_t checked, moved, bad;
+    static uint8_t s0[0x1a0], s1[0x1a0], d0[64][0x18], d1[64][0x18];
+    static uint32_t dp[64];
     const uint64_t S = c->x[0];
     memcpy(s0, GP(S), sizeof s0);
+    uint32_t nd = 0;
+    {
+        const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178);
+        for (uint64_t i = 0; i < cnt && nd < 64; i++)
+            if ((dp[nd] = (uint32_t)rt_ld64(GP(tab + 32 * i + 8))))
+                memcpy(d0[nd], GP(dp[nd]), 0x18), nd++;
+    }
     const Ctx save = *c;
     if (!shapes_fast(c)) {
         f_987cac_orig(c);
@@ -4092,19 +4343,168 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
     const uint64_t mine = c->x[0];
     memcpy(s1, GP(S), sizeof s1);
     memcpy(GP(S), s0, sizeof s0);
+    for (uint32_t k = 0; k < nd; k++)
+        memcpy(d1[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), d0[k], 0x18);
     *c = save;
     f_987cac_orig(c);
     checked++;
-    if ((memcmp(s1, GP(S), sizeof s1) || mine != c->x[0]) && bad++ < 10) {
+    moved += mine != 0;
+    int dk = -1;
+    for (uint32_t k = 0; k < nd && dk < 0; k++)
+        if (memcmp(d1[k], GP(dp[k]), 0x18))
+            dk = (int)k;
+    if ((memcmp(s1, GP(S), sizeof s1) || mine != c->x[0] || dk >= 0) && bad++ < 10) {
         unsigned i = 0;
         while (i < sizeof s1 && s1[i] == ((uint8_t *)GP(S))[i]) i++;
-        rt_log("[verify] UpdateShapes differs at +%#x: %02x / %02x, returns %llu / %llu\n", i, i < sizeof s1 ? s1[i] : 0,
-               i < sizeof s1 ? ((uint8_t *)GP(S))[i] : 0, (unsigned long long)mine, (unsigned long long)c->x[0]);
+        rt_log("[verify] UpdateShapes differs at +%#x: %02x / %02x, returns %llu / %llu, shape data %d\n", i,
+               i < sizeof s1 ? s1[i] : 0, i < sizeof s1 ? ((uint8_t *)GP(S))[i] : 0, (unsigned long long)mine,
+               (unsigned long long)c->x[0], dk);
+        rt_log("[verify]   anim %#x, before b4 %#x, n50 %u n54 %u be %u cnt %u; bounds mine / game:\n",
+               rt_ld32(s0 + 0x58), rt_ld32(s0 + 0xb4), rt_ld32(s0 + 0x50), rt_ld32(s0 + 0x54), s0[0xbe],
+               rt_ld32(s0 + 0x180));
+        for (int k = 0; k < 6; k++)
+            rt_log("[verify]   +%#x %08x / %08x (was %08x)\n", 0x14 + 4 * k, rt_ld32(s1 + 0x14 + 4 * k),
+                   rt_ld32(GP(S + 0x14 + 4 * k)), rt_ld32(s0 + 0x14 + 4 * k));
+        for (uint32_t k = 0; k < nd && k < 8; k++)
+            rt_log("[verify]   shape %u: %08x %08x %08x %08x %08x %08x\n", k, rt_ld32(d0[k]), rt_ld32(d0[k] + 4),
+                   rt_ld32(d0[k] + 8), rt_ld32(d0[k] + 12), rt_ld32(d0[k] + 16), rt_ld32(d0[k] + 20));
+        {
+            const uint64_t tab = lp(S + 0x178);
+            for (uint32_t k = 0; k < rt_ld32(s0 + 0x180) && k < 8; k++)
+                rt_log("[verify]   entry %u: type %u ptr %#x flags %#x\n", k, rt_ld32(GP(tab + 32 * k)),
+                       rt_ld32(GP(tab + 32 * k + 8)), rt_ld32(GP(tab + 32 * k + 16)));
+        }
     }
     if ((checked & 0xfff) == 0)
-        rt_log("[verify] UpdateShapes: %u fast returns checked, %u differ\n", checked, bad);
+        rt_log("[verify] UpdateShapes: %u fast returns checked (%u moved), %u differ\n", checked, moved, bad);
 }
 #define LB8(a) (*(uint8_t *)GP(a))
+/* The shapes' bounds made again, as the game's loop over the shapes (n of them) does when the
+ * owner moved: each kept shape (+0x178, 32 bytes each, count +0x180; its data at +8, its type at
+ * +0, its flags at +0x10) of type 1 (box: corner, size), 4 (centre, half sizes) or 8 (centre,
+ * radius) moved by the motion (+0x84) with its z set to 0, then taken into the bounds (+0x14
+ * centre, +0x20 half sizes: from centre 0, half 0xfe7fffff = -FLT_MAX/2). noanim: no anim (+0x58 clear): only
+ * shapes flagged 4 (and not 1) move. The caller has checked that no shape needs the game's code
+ * (shapes_rebound_ok). The arithmetic in the game's order, its compares (NaN, -0) included. */
+static void shapes_rebound(uint8_t *gm_, uint64_t S, uint32_t n, int noanim)
+{
+    float bc[3] = { 0.0f, 0.0f, 0.0f }, bh[3];
+    bh[0] = bh[1] = bh[2] = hexf(0xfe7fffffu);
+    const float mx = ldfp(S + 0x84), my = ldfp(S + 0x88);
+    const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
+    for (uint32_t i = 0; i < n; i++) {
+        if (i >= cnt)
+            continue;
+        const uint64_t e = tab + 32ull * i;
+        if (!rt_ld64(GP(e + 8)))
+            continue;
+        const uint32_t ty = rt_ld32(GP(e));
+        if (ty != 1 && ty != 4 && ty != 8)
+            continue;
+        const uint64_t q = lp(e + 8);
+        if (!noanim || !(rt_ld32(GP(e + 0x10)) & 1)) {
+            stfp(q, mx + ldfp(q));
+            stfp(q + 4, my + ldfp(q + 4));
+            rt_st32(GP(q + 8), 0);
+        }
+        const float px = ldfp(q), py = ldfp(q + 4), pz = ldfp(q + 8);
+        float c0, c1, c2, h0, h1, h2;
+        if (ty == 1) {
+            const float z1 = pz + ldfp(q + 0x14);
+            const float zl = pz < z1 ? pz : z1, z0 = pz + 0.0f, zh = z0 < z1 ? z1 : z0;
+            const float dz = zh - zl;
+            const float x2 = px + ldfp(q + 0xc), y2 = py + ldfp(q + 0x10);
+            const float xl = x2 > px ? px : x2, yl = y2 > py ? py : y2;
+            const float x0 = px + 0.0f, y0 = py + 0.0f;
+            const float xh = x2 > x0 ? x2 : x0, yh = y2 > y0 ? y2 : y0;
+            h0 = (xh - xl) * 0.5f;
+            h1 = (yh - yl) * 0.5f;
+            h2 = dz * 0.5f;
+            c0 = xl + h0;
+            c1 = yl + h1;
+            c2 = zl + h2;
+        } else if (ty == 4) {
+            c0 = px, c1 = py, c2 = pz;
+            h0 = ldfp(q + 0xc), h1 = ldfp(q + 0x10), h2 = ldfp(q + 0x14);
+        } else {
+            c0 = px, c1 = py, c2 = pz;
+            h0 = h1 = h2 = ldfp(q + 0xc);
+        }
+        {
+            float lo = bc[2] - bh[2];
+            const float sl = c2 - h2;
+            lo = lo < sl ? lo : sl;
+            float hi = bc[2] + bh[2];
+            const float sh = h2 + c2;
+            hi = hi < sh ? sh : hi;
+            bh[2] = (hi - lo) * 0.5f;
+            bc[2] = lo + bh[2];
+        }
+        const float cc[2] = { c0, c1 }, hh[2] = { h0, h1 };
+        for (int k = 0; k < 2; k++) {
+            const float sl = cc[k] - hh[k], sh = hh[k] + cc[k];
+            float lo = bc[k] - bh[k], hi = bc[k] + bh[k];
+            lo = sl > lo ? lo : sl;
+            hi = sh > hi ? sh : hi;
+            bh[k] = (hi - lo) * 0.5f;
+            bc[k] = lo + bh[k];
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        stfp(S + 0x14 + 4 * k, bc[k]);
+        stfp(S + 0x20 + 4 * k, bh[k]);
+    }
+}
+/* No anim (+0x58 clear), the game's code at 0x100987f54: the position from the entity's
+ * (+0x38) +0xb0 +0x10 component (+0xdc, z +0xe4 or 0 with the entity's flag 0x80000 at
+ * +0x1d0), the motion, then the shapes: a kept shape not flagged 4 is freed and one flagged
+ * 0x20 (and not 1) calls SetShapeFlag: those run the game's code. Returns 1. */
+static int shapes_noanim(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt)
+{
+    const uint64_t E = lp(S + 0x38);
+    if (!E || !rt_ld64(GP(E + 0xb0)))
+        return 0;
+    const uint32_t n = rt_ld32(GP(S + (LB8(S + 0xbe) ? 0x54 : 0x50)));
+    {
+        const uint64_t tab = lp(S + 0x178), cnt = rt_ld64(GP(S + 0x180));
+        for (uint32_t i = 0; i < n && i < cnt; i++) {
+            const uint64_t e = tab + 32ull * i;
+            if (!rt_ld64(GP(e + 8)))
+                continue;
+            const uint32_t f = rt_ld32(GP(e + 0x10));
+            if (!(f & 4) || ((f & 0x21) == 0x20))
+                return 0;
+        }
+    }
+    stfp(S + 0x44, ldfp(S + 0x44) + dt);
+    stfp(S + 0x48, ldfp(S + 0x48) + dt);
+    rt_st32(GP(S + 0xb4), ((st >> 3) & 2) | 4);
+    if (LB8(S + 0xbf))
+        rt_st32(GP(S + 0x48), 0);
+    const uint64_t X = lp(lp(E + 0xb0) + 0x10);
+    const float z = (rt_ld64(GP(E + 0x1d0)) & 0x80000) ? 0.0f : ldfp(X + 0xe4);
+    const float x = ldfp(X + 0xdc), y = ldfp(X + 0xe0);
+    stfp(S + 0x98, z - ldfp(S + 0x74));
+    stfp(S + 0x90, x - ldfp(S + 0x6c));
+    stfp(S + 0x94, y - ldfp(S + 0x70));
+    stfp(S + 0x6c, x);
+    stfp(S + 0x70, y);
+    stfp(S + 0x74, z);
+    const float dz = z - ldfp(S + 0x80);
+    const float dx = x - ldfp(S + 0x78), dy = y - ldfp(S + 0x7c);
+    stfp(S + 0x84, dx);
+    stfp(S + 0x88, dy);
+    stfp(S + 0x8c, dz);
+    stfp(S + 0x78, x);
+    stfp(S + 0x7c, y);
+    stfp(S + 0x80, z);
+    stfp(S + 0xac, z);
+    shapes_rebound(gm_, S, n, 1);
+    rt_st64(GP(S + 0xc0), 0);
+    rt_st32(GP(S + 0xc8), 0);
+    c->x[0] = 1;
+    return 1;
+}
 static int shapes_fast(Ctx *c)
 {
     static int off = -1;
@@ -4125,7 +4525,9 @@ static int shapes_fast(Ctx *c)
         return 1;
     }
     const uint64_t A = lp(S + 0x58);
-    if (((st >> 3) & 2) || !A || rt_ld64(GP(S + 0x60)) != A || LB8(S + 0xbd) || LB8(S + 0x40))
+    if (!A)
+        return shapes_noanim(c, gm_, S, st, dt);
+    if (((st >> 3) & 2) || rt_ld64(GP(S + 0x60)) != A || LB8(S + 0xbd))
         goto orig;
     {
         const uint64_t E = lp(S + 0x38);
@@ -4133,6 +4535,15 @@ static int shapes_fast(Ctx *c)
             rt_ld32(GP(S + 0xb0)) != rt_ld32(GP(A + 0x158)) || !(ldfp(S + 0x9c) == ldfp(A + 0x190)) ||
             !(ldfp(S + 0xa0) == ldfp(A + 0x194)) || !(ldfp(S + 0xa4) == ldfp(A + 0x198)))
             goto orig;
+        if (LB8(S + 0x40)) {
+            /* the rotation compared: the game's acosf (libc's, as its import) */
+            float r = acosf(ldfp(A + 0x18c));
+            r = r + r;
+            if (ldfp(A + 0x188) < 0.0f)
+                r = -r;
+            if (!(ldfp(S + 0xa8) == r))
+                goto orig;
+        }
         float s1 = ldfp(A + 0x25c), s2 = ldfp(A + 0x260);
         const float s0 = ldfp(A + 0x264);
         const uint64_t P = rt_ld64(GP(A + 0x200));
@@ -4148,8 +4559,19 @@ static int shapes_fast(Ctx *c)
         const float s9 = s0 + 0.0f;
         const float s10 = (s2 + ldfp(S + 0xdc)) + ldfp(S + 0xe0);
         const float s12 = s8 - ldfp(S + 0x6c), s11 = s10 - ldfp(S + 0x70), m = s9 - ldfp(S + 0x74);
-        if (!(s12 == 0.0f) || !(s11 == 0.0f))
-            goto orig;              /* moved */
+        const int moved = !(s12 == 0.0f) || !(s11 == 0.0f);
+        uint32_t n = 0;
+        if (moved) {
+            /* moved, the same frame: every shape kept (+0x178, count +0x180) is moved by the motion
+             * and the bounds made again; a shape not kept yet runs the game's code */
+            n = rt_ld32(GP(S + (LB8(S + 0xbe) ? 0x54 : 0x50)));
+            const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178);
+            if (n > cnt)
+                goto orig;
+            for (uint32_t i = 0; i < n; i++)
+                if (!rt_ld64(GP(tab + 32ull * i + 8)))
+                    goto orig;
+        }
         int stop = 0;
         if (LB8(S + 0xbf)) {
             const float lim = ldfp(S + 0xe4);
@@ -4165,15 +4587,40 @@ static int shapes_fast(Ctx *c)
         }
         stfp(S + 0x44, ldfp(S + 0x44) + dt);
         stfp(S + 0x48, ldfp(S + 0x48) + dt);
-        rt_st32(GP(S + 0xb4), 0);
         stfp(S + 0x90, s12);
         stfp(S + 0x94, s11);
         stfp(S + 0x98, m);
+        if (!moved) {
+            rt_st32(GP(S + 0xb4), 0);
+            if (stop)
+                rt_st32(GP(S + 0x48), 0);
+            rt_st64(GP(S + 0xc0), 0);
+            rt_st32(GP(S + 0xc8), 0);
+            c->x[0] = 0;
+            return 1;
+        }
+        stfp(S + 0x6c, s8);
+        stfp(S + 0x70, s10);
+        stfp(S + 0x74, s9);
+        rt_st32(GP(S + 0xb4), 1);
+        const uint64_t eb = rt_ld64(GP(E + 0xb0));
+        if (eb) {
+            const float z = ldfp(lp((uint32_t)eb + 0x10) + 0xe4);
+            stfp(S + 0xac, (rt_ld64(GP(E + 0x1d0)) & 0x80000) ? 0.0f : z);
+        }
         if (stop)
             rt_st32(GP(S + 0x48), 0);
-        rt_st64(GP(S + 0xc0), 0);
-        rt_st32(GP(S + 0xc8), 0);
-        c->x[0] = 0;
+        {
+            const float d0 = s8 - ldfp(S + 0x78), d1 = s10 - ldfp(S + 0x7c), d2 = s9 - ldfp(S + 0x80);
+            stfp(S + 0x88, d1);
+            stfp(S + 0x8c, d2);
+            stfp(S + 0x78, s8);
+            stfp(S + 0x7c, s10);
+            stfp(S + 0x80, s9);
+            stfp(S + 0x84, d0);
+        }
+        shapes_rebound(gm_, S, n, 0);
+        c->x[0] = 1;
         return 1;
     }
 orig:
@@ -4324,14 +4771,30 @@ void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
     for (int k = 0; k < 3; k++)
         if (ob[k])
             memcpy(b[k], GP(ob[k]), 0x300);
+    /* the two shapes' kept shapes' data (0x18 bytes each: UpdateShapes moves them) too */
+    static uint32_t dp[128];
+    static uint8_t db[128][0x18], dm[128][0x18];
+    uint32_t nd = 0;
+    for (int k = 1; k < 3; k++)
+        if (ob[k]) {
+            const uint64_t cnt = rt_ld64(GP(ob[k] + 0x180)), tab = lp(ob[k] + 0x178);
+            for (uint64_t i = 0; i < cnt && nd < 128; i++)
+                if ((dp[nd] = (uint32_t)rt_ld64(GP(tab + 32 * i + 8))))
+                    memcpy(db[nd], GP(dp[nd]), 0x18), nd++;
+        }
     const Ctx save = *c;
     core_update(c);
     for (int k = 0; k < 3; k++)
         if (ob[k])
             memcpy(m[k], GP(ob[k]), 0x300), memcpy(GP(ob[k]), b[k], 0x300);
+    for (uint32_t k = 0; k < nd; k++)
+        memcpy(dm[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), db[k], 0x18);
     *c = save;
     f_981fc4_orig(c);
     checked++;
+    for (uint32_t k = 0; k < nd; k++)
+        if (memcmp(dm[k], GP(dp[k]), 0x18) && bad++ < 10)
+            rt_log("[verify] CombatCore::Update differs: shape data %u (%#x)\n", k, dp[k]);
     for (int k = 0; k < 3; k++)
         if (ob[k] && memcmp(m[k], GP(ob[k]), 0x300) && bad++ < 10) {
             unsigned i = 0;
@@ -4457,6 +4920,10 @@ static void arm_flush(Ctx *c)
     const uint64_t active = arm_active;
     arm_active = 0;                  /* these run */
     arm_npending = 0;
+    const void *org_ra = rwt_org_ra;
+    const char *org_tag = rwt_org_tag;
+    rwt_org_ra = NULL;
+    rwt_org_tag = "arm segments (deferred, run at GetFrameBound)";
     for (int i = 0; i < n; i++) {
         const int k = order[i];
         arm_pend[k].seq = 0;
@@ -4481,6 +4948,8 @@ static void arm_flush(Ctx *c)
         }
     }
     arm_active = active;
+    rwt_org_ra = org_ra;
+    rwt_org_tag = org_tag;
     c->x[0] = x0;
     c->x[1] = x1;
     c->x[2] = x2;
@@ -4502,7 +4971,13 @@ static void arm_flush_one(Ctx *c, int k)
     c->x[0] = arm_seg[k];
     c->x[1] = arm_pend[k].a1;
     c->x[2] = arm_pend[k].a2;
+    const void *org_ra = rwt_org_ra;
+    const char *org_tag = rwt_org_tag;
+    rwt_org_ra = NULL;
+    rwt_org_tag = "arm segments (deferred, run at GetFrameBound)";
     recalc_world_transform(c);
+    rwt_org_ra = org_ra;
+    rwt_org_tag = org_tag;
     arm_ran++;
     arm_active = active;
     c->x[0] = x0;
@@ -5290,7 +5765,9 @@ static void anim_tile_layer_props(Ctx *c)
         stfp(E + 0xa4, z);
         const uint64_t x1 = c->x[1];
         c->x[0] = E;
+        g_rwt_tag = "AnimTileLayer props (native)";
         nat__ZN8ycEntity21RefreshWorldTransformEb(c);
+        g_rwt_tag = NULL;
         c->x[1] = x1;
         li = rt_ld32(GP(T + 0x1ac));
     }
@@ -5497,6 +5974,7 @@ typedef struct { uint32_t a, b, c, d; } PhysRec;
 static PhysRec phys_rec_buf[2][512];
 static int phys_rec_n[2], phys_rec_on = -1;   /* [0]: the game's calls, [1]: this one's */
 static uint32_t phys_q, phys_slots, phys_cand, phys_tn[3];
+uint32_t g_phys_q_total;   /* Overlap and Sweep queries so far (MINA_PU_SLOW) */
 static int phys_stats_on = -1;
 static void phys_stats_tick(void)
 {
@@ -5607,7 +6085,7 @@ static void phys_overlap(Ctx *c, int dry)
     if (n == 0)
         goto done;
     if (!dry)
-        phys_q++;
+        phys_q++, g_phys_q_total++;
     /* the shapes' bounds (the game's registers: types it has no case for reuse
        the previous shape's box, the first one the caller's v6/v7) */
     float h6[2] = {c->v[6].f[0], c->v[6].f[1]}, c7[2] = {c->v[7].f[0], c->v[7].f[1]};
@@ -5933,7 +6411,7 @@ static void phys_sweep(Ctx *c, int dry)
     if (n == 0)
         goto done;
     if (!dry)
-        phys_q++;
+        phys_q++, g_phys_q_total++;
     float h4[2] = {c->v[4].f[0], c->v[4].f[1]}, c5[2] = {c->v[5].f[0], c->v[5].f[1]};
     float ac[2] = {0.0f, 0.0f}, ah[2];
     ah[0] = ah[1] = hexf(0xfe7fffffu);
@@ -8313,7 +8791,14 @@ static void pu_flush(Ctx *c, uint64_t F)
                    par_by_worker);
     }
 }
+static void uq_update(Ctx *c);
 void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
+{
+    const uint32_t uq = rwt_uq_fn;
+    uq_update(c);
+    rwt_uq_fn = uq;
+}
+static void uq_update(Ctx *c)
 {
     if (g_pu_timed < 0)
         g_pu_timed = getenv("MINA_PU_TIME") != NULL;
@@ -8409,6 +8894,7 @@ void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
             c->x[1] = L64(Q + 0x38);
             c->x[8] = fn;
             c->sp = F;
+            rwt_uq_fn = (uint32_t)fn;    /* (MINA_RWT_REPEAT's origin) */
             if (!on) {
                 /* the callback through a cache of the last target per hash of its address */
                 static const GuestFunc *ic[256];
@@ -9446,7 +9932,9 @@ static void darkness_update(Ctx *c)
     rt_st32(GP(E + 0xa4), 0);
     c->x[0] = E;
     c->x[1] = Q;
+    g_rwt_tag = "darkness update (native)";
     nat__ZN8ycEntity21RefreshWorldTransformEb(c);
+    g_rwt_tag = NULL;
     if (!*(uint8_t *)GP(M + 0x1b5)) {
         for (uint32_t i = 0; (int32_t)i < (int32_t)rt_ld32(GP(M + 0x1ac)); i++)
             dk_calc(c, M, i, 1);

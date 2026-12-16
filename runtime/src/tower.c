@@ -316,6 +316,7 @@ static void rm_call(Ctx *c, uint64_t sp, uint64_t fn, int site, uint64_t *r0, ui
     *r1 = c->x[1];
 }
 void f_1cb43c(Ctx *c);
+extern const char *g_rwt_tag;     /* (game.c: MINA_RWT_REPEAT's origin of a native's call) */
 void f_721a4c(Ctx *c);
 void f_1b2c80(Ctx *c);
 void f_1b2c38(Ctx *c);
@@ -350,7 +351,9 @@ static void remap_b6(Ctx *c)
         c->x[0] = T;
         c->x[1] = C;
         c->sp = sp;
+        g_rwt_tag = "TowerScrollingBg::ApplyPositionRemapping (native)";
         f_1cb43c(c);
+        g_rwt_tag = NULL;
         r0 = c->x[0];
         r1 = c->x[1];
     }

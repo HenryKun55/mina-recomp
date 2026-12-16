@@ -23,6 +23,19 @@
 
 void f_9706d8_orig(Ctx *c);
 
+#if defined(__vita__)
+#include <psp2/kernel/processmgr.h>
+static uint64_t pu_now_us(void) { return sceKernelGetProcessTimeWide(); }
+#else
+#include <time.h>
+static uint64_t pu_now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+#endif
+
 /* the first live (clear) slot after slot p of a word of the free bitmap, 64: none */
 static inline uint32_t pu_next_live(uint64_t freebits, uint32_t p)
 {
@@ -34,6 +47,71 @@ static inline uint32_t pu_next_live(uint64_t freebits, uint32_t p)
         return (uint32_t)__builtin_ctz(lo);
     return hi ? 32 + (uint32_t)__builtin_ctz(hi) : 64;
 }
+
+
+/* MINA_PU_SLOW=1: each call's sub-calls, phases and loop counts timed; a call over 1 ms logged */
+static int pu_slow;
+enum { PU_NSITE = 52 };
+static const char *const pu_site_name[PU_NSITE] = {
+    "ic@70",
+    "f_977994",
+    "f_2bdd18",
+    "f_97777c",
+    "f_9748c0",
+    "f_96b63c",
+    "f_977994",
+    "f_97777c",
+    "ic@1798",
+    "f_7bdfe4",
+    "ic@2207",
+    "ic@2383",
+    "f_7bdfe4",
+    "ic@2804",
+    "ic@2980",
+    "f_97777c",
+    "f_7bd5bc",
+    "ic@3297",
+    "ic@3553",
+    "f_96bf2c",
+    "ic@3733",
+    "ic@3790",
+    "ic@3844",
+    "f_96b63c",
+    "f_1f054c",
+    "f_9748c0",
+    "f_977994",
+    "f_96ca64",
+    "f_96cf90",
+    "ic@4046",
+    "f_96cf90",
+    "f_96cf90",
+    "f_97c47c",
+    "f_97ea44",
+    "f_97c47c",
+    "f_97ea44",
+    "f_96cf90",
+    "f_96db3c",
+    "f_96bf2c",
+    "ic@4306",
+    "f_1cb43c",
+    "ic@4377",
+    "ic@4480",
+    "ic@4499",
+    "ic@4510",
+    "ic@4527",
+    "ic@4536",
+    "ic@4547",
+    "f_9eb64",
+    "f_9eb64",
+    "f_977994",
+    "f_9741b0"
+};
+static uint64_t pu_st[PU_NSITE], pu_tmark[5];
+static uint32_t pu_sn[PU_NSITE], pu_star[PU_NSITE], pu_cnt[4];
+#define PU_S0 const uint64_t pt0_ = pu_slow ? pu_now_us() : 0
+#define PU_S1(k, tgt) do { if (pu_slow) { pu_st[k] += pu_now_us() - pt0_; pu_sn[k]++; pu_star[k] = (uint32_t)(tgt); } } while (0)
+#define PU_MARK(k) do { if (pu_slow && !pu_tmark[k]) pu_tmark[k] = pu_now_us(); } while (0)
+#define PU_CNT(k) do { if (pu_slow) pu_cnt[k]++; } while (0)
 
 static void phys_update(Ctx *c)
 {
@@ -55,7 +133,7 @@ static void phys_update(Ctx *c)
     { uint64_t t_ = x16;
     x30 = 0x1970714ull;
     c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(0, t_); }
     x0 = c->x[0]; x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     sp = sp - 0x2000ull;
     sp = sp - 0xcd0ull;
@@ -140,6 +218,7 @@ L_970810:
             goto L_9707c8;
         }
     }
+    PU_CNT(0);
     x1 = (uint32_t)(LD32((x14 + 56)));
     if (((x1 >> 20) & 1)) goto L_9707fc;
     x0 = LD64((x14 + 32));
@@ -224,6 +303,7 @@ L_97092c:
     x14 = x14 + 0x1000ull;
     goto L_9707d0;
 L_970934:
+    PU_MARK(1);
     x8 = LD64((sp + 184));
     x19 = LD64((x8 + 744));
     if (x19 == 0) goto L_971ae0;
@@ -272,13 +352,14 @@ L_9709e0:
     x0 = sp + 0x3c0ull;
     x30 = 0x19709e8ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_977994(c);
+    { PU_S0; f_977994(c); PU_S1(1, 0); }
     x0 = c->x[0]; x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     v12 = vop_movi(0x0ull, 0);
 L_9709ec:
     x19 = LD64((x19 + 24));
     if (x19 == 0) goto L_971ae0;
 L_9709f4:
+    PU_CNT(1);
     x8 = LD64((x19 + 8));
     x20 = LD64((x8));
     if (x20 == 0) goto L_9709ec;
@@ -641,7 +722,7 @@ L_970e98:
     x1 = x20;
     x30 = 0x1970eb8ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_2bdd18(c);
+    { PU_S0; f_2bdd18(c); PU_S1(2, 0); }
     x8 = LD64((sp + 112));
     x9 = (uint32_t)(0x1u);
     ST8((x8), (uint32_t)x9);
@@ -695,7 +776,7 @@ L_970e98:
     x0 = sp + 0x3c0ull;
     x30 = 0x1970f7cull;
     c->x[0] = x0; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_97777c(c);
+    { PU_S0; f_97777c(c); PU_S1(3, 0); }
     { uint64_t ea_ = (x20 + 264);
     uint64_t l1_ = LD64(ea_), l2_ = LD64((ea_ + 8));
     x0 = l1_;
@@ -717,7 +798,7 @@ L_970e98:
     x5 = (uint32_t)(0x1u);
     x30 = 0x1970fbcull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[5] = x5; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->sp = sp;
-    f_9748c0(c);
+    { PU_S0; f_9748c0(c); PU_S1(4, 0); }
     x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v3 = c->v[3];
     x8 = LD64((sp + 6208));
     v2 = LD128((sp + 256));
@@ -1457,7 +1538,7 @@ L_971a08:
     x3 = (uint32_t)(0x0u);
     x30 = 0x1971a1cull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->v[0] = v0; c->v[1] = v1; c->v[3] = v3; c->sp = sp;
-    f_96b63c(c);
+    { PU_S0; f_96b63c(c); PU_S1(5, 0); }
     x1 = c->x[1];
     x10 = sp + 0x1b8ull;
     x8 = x10 + 0xcull;
@@ -1517,6 +1598,7 @@ L_971ad8:
     v14 = vop_movi(0x0ull, 0);
     goto L_971a08;
 L_971ae0:
+    PU_MARK(2);
     x8 = LD64((sp + 184));
     x8 = (uint32_t)(LD8((x8 + 57)));
     if ((uint32_t)x8 == 0) goto L_9734c8;
@@ -1690,7 +1772,7 @@ L_971d1c:
     x0 = sp + 0x3c0ull;
     x30 = 0x1971d24ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    f_977994(c);
+    { PU_S0; f_977994(c); PU_S1(6, 0); }
     x0 = c->x[0]; x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x11 = LD64((sp + 144));
     x10 = LD64((sp + 168));
@@ -1737,7 +1819,7 @@ L_971d34:
     x0 = sp + 0x3c0ull;
     x30 = 0x1971dccull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_97777c(c);
+    { PU_S0; f_97777c(c); PU_S1(7, 0); }
     v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     ST64((sp + 1056), x19);
     x8 = (uint32_t)(LD32((x19 + 452)));
@@ -1783,7 +1865,7 @@ L_971de0:
     { uint64_t t_ = x8;
     x30 = 0x1971e64ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(8, t_); }
     x0 = c->x[0]; v2 = c->v[2]; v3 = c->v[3];
     v0 = vop_movi(0x0ull, 0);
     fa = (uint32_t)x0; fb = 0x1u;
@@ -1896,7 +1978,7 @@ L_971f80:
     x5 = x21;
     x30 = 0x1971ff4ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[5] = x5; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->sp = sp;
-    f_7bdfe4(c);
+    { PU_S0; f_7bdfe4(c); PU_S1(9, 0); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x25 = x25 + 0x1ull;
     x8 = (uint64_t)(int64_t)(int32_t)LD32((sp + 952));
@@ -2192,7 +2274,7 @@ L_97238c:
     { uint64_t t_ = x8;
     x30 = 0x19723b4ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(10, t_); }
     v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_9721b8;
 L_9723b8:
@@ -2368,7 +2450,7 @@ L_9725a8:
     { uint64_t t_ = x8;
     x30 = 0x19725d0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(11, t_); }
     v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_9723d4;
 L_9725d4:
@@ -2491,7 +2573,7 @@ L_9726c4:
     x5 = x21;
     x30 = 0x1972794ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[5] = x5; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    f_7bdfe4(c);
+    { PU_S0; f_7bdfe4(c); PU_S1(12, 0); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x25 = x25 + 0x1ull;
     x8 = (uint64_t)(int64_t)(int32_t)LD32((sp + 952));
@@ -2789,7 +2871,7 @@ L_972b34:
     { uint64_t t_ = x8;
     x30 = 0x1972b5cull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(13, t_); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_972960;
 L_972b60:
@@ -2965,14 +3047,14 @@ L_972d50:
     { uint64_t t_ = x8;
     x30 = 0x1972d78ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(14, t_); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_972b7c;
 L_972d7c:
     x0 = sp + 0x3c0ull;
     x30 = 0x1972d84ull;
     c->x[0] = x0; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    f_97777c(c);
+    { PU_S0; f_97777c(c); PU_S1(15, 0); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x26 = (uint32_t)(0x1u);
     x28 = sp + 0x3c0ull;
@@ -3092,7 +3174,7 @@ L_972eec:
     x6 = x21;
     x30 = 0x1972f40ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[5] = x5; c->x[6] = x6; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->sp = sp;
-    f_7bd5bc(c);
+    { PU_S0; f_7bd5bc(c); PU_S1(16, 0); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x25 = x25 + 0x1ull;
     x8 = (uint64_t)(int64_t)(int32_t)LD32((sp + 952));
@@ -3282,7 +3364,7 @@ L_973170:
     { uint64_t t_ = x8;
     x30 = 0x1973198ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(17, t_); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
 L_973198:
     if (!((x25 >> 0) & 1)) goto L_972f90;
@@ -3538,7 +3620,7 @@ L_97349c:
     { uint64_t t_ = x8;
     x30 = 0x19734c4ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(18, t_); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_9732c8;
 L_9734c8:
@@ -3569,6 +3651,7 @@ L_9734f4:
     x9 = (uint32_t)(0x1u);
     goto L_97353c;
 L_973528:
+    PU_MARK(3);
     x10 = LD64((sp + 192));
     x10 = x10 + 0x8ull;
     x11 = LD64((sp + 176));
@@ -3639,6 +3722,7 @@ L_9735fc:
             goto L_973558;
         }
     }
+    PU_CNT(2);
     x8 = x24 + x28;
     x20 = LD64((x8 + 32));
     x25 = x20 + 0x14cull;
@@ -3679,7 +3763,7 @@ L_973690:
     x0 = x20;
     x30 = 0x1973698ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_96bf2c(c);
+    { PU_S0; f_96bf2c(c); PU_S1(19, 0); }
     x0 = c->x[0]; x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x8 = LD64((x25 + 24));
     ST64((x20 + 368), x8);
@@ -3718,7 +3802,7 @@ L_9736f0:
     { uint64_t t_ = x8;
     x30 = 0x1973720ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(20, t_); }
     x0 = c->x[0]; x1 = c->x[1]; v3 = c->v[3];
     x8 = 0x877eull;
     x8 = (x8 & 0xffffffff0000ffffull) | 0xe35e0000ull;
@@ -3775,7 +3859,7 @@ L_973790:
     { uint64_t t_ = x8;
     x30 = 0x19737e0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(21, t_); }
     x0 = c->x[0]; v3 = c->v[3];
     if ((uint32_t)x0 == 0) goto L_9737f8;
     x8 = LD64((x21 + 176));
@@ -3829,7 +3913,7 @@ L_973878:
     { uint64_t t_ = x8;
     x30 = 0x19738a0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(22, t_); }
     v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
 L_9738a0:
     v9 = vop_fadd(v9, v15, 32, 2);
@@ -3844,7 +3928,7 @@ L_9738a0:
     x3 = (uint32_t)(0x400u);
     x30 = 0x19738ccull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->v[0] = v0; c->v[1] = v1; c->v[3] = v3; c->sp = sp;
-    f_96b63c(c);
+    { PU_S0; f_96b63c(c); PU_S1(23, 0); }
     x8 = LD64((x20 + 272));
     x9 = LD64((x8 + 16));
     if (x9 == 0) goto L_9738e0;
@@ -3865,7 +3949,7 @@ L_9738e4:
     x0 = sp + 0x3c0ull;
     x30 = 0x1973910ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->sp = sp;
-    f_1f054c(c);
+    { PU_S0; f_1f054c(c); PU_S1(24, 0); }
     x8 = LD64((sp + 64));
     x9 = (uint32_t)(0x1u);
     ST8((x8), (uint32_t)x9);
@@ -3898,12 +3982,12 @@ L_9738e4:
     x5 = (uint32_t)(0x1u);
     x30 = 0x197398cull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[5] = x5; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->sp = sp;
-    f_9748c0(c);
+    { PU_S0; f_9748c0(c); PU_S1(25, 0); }
     x19 = LD64((sp + 6208));
     x0 = sp + 0x3c0ull;
     x30 = 0x1973998ull;
     c->x[0] = x0; c->sp = sp;
-    f_977994(c);
+    { PU_S0; f_977994(c); PU_S1(26, 0); }
     x1 = c->x[1]; v2 = c->v[2]; v3 = c->v[3];
     if (x19 == 0) goto L_9739c8;
     v0 = vset_u32(LD32((x20 + 244)));
@@ -3917,7 +4001,7 @@ L_9738e4:
     x0 = x20;
     x30 = 0x19739c4ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->sp = sp;
-    f_96ca64(c);
+    { PU_S0; f_96ca64(c); PU_S1(27, 0); }
     x1 = c->x[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_9739d4;
 L_9739c8:
@@ -4002,7 +4086,7 @@ L_973aa8:
     x0 = x20;
     x30 = 0x1973ae4ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_96cf90(c);
+    { PU_S0; f_96cf90(c); PU_S1(28, 0); }
     x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x8 = (uint32_t)(LD32((x20 + 452)));
     x9 = (uint32_t)(((uint32_t)x8 & (uint32_t)x21));
@@ -4031,7 +4115,7 @@ L_973b08:
     { uint64_t t_ = x8;
     x30 = 0x1973b44ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(29, t_); }
     x0 = c->x[0]; x1 = c->x[1]; v2 = c->v[2]; v3 = c->v[3];
     v9 = vop_movi(0x0ull, 0);
     fa = (uint32_t)x0; fb = 0x1u;
@@ -4086,7 +4170,7 @@ L_973bb8:
     x0 = x20;
     x30 = 0x1973bf0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_96cf90(c);
+    { PU_S0; f_96cf90(c); PU_S1(30, 0); }
     x1 = c->x[1]; v2 = c->v[2]; v3 = c->v[3];
     x8 = (uint32_t)(LD32((x20 + 452)));
     x9 = (uint32_t)((uint32_t)(((uint32_t)x19 >> 6) & 0x3ffffffu));
@@ -4158,7 +4242,7 @@ L_973cd8:
     x0 = x20;
     x30 = 0x1973ce8ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    f_96cf90(c);
+    { PU_S0; f_96cf90(c); PU_S1(31, 0); }
     v3 = c->v[3];
     x21 = LD64((x20 + 288));
     if (x21 == 0) goto L_973e00;
@@ -4204,7 +4288,7 @@ L_973d38:
     v0 = vset_u32(v8.s[0]);
     x30 = 0x1973d80ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->sp = sp;
-    f_97c47c(c);
+    { PU_S0; f_97c47c(c); PU_S1(32, 0); }
     x0 = c->x[0];
     x22 = x0;
     fa = (uint32_t)x22; fb = 0x2u;
@@ -4213,7 +4297,7 @@ L_973d38:
     x1 = x19;
     x30 = 0x1973d98ull;
     c->x[0] = x0; c->x[1] = x1; c->sp = sp;
-    f_97ea44(c);
+    { PU_S0; f_97ea44(c); PU_S1(33, 0); }
     x0 = LD64((x21 + 136));
     x8 = LD64((x0 + 464));
     x2 = (x8 & 0xfffdffffffffffffull);
@@ -4221,7 +4305,7 @@ L_973d38:
     v0 = vset_u32(v8.s[0]);
     x30 = 0x1973db0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[8] = x8; c->v[0] = v0; c->sp = sp;
-    f_97c47c(c);
+    { PU_S0; f_97c47c(c); PU_S1(34, 0); }
     x0 = c->x[0];
     x22 = x0;
     fa = (uint32_t)x22; fb = 0x2u;
@@ -4230,7 +4314,7 @@ L_973d38:
     x1 = x19;
     x30 = 0x1973dc8ull;
     c->x[0] = x0; c->x[1] = x1; c->sp = sp;
-    f_97ea44(c);
+    { PU_S0; f_97ea44(c); PU_S1(35, 0); }
 L_973dc8:
     x8 = (uint64_t)((x22 >> 32) & 0xffffffffull);
     v0 = vset_u32((uint32_t)x8);
@@ -4251,13 +4335,13 @@ L_973df4:
     x0 = x20;
     x30 = 0x1973e00ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->sp = sp;
-    f_96cf90(c);
+    { PU_S0; f_96cf90(c); PU_S1(36, 0); }
 L_973e00:
     v0 = vset_u32(LD32((sp + 968)));
     x0 = x20;
     x30 = 0x1973e0cull;
     c->x[0] = x0; c->v[0] = v0; c->sp = sp;
-    f_96db3c(c);
+    { PU_S0; f_96db3c(c); PU_S1(37, 0); }
     x0 = c->x[0];
     v0 = vset_u32(LD32((x20 + 328)));
     if ((uint32_t)x0 != 0) goto L_973e24;
@@ -4274,7 +4358,7 @@ L_973e24:
     x0 = x20;
     x30 = 0x1973e40ull;
     c->x[0] = x0; c->v[0] = v0; c->v[1] = v1; c->sp = sp;
-    f_96bf2c(c);
+    { PU_S0; f_96bf2c(c); PU_S1(38, 0); }
     x0 = c->x[0]; x1 = c->x[1]; v3 = c->v[3];
     v0 = vset_u32(LD32((x20 + 328)));
     v1 = vset_u64(LD64((x20 + 320)));
@@ -4291,7 +4375,7 @@ L_973e24:
     { uint64_t t_ = x8;
     x30 = 0x1973e74ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(39, t_); }
     x0 = c->x[0]; x1 = c->x[1];
     x8 = 0x877eull;
     x8 = (x8 & 0xffffffff0000ffffull) | 0xe35e0000ull;
@@ -4349,7 +4433,7 @@ L_973f00:
     ST32((x0 + 164), v0.s[0]);
     x30 = 0x1973f38ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    f_1cb43c(c);
+    { PU_S0; f_1cb43c(c); PU_S1(40, 0); }
     x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
 L_973f38:
     x0 = LD64((x20 + 280));
@@ -4362,7 +4446,7 @@ L_973f38:
     { uint64_t t_ = x8;
     x30 = 0x1973f58ull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(41, t_); }
     x0 = c->x[0]; x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     goto L_9735a0;
 L_973f5c:
@@ -4384,6 +4468,7 @@ L_973f80:
     x8 = LD64((x8 + 176));
     if (x8 != 0) goto L_973fe8;
 L_973f94:
+    PU_MARK(4);
     x8 = LD64((x29 - 168));
     x9 = 0x1d98000ull;
     x9 = LD64((x9 + 304));
@@ -4465,7 +4550,7 @@ L_974094:
     { uint64_t t_ = x8;
     x30 = 0x19740b0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[8] = x8; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(42, t_); }
 L_9740b0:
     ST64((sp + 11376), 0);
     x8 = 0x1d9c000ull;
@@ -4484,7 +4569,7 @@ L_9740b0:
     { uint64_t t_ = x8;
     x30 = 0x19740ecull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(43, t_); }
     x0 = c->x[0];
     if ((uint32_t)x0 == 0) goto L_97411c;
     x0 = LD64((sp + 6224));
@@ -4495,7 +4580,7 @@ L_9740b0:
     { uint64_t t_ = x8;
     x30 = 0x1974108ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[8] = x8; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(44, t_); }
     x0 = c->x[0];
     x8 = 0xccccccccccccccccull;
     x8 = (x8 & 0xffffffffffff0000ull) | 0xcccdull;
@@ -4512,7 +4597,7 @@ L_97411c:
     { uint64_t t_ = x8;
     x30 = 0x1974138ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[8] = x8; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(45, t_); }
     goto L_9741a8;
 L_97413c:
     x8 = LD64((x0));
@@ -4521,7 +4606,7 @@ L_97413c:
     { uint64_t t_ = x8;
     x30 = 0x197414cull;
     c->x[0] = x0; c->x[1] = x1; c->x[8] = x8; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(46, t_); }
     x0 = c->x[0];
     if ((uint32_t)x0 == 0) goto L_974094;
     x0 = LD64((sp + 11392));
@@ -4532,7 +4617,7 @@ L_97413c:
     { uint64_t t_ = x8;
     x30 = 0x1974168ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[8] = x8; c->sp = sp;
-    static const GuestFunc *ic_; RT_CALL_IC(c, t_, ic_); }
+    static const GuestFunc *ic_; PU_S0; RT_CALL_IC(c, t_, ic_); PU_S1(47, t_); }
     x0 = c->x[0];
     x8 = 0xccccccccccccccccull;
     x8 = (x8 & 0xffffffffffff0000ull) | 0xcccdull;
@@ -4542,10 +4627,10 @@ L_97413c:
     goto L_974094;
     x30 = 0x1974184ull;
     c->sp = sp;
-    f_9eb64(c);
+    { PU_S0; f_9eb64(c); PU_S1(48, 0); }
     x30 = 0x1974188ull;
     c->sp = sp;
-    f_9eb64(c);
+    { PU_S0; f_9eb64(c); PU_S1(49, 0); }
     x0 = c->x[0];
     goto L_97419c;
     goto L_97419c;
@@ -4557,7 +4642,7 @@ L_97419c:
     x0 = sp + 0x3c0ull;
     x30 = 0x19741a8ull;
     c->x[0] = x0; c->sp = sp;
-    f_977994(c);
+    { PU_S0; f_977994(c); PU_S1(50, 0); }
 L_9741a8:
     x0 = x19;
     x30 = 0x19741b0ull;
@@ -4565,7 +4650,7 @@ L_9741a8:
     IMPORT_CALL(c, 289); /* __Unwind_Resume */
     /* falls into the next function */
     c->sp = sp;
-    f_9741b0(c);
+    { PU_S0; f_9741b0(c); PU_S1(51, 0); }
     return;
 }
 
@@ -4780,5 +4865,118 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
         return;
     }
 #endif
+    static int slow = -1;
+    if (slow < 0)
+        slow = getenv("MINA_PU_SLOW") != NULL;
+    if (slow) {
+        extern uint32_t g_fixed_updates;
+        static uint32_t calls, nslow, hist[8];   /* hist: <0.1, <0.3, <1, <3, <10, <30, <100 ms, more */
+        static uint64_t tot, totslow;
+        memset(pu_st, 0, sizeof pu_st);
+        memset(pu_sn, 0, sizeof pu_sn);
+        memset(pu_tmark, 0, sizeof pu_tmark);
+        memset(pu_cnt, 0, sizeof pu_cnt);
+        pu_slow = 1;
+        extern uint32_t g_phys_q_total;
+        const uint32_t q0 = g_phys_q_total;
+        const uint64_t t0 = pu_now_us();
+        phys_update(c);
+        const uint64_t t1 = pu_now_us(), dt = t1 - t0;
+        pu_slow = 0;
+        {   /* a probe: the same fixed work each call (a loop of 10000 steps), timed the same way:
+               how often the clock jumps with no physics in it */
+            static uint32_t pn, plong, phist[8];
+            static uint64_t ptot;
+            volatile uint32_t sink = 0;
+            const uint64_t p0 = pu_now_us();
+            for (uint32_t i = 0; i < 10000; i++)
+                sink += i;
+            const uint64_t pd = pu_now_us() - p0;
+            (void)sink;
+            pn++;
+            ptot += pd;
+            plong += pd >= 1000;
+            phist[pd < 300 ? 0 : pd < 500 ? 1 : pd < 1000 ? 2 : pd < 2000 ? 3 : 4]++;
+            if ((pn & 511) == 0)
+                rt_log("[puslow] probe (10000 steps): %u runs, mean %.0f us; <0.3 ms %u, <0.5 %u, <1 %u, <2 %u, "
+                       "more %u\n", pn, ptot / (double)pn, phist[0], phist[1], phist[2], phist[3], phist[4]);
+        }
+        calls++;
+        tot += dt;
+        static const uint32_t lim[7] = {100, 300, 1000, 3000, 10000, 30000, 100000};
+        int h = 0;
+        while (h < 7 && dt >= lim[h])
+            h++;
+        hist[h]++;
+        if (dt >= 1000) {
+            nslow++;
+            totslow += dt;
+            /* the phases: start, end of 1 (L_970934), of 2 (L_971ae0), 3's first word (L_973528), end */
+            uint64_t m[6] = {t0, pu_tmark[1], pu_tmark[2], pu_tmark[3], pu_tmark[4], t1};
+            for (int k = 1; k < 5; k++)
+                if (!m[k])
+                    m[k] = m[k - 1];
+            char sites[512];
+            int o = 0;
+            for (int pass = 0; pass < 6; pass++) {   /* the 6 costliest sites */
+                int best = -1;
+                for (int k = 0; k < PU_NSITE; k++)
+                    if (pu_st[k] >= 100 && (best < 0 || pu_st[k] > pu_st[best]))
+                        best = k;
+                if (best < 0)
+                    break;
+                o += snprintf(sites + o, sizeof sites - (size_t)o, " %s(%#x) %llu us/%u", pu_site_name[best],
+                              pu_star[best], (unsigned long long)pu_st[best], pu_sn[best]);
+                pu_st[best] = 0;
+                if (o >= (int)sizeof sites - 64)
+                    break;
+            }
+            sites[o] = 0;
+            rt_log("[puslow] fixed update %u: %.1f ms (phase 1 %.1f, 2 %.1f, 2b %.1f, 3 %.1f, rest %.1f); "
+                   "live slots p1 %u p3 %u, pairs %u, queries %u;%s\n", g_fixed_updates, dt / 1000.0,
+                   (m[1] - m[0]) / 1000.0, (m[2] - m[1]) / 1000.0, (m[3] - m[2]) / 1000.0,
+                   (m[4] - m[3]) / 1000.0, (m[5] - m[4]) / 1000.0, pu_cnt[0], pu_cnt[2], pu_cnt[1], g_phys_q_total - q0, sites);
+        }
+        if ((calls & 511) == 0)
+            rt_log("[puslow] %u calls, %.1f ms in all, %u over 1 ms (%.1f ms); by time <0.1 %u, <0.3 %u, <1 %u, "
+                   "<3 %u, <10 %u, <30 %u, <100 %u, more %u\n", calls, tot / 1000.0, nslow, totslow / 1000.0,
+                   hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+        return;
+    }
+    static int ab = -1;
+    if (ab < 0)
+        ab = getenv("MINA_PU_AB") != NULL;
+    if (ab) {   /* timed A/B on the game's clock, call by call: the game's code or this, the side drawn
+                 * at random (one call a fixed update: by turns would give each side one of the two
+                 * fixed updates of a frame). Logged: the mean and the median of each */
+        enum { PU_HB = 8192 };
+        static uint32_t rnd = 0x9e3779b9u, n[2], hist[2][PU_HB + 1];
+        static uint64_t us[2];
+        rnd ^= rnd << 13;
+        rnd ^= rnd >> 17;
+        rnd ^= rnd << 5;
+        const int orig = rnd >> 31;
+        const uint64_t t0 = pu_now_us();
+        if (orig)
+            f_9706d8_orig(c);
+        else
+            phys_update(c);
+        const uint64_t dt = pu_now_us() - t0;
+        us[orig] += dt;
+        hist[orig][dt < PU_HB ? dt : PU_HB]++;
+        if ((++n[orig] & 1023) == 0 && n[!orig] >= 1024) {
+            uint32_t med[2];
+            for (int k = 0; k < 2; k++) {
+                uint32_t acc = 0, b = 0;
+                while (b < PU_HB && (acc += hist[k][b]) * 2 < n[k])
+                    b++;
+                med[k] = b;
+            }
+            rt_log("[pu] PhysicsManager::Update, %u / %u calls: the game's code mean %.1f us, median %u; "
+                   "this mean %.1f us, median %u\n", n[1], n[0], us[1] / (double)n[1], med[1],
+                   us[0] / (double)n[0], med[0]);
+        }
+        return;
+    }
     phys_update(c);
 }
