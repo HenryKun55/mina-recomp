@@ -11752,7 +11752,8 @@ static void tile_render_old(Ctx *c)
 /* The same in fewer instructions (MINA_NO_TILE_FAST=1: tile_render_old above). The draw call is
  * made in the command list's entry (cmdlist_alloc, as ycRenderCmdList::DrawCall makes it, at the
  * point the game's DrawCall would: after the constants' memory) instead of on the stack and then
- * copied; a second index range: the next entry, a copy of the first with its range. The pipeline's
+ * copied. An object with a second index range (+0xe0: none in the climb nor in 21 levels of warp
+ * tours, MINA_VERIFY_TILE's count) goes to tile_render_old, the native verified before. The pipeline's
  * hash of the key (a function of the key alone, 32 keys) from a table; the probing as the game's.
  * The matrix copied with NEON. The snap's floorf inline (exact: |x| < 2^23 by truncation and a step down, else the library's;
  * a zero as it is), the colours' / 255 from a table of (float)i / 255.0f. SetOnDrawCall native
@@ -11783,6 +11784,10 @@ static int tile_render_fast(Ctx *c, uint64_t ent[2])
         const uint64_t s = L64(O + 0x28);
         if (ldfp(s + 0xc) < 0.0f || ldfp(s + 0x10) < 0.0f || ldfp(s + 0x14) < 0.0f)
             return 0;
+    }
+    if (*(uint16_t *)GP(O + 0xd8) && *(uint16_t *)GP(O + 0xe8)) {    /* two index ranges (nothing written yet) */
+        tile_render_old(c);
+        return -1;
     }
     if (__builtin_expect(!tile_tabs, 0)) {
         for (uint32_t key = 0; key < 32; key++) {
@@ -11918,18 +11923,11 @@ static int tile_render_fast(Ctx *c, uint64_t ent[2])
         d[0x1fb] = stencil;
     }
     int n = 0;
-    for (int r = 0; r < 2; r++) {
-        const uint64_t base = O + (r ? 0xe0 : 0xd0);
+    {   /* the first index range (the second's count is 0 here: no more draws) */
+        const uint64_t base = O + 0xd0;
         const uint32_t cnt = *(uint16_t *)GP(base + 8);
         if (!cnt)
-            break;
-        if (r) {
-            const uint64_t e2 = cmdlist_alloc(c, list);
-            memcpy(GP(e2), GP(0x1d4e3b8), 8);
-            copy_dc(GP(e2 + 8), GP(D));
-            D = e2 + 8;
-            e = e2;
-        }
+            goto done;
         d = GP(D);
         const uint32_t w200 = 0x200, one = 1, first = *(uint16_t *)GP(base + 0xa);
         const uint64_t idxbuf = L64(base);
@@ -11950,6 +11948,7 @@ static int tile_render_fast(Ctx *c, uint64_t ent[2])
             ent[n] = e;
         n++;
     }
+done:
     TZ_MARK(15);
     c->sp = saved_sp;
     return n;
@@ -11974,7 +11973,13 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
     const Ctx save = *c;
     const uint64_t list = L64(c->x[1] + 0x10), O = c->x[0];
     uint64_t ent[2] = { 0, 0 };
+    static uint32_t fell;
     const int n = tile_render_fast(c, ent);
+    if (n < 0) {      /* (two index ranges: the previous native ran) */
+        if (!fell++)
+            rt_log("[verify] tile render: an object with two index ranges (%#llx): the previous native\n", (unsigned long long)O);
+        return;
+    }
     uint8_t mine[2][0x220], mk[2][0x100];
     for (int i = 0; i < n && i < 2; i++) {
         memcpy(mine[i], GP(ent[i] + 8), 0x220);
@@ -12021,7 +12026,7 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
         rt_log("[verify] tile render differs: object %#llx: %d draw calls / %d\n", (unsigned long long)O, n, tile_cap_n);
     bad += differ;
     if ((checked & 0xfff) == 0)
-        rt_log("[verify] tile render: %u checked (%u draw calls), %u differ\n", checked, draws, bad);
+        rt_log("[verify] tile render: %u checked (%u draw calls; %u with two index ranges, by the previous native), %u differ\n", checked, draws, fell, bad);
 }
 
 /* ---- ycSysAllocator::Alloc / Free ------------------------------------------------------------
