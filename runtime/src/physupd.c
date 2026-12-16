@@ -4722,7 +4722,7 @@ static void pu_verify(Ctx *c)
         rt_log("[verify] PhysicsManager::Update differs (%u of %u): %u bytes (first %#x: mine %02x, game %02x), "
                "registers %s; %u / %u bytes written\n",
                bad, checked, nd, first, fm, fg, regs ? "differ" : "same", (unsigned)n2, (unsigned)n1);
-    if ((checked & 0xff) == 0)
+    if ((checked & 0xff) == 0 || (checked & (checked - 1)) == 0)
         rt_log("[verify] PhysicsManager::Update: %u checked, %u differ, %u skipped (last: %u / %u bytes of records)\n",
                checked, bad, skipped, (unsigned)n2, (unsigned)n1);
 }
