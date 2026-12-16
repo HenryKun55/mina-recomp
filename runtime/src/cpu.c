@@ -324,9 +324,17 @@ static void log_write(const char *fmt, va_list ap)
     static int timed = -1;
     if (timed < 0)
         timed = getenv("MINA_LOG_TIME") != NULL;
+    /* MINA_LOG_ICOUNT=1 (with MINA_LOG_TIME, in Vita3K-icount.app): then the writing thread's id and
+     * its guest instructions so far, in millions (the boot's phases in instructions, not host time) */
+    static int icn = -1;
+    if (icn < 0)
+        icn = timed && getenv("MINA_LOG_ICOUNT") != NULL && v3k_icount_on();
     int at = 0;
     if (timed)
         at = snprintf(buf, sizeof buf, "%8.3f ", (double)sceKernelGetProcessTimeWide() / 1e6);
+    if (icn)
+        at += snprintf(buf + at, sizeof buf - at, "t%x %8.1fM ", (unsigned)sceKernelGetThreadId() & 0xfff,
+                       (double)v3k_icount() / 1e6);
     int n = vsnprintf(buf + at, sizeof buf - at, fmt, ap);
     if (n < 0)
         return;
