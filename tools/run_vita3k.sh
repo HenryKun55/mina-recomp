@@ -36,7 +36,7 @@ if [ ! -e "$DATA/Contents" ]; then
 fi
 rm -f "$DATA/mina.log"
 
-pkill -9 -f "Vita3K -c .* -r MINA00001" 2>/dev/null
+pkill -9 -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" 2>/dev/null
 rm -f "${PROFILE:-$BUILD/vita3k-profile.txt}"
 # this run's Vita FS, whatever Vita3K's config.yml points at (other ports share the emulator)
 # SDL_MAC_BACKGROUND_APP: the emulator never takes the focus from the user's desktop
@@ -48,11 +48,11 @@ waited=0
 while [ $waited -lt "$SECS" ]; do
     sleep 5
     waited=$((waited + 5))
-    if ! pgrep -f "Vita3K -c .* -r MINA00001" > /dev/null; then
+    if ! pgrep -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" > /dev/null; then
         echo "Vita3K exited after ${waited}s"
         break
     fi
 done
-pkill -9 -f "Vita3K -c .* -r MINA00001" 2>/dev/null
+pkill -9 -f "MacOS/Vita3K -c $V3/config.yml -r MINA00001" 2>/dev/null
 echo "---- mina.log (tail) ----"
 tail -40 "$DATA/mina.log" 2>/dev/null
