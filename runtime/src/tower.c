@@ -602,7 +602,7 @@ void mt_access(const void *p, unsigned n, int write);
  * each position worked out from what the loop will pass (the same lo, hi; the slot's s2, s3); each
  * bit 6 call then starts at its second part. Not done (the calls as before) when a slot is empty
  * (the loop removes it and moves others), two calls have the same entity, the slots are not found
- * as the loop finds them, or more than RMP_MAX. MINA_NO_TOWER_RMP=1: off. MINA_VERIFY_TOWER_RMP=1:
+ * as the loop finds them, or more than RMP_MAX. Opt-in (guest code on the worker, proven only for the traced runs): MINA_TOWER_RMP=1 turns it on; off, the calls are exactly as before. MINA_VERIFY_TOWER_RMP=1:
  * each call checks that its slot, thing, entity, kind and position are those the prepass used and
  * that the entity holds that position. */
 enum { RMP_MAX = 1024, RMP_CHUNK = 4, RMP_HASH = 4096 };
@@ -619,7 +619,7 @@ static int rmp_init(void)
 #ifdef MINA_MEMTRACE
         rmp_on = 0;        /* (the trace sees the calls as the game makes them) */
 #else
-        rmp_on = !getenv("MINA_NO_TOWER_RMP") && !getenv("MINA_NO_TOWER_REMAP") && !getenv("MINA_VERIFY_TOWER_REMAP");
+        rmp_on = getenv("MINA_TOWER_RMP") != NULL && !getenv("MINA_NO_TOWER_REMAP") && !getenv("MINA_VERIFY_TOWER_REMAP");
 #endif
         rmp_verify = rmp_on && getenv("MINA_VERIFY_TOWER_RMP") != NULL;
         rt_log("[tower] remapped things' world transforms: %s\n", !rmp_on ? "in their calls" : rmp_verify ? "first, on two cores (verified)" : "first, on two cores");
