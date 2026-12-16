@@ -1009,13 +1009,18 @@ static void buf_track(MBuffer *b, int add)
 }
 
 /* MINA_MEMSTAT (any build): the live buffers' guest memory by kind */
+/* the textures with GL memory and the bytes they asked for (MINA_MEMSTAT's [mtl] line) */
+static uint64_t tex_gl_bytes;
+static uint32_t tex_gl_count;
 void metal_buffers_summary(void)
 {
     pthread_mutex_lock(&bufs_lock);
-    uint64_t shared = 0, kept = 0, given = 0, saved = 0;
+    uint64_t shared = 0, kept = 0, given = 0, saved = 0, gl = 0;
     int nshared = 0, nbig = 0, ngiven = 0, nprivate = 0;
     for (int i = 0; i < nlive_bufs; i++) {
         const MBuffer *b = live_bufs[i];
+        if (b->gl)
+            gl += b->gl_size;
         if (b->gpu_only) {
             nprivate++;
             continue;
@@ -1033,8 +1038,10 @@ void metal_buffers_summary(void)
         }
     }
     rt_log("[mtl] %d buffers: %d with guest memory %.1f MiB (%d of 512 KiB+, %.1f MiB kept), %d given back (%.1f MiB "
-           "saved), %d private\n", nlive_bufs, nshared, shared / 1048576.0, nbig, kept / 1048576.0, ngiven,
-           saved / 1048576.0, nprivate);
+           "saved), %d private (GL buffers %.1f MiB); %u textures with GL memory %.1f MiB\n", nlive_bufs, nshared,
+           shared / 1048576.0, nbig, kept / 1048576.0, ngiven, saved / 1048576.0, nprivate, gl / 1048576.0,
+           __atomic_load_n(&tex_gl_count, __ATOMIC_RELAXED),
+           __atomic_load_n(&tex_gl_bytes, __ATOMIC_RELAXED) / 1048576.0);
     pthread_mutex_unlock(&bufs_lock);
 }
 
@@ -1591,6 +1598,12 @@ int metal_texlog(void)
     return on;
 }
 static void fbo_forget(GLuint gl);
+static void tex_gl_made(MTexture *t, uint64_t bytes)
+{
+    t->gl_bytes = (uint32_t)bytes;
+    __atomic_add_fetch(&tex_gl_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tex_gl_count, 1, __ATOMIC_RELAXED);
+}
 static void tex_dealloc(void *h)
 {
     MTexture *t = h;
@@ -1599,6 +1612,10 @@ static void tex_dealloc(void *h)
         rt_log("[tex] delete %ux%u fmt %u gl %u fbo %u\n", t->width, t->height, t->format, t->gl, t->fbo_cache);
     metal_fold_forget(t);
     fbo_forget(t->gl);
+    if (t->gl) {
+        __atomic_sub_fetch(&tex_gl_bytes, t->gl_bytes, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&tex_gl_count, 1, __ATOMIC_RELAXED);
+    }
     if (t->gl && t->is_rb) glDeleteRenderbuffers(1, &t->gl);
     else if (t->gl) glDeleteTextures(1, &t->gl);
     if (t->fbo_cache) glDeleteFramebuffers(1, &t->fbo_cache);
@@ -1628,6 +1645,7 @@ static void tex_create_gl(MTexture *t)
         glBindRenderbuffer(GL_RENDERBUFFER, t->gl);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)t->width, (GLsizei)t->height);
         t->is_rb = 1;
+        tex_gl_made(t, (uint64_t)t->width * t->height * 4);
         if (t->usage & 1) {      /* MTLTextureUsageShaderRead: shaders read the depth */
             void vglTexImageRenderbufferDepth(GLuint rb, GLsizei width, GLsizei height);   /* deps/vitaGL patch */
             glGenTextures(1, &t->depth_tex);
@@ -1643,6 +1661,7 @@ static void tex_create_gl(MTexture *t)
     glBindTexture(target, t->gl);
     if (target == GL_TEXTURE_2D_MULTISAMPLE) {
         glTexImage2DMultisample(target, (GLsizei)t->samples, f.internal, (GLsizei)t->width, (GLsizei)t->height, GL_TRUE);
+        tex_gl_made(t, (uint64_t)t->width * t->height * (uint32_t)f.bpp * t->samples);
         return;
     }
     if (target == GL_TEXTURE_2D_ARRAY)
@@ -1656,6 +1675,7 @@ static void tex_create_gl(MTexture *t)
     if (t->shift)
         rt_log("[tex] %ux%u texture (format %u) kept at 1/%u\n", t->width, t->height, t->format, 1u << t->shift);
 #endif
+    uint64_t bytes = 0;
     for (uint32_t level = 0; level < t->mips; level++) {
         uint32_t lw = t->width >> t->shift, lh = t->height >> t->shift;
         GLsizei w = (GLsizei)(lw >> level ? lw >> level : 1);
@@ -1666,11 +1686,14 @@ static void tex_create_gl(MTexture *t)
             if (f.block_bytes) {
                 GLsizei size = ((w + 3) / 4) * ((h + 3) / 4) * f.block_bytes;
                 glCompressedTexImage2D(tt, (GLint)level, f.internal, w, h, 0, size, NULL);
+                bytes += (uint64_t)size;
             } else {
                 glTexImage2D(tt, (GLint)level, (GLint)f.internal, w, h, 0, f.format, f.type, NULL);
+                bytes += (uint64_t)w * h * (uint32_t)f.bpp;
             }
         }
     }
+    tex_gl_made(t, bytes);
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)(t->mips - 1));
     glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);

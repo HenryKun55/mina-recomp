@@ -111,6 +111,7 @@ typedef struct MTexture {
      * contents are in that display buffer (screen_mem), not in its own memory */
     int standin, no_standin, on_screen, materialized;
     void *screen_mem;
+    uint32_t gl_bytes;       /* bytes its GL texture or renderbuffer asked for (the memory reports) */
 } MTexture;
 
 /* Vita: a texture is about to be written / read outside a render pass, or freed
