@@ -88,10 +88,14 @@ void gxd_turn_tag(void)
     static int tag = -1;
     if (tag < 0)
         tag = getenv("MINA_GXD_TAG") != NULL;
-    if (!tag || gxd_mode != 2 || g_gxd_frame % gxd_turn)
+    int mina_pack_mode(void);
+    extern int g_pack_ab;
+    (void)mina_pack_mode();
+    if (!tag || (gxd_mode != 2 && !g_pack_ab) || g_gxd_frame % gxd_turn)
         return;
     char b[48];
-    int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn), on() ? "leftout" : "made");
+    int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn),
+                     g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");
     SceUID fd = sceIoOpen("ux0:data/mina/gxd_turn.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
         sceIoWrite(fd, b, n);
@@ -184,13 +188,19 @@ static void after_made(int slot, const uint32_t *a, int n, int good, int would)
         after_made(slot, a_, n, good_, would_);                                                          \
     } while (0)
 
+uint64_t g_gxd_streams[4];                      /* the streams vitaGL asks for, made: by A/B turn (scenelog.c) */
+static const void *pk_stream[SCE_GXM_MAX_VERTEX_STREAMS];   /* MINA_VERIFY_PACK: what the context holds */
+static const SceGxmVertexProgram *pk_vprog;
 int gxd_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p)
 {
     same_ctx(c);
+    if (i < SCE_GXM_MAX_VERTEX_STREAMS)
+        pk_stream[i] = p;
+    g_gxd_streams[gxd_turn_of(g_gxd_frame)]++;
     if (i >= SCE_GXM_MAX_VERTEX_STREAMS)
         return sceGxmSetVertexStream(c, i, p);
     int r, good_;
-    SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0), 0, (uint32_t)p);
+    SETTER(S_STREAM + (int)i, 1, (r = sceGxmSetVertexStream(c, i, p), good_ = r == 0, g_gxd_streams[2 + gxd_turn_of(g_gxd_frame)]++), 0, (uint32_t)p);
     return r;
 }
 static inline void tex_words(uint32_t *w, const SceGxmTexture *t)
@@ -222,6 +232,7 @@ int gxd_SetVertexTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture *
 void gxd_SetVertexProgram(SceGxmContext *c, const SceGxmVertexProgram *p)
 {
     same_ctx(c);
+    pk_vprog = p;
     int good_;
     SETTER(S_VPROG, 1, (sceGxmSetVertexProgram(c, p), good_ = p != NULL), , (uint32_t)p);
 }
@@ -272,6 +283,103 @@ int gxd_EndScene(SceGxmContext *c, const SceGxmNotification *v, const SceGxmNoti
     forget();
     return sceGxmEndScene(c, v, fr);
 }
+/* The packed stream (runtime/vitagl/packed-stream.patch, vitaGL's draws): attributes that vitaGL
+ * reads from one buffer at one stride through a stream each (each set to the same address) read
+ * through stream 0 alone, one sceGxmSetVertexStream a draw. mina_pack_mode(): 1 one stream;
+ * MINA_NO_PACK=1 0 (vitaGL's way); MINA_PACK_AB=1 by turns of MINA_GXD_TURN frames (a stream each,
+ * one stream). MINA_VERIFY_PACK=1: at each of those draws vitaGL tells (mina_pack_ref) what each
+ * attribute would read a stream an attribute (the address, the stride, the index source, its
+ * format, size and register); at sceGxmDraw that is compared with what it reads: the attributes and
+ * streams the bound vertex program was made with (kept at sceGxmShaderPatcherCreateVertexProgram)
+ * and the addresses the streams were set to. */
+int g_pack_ab;
+int mina_pack_verify;
+static int pack_mode_ = -1;
+uint32_t g_pack_draws, g_pack_one;              /* the draws that told, those with one stream */
+int mina_pack_mode(void)
+{
+    if (pack_mode_ < 0) {
+        const char *e = getenv("MINA_NO_PACK"), *ab = getenv("MINA_PACK_AB");
+        mina_pack_verify = getenv("MINA_VERIFY_PACK") != NULL;
+        g_pack_ab = ab && *ab && *ab != '0';
+        pack_mode_ = e && *e && *e != '0' ? 0 : 1;
+        if (gxd_mode < 0)
+            init();
+        rt_log("[pack] packed attributes %s%s\n", !pack_mode_ ? "a stream each (MINA_NO_PACK)" : g_pack_ab ? "by turns (MINA_PACK_AB: a stream each, one)" : "through one stream",
+               mina_pack_verify ? "; checked (MINA_VERIFY_PACK)" : "");
+    }
+    if (pack_mode_ && g_pack_ab)
+        return (int)(g_gxd_frame / gxd_turn & 1);
+    return pack_mode_;
+}
+/* the vertex programs' layouts, by address */
+enum { PL = 512 };
+typedef struct {
+    const SceGxmVertexProgram *p;
+    uint8_t na, ns;
+    SceGxmVertexAttribute at[16];
+    SceGxmVertexStream st[16];
+} Layout;
+static Layout pl[PL];
+static Layout *pl_find(const SceGxmVertexProgram *p, int add)
+{
+    uint32_t h = ((uint32_t)p >> 4) * 2654435761u >> 23;      /* 9 bits */
+    for (int k = 0; k < PL; k++, h = (h + 1) & (PL - 1)) {
+        if (pl[h].p == p)
+            return &pl[h];
+        if (!pl[h].p)
+            return add ? &pl[h] : NULL;
+    }
+    return NULL;
+}
+typedef struct {
+    uint32_t addr, stride, src, fmt, comps, reg;
+} Fetch;
+static Fetch pk_ref[16];
+static int pk_ref_n = -1;
+static uint64_t pk_checked, pk_attrs, pk_bad, pk_unknown;
+void mina_pack_ref(const SceGxmVertexAttribute *at, const SceGxmVertexStream *st, int n, void *const *bases)
+{
+    g_pack_draws++;
+    if (n > 16)
+        n = 16;
+    for (int i = 0; i < n; i++)
+        pk_ref[i] = (Fetch){ (uint32_t)bases[i] + at[i].offset, st[i].stride, st[i].indexSource, at[i].format,
+                             at[i].componentCount, at[i].regIndex };
+    pk_ref_n = n;
+}
+static void pack_check(void)
+{
+    if (pk_ref_n < 0)
+        return;
+    const Layout *l = pl_find(pk_vprog, 0);
+    if (!l || l->na != pk_ref_n) {
+        if (pk_unknown++ < 4)
+            rt_log("[verify] pack: vertex program %p %s\n", (const void *)pk_vprog, l ? "with another attribute count" : "not seen made");
+    } else {
+        pk_checked++;
+        if (l->ns == 1)
+            g_pack_one++;
+        for (int i = 0; i < l->na; i++) {
+            const SceGxmVertexAttribute *a = &l->at[i];
+            const int s = a->streamIndex;
+            const Fetch f = { (uint32_t)pk_stream[s & 15] + a->offset, l->st[s & 15].stride, l->st[s & 15].indexSource,
+                              a->format, a->componentCount, a->regIndex };
+            pk_attrs++;
+            if (s >= l->ns || memcmp(&f, &pk_ref[i], sizeof f)) {
+                if (pk_bad++ < 8)
+                    rt_log("[verify] pack: draw %llu attribute %d reads %08x stride %u (stream %d), vitaGL's way %08x stride %u\n",
+                           (unsigned long long)pk_checked, i, (unsigned)f.addr, (unsigned)f.stride, s, (unsigned)pk_ref[i].addr,
+                           (unsigned)pk_ref[i].stride);
+            }
+        }
+    }
+    pk_ref_n = -1;
+    if ((pk_checked & 8191) == 0 && pk_checked)
+        rt_log("[verify] pack: %llu draws checked (%llu attributes, %llu with one stream), %llu differ; %llu with a program not known\n",
+               (unsigned long long)pk_checked, (unsigned long long)pk_attrs, (unsigned long long)g_pack_one,
+               (unsigned long long)pk_bad, (unsigned long long)pk_unknown);
+}
 /* a program made or unregistered: another can now have a known one's address */
 static void forget_programs(void)
 {
@@ -282,7 +390,20 @@ int gxd_ShaderPatcherCreateVertexProgram(SceGxmShaderPatcher *sp, SceGxmShaderPa
                                          SceGxmVertexProgram **out)
 {
     forget_programs();
-    return sceGxmShaderPatcherCreateVertexProgram(sp, id, at, na, st, ns, out);
+    if (pack_mode_ < 0)
+        (void)mina_pack_mode();
+    const int r = sceGxmShaderPatcherCreateVertexProgram(sp, id, at, na, st, ns, out);
+    if (mina_pack_verify && r == 0 && out && *out && na <= 16 && ns <= 16) {
+        Layout *l = pl_find(*out, 1);
+        if (l) {
+            l->p = *out;
+            l->na = (uint8_t)na;
+            l->ns = (uint8_t)ns;
+            memcpy(l->at, at, na * sizeof *at);
+            memcpy(l->st, st, ns * sizeof *st);
+        }
+    }
+    return r;
 }
 int gxd_ShaderPatcherCreateFragmentProgram(SceGxmShaderPatcher *sp, SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat of,
                                            SceGxmMultisampleMode ms, const SceGxmBlendInfo *bi, const SceGxmProgram *vp,
@@ -369,6 +490,8 @@ int gxd_Draw(SceGxmContext *c, SceGxmPrimitiveType pt, SceGxmIndexFormat it, con
         same_ctx(c);
         verify_draw();
     }
+    if (mina_pack_verify)
+        pack_check();
     return sceGxmDraw(c, pt, it, ix, n);
 }
 int gxd_DrawInstanced(SceGxmContext *c, SceGxmPrimitiveType pt, SceGxmIndexFormat it, const void *ix, unsigned int n,
@@ -378,6 +501,8 @@ int gxd_DrawInstanced(SceGxmContext *c, SceGxmPrimitiveType pt, SceGxmIndexForma
         same_ctx(c);
         verify_draw();
     }
+    if (mina_pack_verify)
+        pack_check();
     return sceGxmDrawInstanced(c, pt, it, ix, n, wrap);
 }
 
