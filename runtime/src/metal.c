@@ -3372,9 +3372,25 @@ void metal_present(uint64_t drawable)
         vglSwapBuffers(GL_FALSE);
         g_rdbg.presents++;
         watchdog_start();
+        /* MINA_BREAKDOWN: the presenting thread's (the renderer's) frame: its instructions (the
+         * icount app), its time blocked in the game's waits and in the GPU lock */
+        extern int g_bd;
+        static uint64_t r_ic0, r_ic, r_wt0, r_wt, r_lk0, r_lk;
         if (on) {
             uint64_t t1 = sceKernelGetProcessTimeWide();
             swap_us += t1 - t0;
+            if (g_bd > 0) {
+                extern uint64_t g_spk_wait_us[32];
+                const uint64_t ic = v3k_icount(), wt = g_spk_wait_us[spk_tid()], lk = g_spk_lock_us[spk_tid()];
+                if (r_ic0) {
+                    r_ic += ic - r_ic0;
+                    r_wt += wt - r_wt0;
+                    r_lk += lk - r_lk0;
+                }
+                r_ic0 = ic;
+                r_wt0 = wt;
+                r_lk0 = lk;
+            }
             if (last && t1 - last > frame_max)
                 frame_max = t1 - last;
             last = t1;
@@ -3392,6 +3408,25 @@ void metal_present(uint64_t drawable)
                 {
                     void bd_report(int frames, uint64_t window_us, uint64_t swap_us);
                     bd_report(frames, t1 - window, swap_us);
+                    if (g_bd > 0) {
+                        rt_log("[bd] the renderer per presented frame (ms, emulated): %.2f = instructions %.3f M (= %.2f ms at "
+                               "240 M/s) + the game's waits %.2f + the GPU lock %.2f + swap %.2f + neither %.2f\n",
+                               (t1 - window) / 1000.0 / frames, r_ic / 1e6 / frames, r_ic / 240000.0 / frames,
+                               r_wt / 1000.0 / frames, r_lk / 1000.0 / frames, swap_us / 1000.0 / frames,
+                               ((double)(t1 - window) - r_ic / 240.0 - (double)r_wt - (double)r_lk - (double)swap_us) / 1000.0 / frames);
+                        extern uint64_t g_sb_n[6], g_sb_bytes, g_ba_n, g_ba_v, g_ba_i, g_ba_20;
+                        rt_log("[bd]   set_bytes per frame: %.0f calls (DrawCall's not copied %.0f, copied: <=128 %.0f, <=256 %.0f, <=512 %.0f, <=1024 %.0f, "
+                               "more %.0f), %.1f KiB; batch_append: %.0f calls (%.0f of 20-byte vertices), %.0f vertices, "
+                               "%.0f indices\n",
+                               (g_sb_n[0] + g_sb_n[1] + g_sb_n[2] + g_sb_n[3] + g_sb_n[4] + g_sb_n[5]) / (double)frames, g_sb_n[5] / (double)frames,
+                               g_sb_n[0] / (double)frames, g_sb_n[1] / (double)frames, g_sb_n[2] / (double)frames,
+                               g_sb_n[3] / (double)frames, g_sb_n[4] / (double)frames, g_sb_bytes / 1024.0 / frames,
+                               g_ba_n / (double)frames, g_ba_20 / (double)frames, g_ba_v / (double)frames,
+                               g_ba_i / (double)frames);
+                        memset(g_sb_n, 0, sizeof g_sb_n);
+                        g_sb_bytes = g_ba_n = g_ba_v = g_ba_i = g_ba_20 = 0;
+                        r_ic = r_wt = r_lk = 0;
+                    }
                 }
                 extern uint32_t g_composites, g_bounds, g_depth_fs_draws, g_depth_restarts;
                 rt_log("[fps]   per frame: %u Composite, %u UpdateBounds; %.1f depth-testing shader draws, %.1f scene restarts\n",
