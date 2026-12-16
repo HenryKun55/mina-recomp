@@ -49,7 +49,10 @@ static inline uint32_t pu_next_live(uint64_t freebits, uint32_t p)
 }
 
 
-/* MINA_PU_SLOW=1: each call's sub-calls, phases and loop counts timed; a call over 1 ms logged */
+/* MINA_PU_SLOW=1: each call's sub-calls, phases and loop counts timed; a call over 1 ms logged.
+ * In Vita3K's speed mode a sub-call's time holds a limiter sleep (~1.3-1.5 ms, the emulated cost
+ * of all the work since the last one) wherever the sleep falls: the per-site times are not the
+ * sites' own costs, the call's instructions are */
 static int pu_slow;
 enum { PU_NSITE = 52 };
 static const char *const pu_site_name[PU_NSITE] = {
@@ -108,8 +111,13 @@ static const char *const pu_site_name[PU_NSITE] = {
 };
 static uint64_t pu_st[PU_NSITE], pu_tmark[5];
 static uint32_t pu_sn[PU_NSITE], pu_star[PU_NSITE], pu_cnt[4];
-#define PU_S0 const uint64_t pt0_ = pu_slow ? pu_now_us() : 0
-#define PU_S1(k, tgt) do { if (pu_slow) { pu_st[k] += pu_now_us() - pt0_; pu_sn[k]++; pu_star[k] = (uint32_t)(tgt); } } while (0)
+/* pu_ci / pu_cn: each site's instructions (v3k_icount, the callee's whole work) and calls, summed
+ * over all calls (logged per 512) */
+static uint64_t pu_ci[PU_NSITE];
+static uint32_t pu_cn[PU_NSITE];
+#define PU_S0 const uint64_t pi0_ = pu_slow ? v3k_icount() : 0, pt0_ = pu_slow ? pu_now_us() : 0
+#define PU_S1(k, tgt) do { if (pu_slow) { pu_st[k] += pu_now_us() - pt0_; pu_ci[k] += v3k_icount() - pi0_; \
+        pu_cn[k]++; pu_sn[k]++; pu_star[k] = (uint32_t)(tgt); } } while (0)
 #define PU_MARK(k) do { if (pu_slow && !pu_tmark[k]) pu_tmark[k] = pu_now_us(); } while (0)
 #define PU_CNT(k) do { if (pu_slow) pu_cnt[k]++; } while (0)
 
@@ -4886,8 +4894,10 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
         const uint64_t di = v3k_icount() - i0;   /* guest instructions (Vita3K; 0 elsewhere) */
         itot += di;
         pu_slow = 0;
-        {   /* a probe: the same fixed work each call (a loop of 10000 steps), timed the same way:
-               how often the clock jumps with no physics in it */
+        {   /* a probe: the same fixed work each call (a loop of 10000 steps), timed the same way.
+               In Vita3K's speed mode the time is host speed or that plus one of the limiter's
+               sleeps (~1.3-1.5 ms, the emulated cost paid at once), so a single call's time says
+               little; its mean over many runs, or its instructions (constant), is the measure */
             static uint32_t pn, plong, phist[8];
             static uint64_t ptot, pimin = ~0ull, pimax;
             volatile uint32_t sink = 0;
@@ -4946,6 +4956,28 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
                    (m[1] - m[0]) / 1000.0, (m[2] - m[1]) / 1000.0, (m[3] - m[2]) / 1000.0,
                    (m[4] - m[3]) / 1000.0, (m[5] - m[4]) / 1000.0, pu_cnt[0], pu_cnt[2], pu_cnt[1], g_phys_q_total - q0, sites);
         }
+        if ((calls & 511) == 0 && v3k_icount_on()) {   /* the 10 sites with most instructions */
+            uint64_t ci[PU_NSITE];
+            memcpy(ci, pu_ci, sizeof ci);
+            char sites[640];
+            int o = 0;
+            for (int pass = 0; pass < 10; pass++) {
+                int best = -1;
+                for (int k = 0; k < PU_NSITE; k++)
+                    if (ci[k] && (best < 0 || ci[k] > ci[best]))
+                        best = k;
+                if (best < 0)
+                    break;
+                o += snprintf(sites + o, sizeof sites - (size_t)o, " %s(%#x) %.0f/call x%.1f", pu_site_name[best],
+                              pu_star[best], ci[best] / (double)calls, pu_cn[best] / (double)calls);
+                ci[best] = 0;
+                if (o >= (int)sizeof sites - 64)
+                    break;
+            }
+            sites[o] = 0;
+            rt_log("[puslow] instructions by site, per PM::Update call (%u calls, %.0f in all):%s\n", calls,
+                   itot / (double)calls, sites);
+        }
         if ((calls & 511) == 0)
             rt_log("[puslow] %u calls, %.1f ms in all, %u over 1 ms (%.1f ms); by time <0.1 %u, <0.3 %u, <1 %u, "
                    "<3 %u, <10 %u, <30 %u, <100 %u, more %u; %.0f instructions a call\n", calls, tot / 1000.0, nslow,
@@ -4958,7 +4990,10 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
         ab = getenv("MINA_PU_AB") != NULL;
     if (ab) {   /* timed A/B on the game's clock, call by call: the game's code or this, the side drawn
                  * at random (one call a fixed update: by turns would give each side one of the two
-                 * fixed updates of a frame). Logged: the mean and the median of each */
+                 * fixed updates of a frame). Logged: the mean and the median of each, and the mean
+                 * instructions (v3k_icount). In Vita3K's speed mode the mean time is the emulated
+                 * cost (the limiter's sleeps included); the median of short calls is the host's
+                 * speed only. Compare instructions first */
         enum { PU_HB = 8192 };
         static uint32_t rnd = 0x9e3779b9u, n[2], hist[2][PU_HB + 1];
         static uint64_t us[2], ins[2];
