@@ -1126,6 +1126,7 @@ int rt_native_off(const char *name)
 }
 void f_9a65c4_orig(Ctx *c);
 static Ctx *volatile g_par_wc;     /* par_run's worker's (the game thread: any other) */
+Ctx *par_worker_ctx(void) { return g_par_wc; }
 /* ---- The object's render position hook (O+0x2b8, slot 0x60), called with x0 the hook, x1 the
  * object, x2 the position, x3 the scale, x4 the angle, x5 a bool out, s0 a shift. The spark tower's,
  * TowerScrollingGameAnimRenderPosModifier::ModifyRenderPos (0x100728850), done here: the sprite's
@@ -1946,9 +1947,14 @@ static void caller_count_(CallerHist *h, const void *ra)
 
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c);
 static int native_off_rwt;        /* MINA_NO_NATIVES covers GameAnim::RecalcWorldTransform: through its entry */
+int g_ts_rwt;                  /* (tower.c's MINA_TOWER_STATS: inside the tower's RefreshWorldTransform) */
+void ts_comp_note(uint32_t fn, uint64_t ins);
 static void refresh_world_transform(Ctx *c)
 {
     GM_BEGIN;
+    const int ts = g_ts_rwt == 1;
+    if (ts)
+        g_ts_rwt = 2;          /* (the nested ones are in their component's count) */
     {
         static int init;
         if (!init) {
@@ -2029,13 +2035,18 @@ static void refresh_world_transform(Ctx *c)
             c->x[0] = comp;
             c->x[1] = E + 0xc0;
             c->x[2] = sp + 0x50;
+            const uint64_t i0 = ts ? v3k_icount() : 0;
             if (fn == 0x19a65c4 && !native_off_rwt)   /* GameAnim::RecalcWorldTransform: the native, directly */
                 nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(c);
             else
                 RT_CALL_IC(c, fn, ic);
+            if (ts)
+                ts_comp_note((uint32_t)fn, v3k_icount() - i0);
         }
     }
     c->sp = saved_sp;
+    if (ts)
+        g_ts_rwt = 1;
 }
 extern uint64_t g_zone_us[8];
 static inline int zones_on(void);
@@ -3967,7 +3978,34 @@ static void tower_take(uint32_t n, int k)
         for (uint32_t i = n; i-- > 0;)
             memcpy(G(tw_reg[i].at), tw_buf[0] + tw_reg[i].off, tw_reg[i].len);
 }
+static int tower_was_hit;
+static void tower_update(Ctx *c);
+extern int g_ts_on;
+extern uint64_t g_ts[32];
 void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
+{
+    if (g_ts_on <= 0) {
+        tower_update(c);
+        return;
+    }
+    tower_was_hit = 0;
+    const uint64_t i0 = v3k_icount();
+    const int tr = g_tw_trace_on;
+    if (!tr) {                  /* (the UpdateRenderFrame and palette Set calls counted) */
+        g_tw_trace_n = g_tw_pal_n = 0;
+        g_tw_trace_on = 1;
+    }
+    tower_update(c);
+    if (!tr) {
+        g_tw_trace_on = 0;
+        g_ts[20] += g_tw_trace_n;
+        g_ts[21] += g_tw_pal_n;
+    }
+    const int k = tower_was_hit ? 16 : 18;     /* (tower.c's TS_UPD_HIT, TS_UPD_MISS) */
+    g_ts[k]++;
+    g_ts[k + 1] += v3k_icount() - i0;
+}
+static void tower_update(Ctx *c)
 {
     static int on = -1, verify;
     static uint32_t hits, calls, bad, refresh;
@@ -4057,6 +4095,7 @@ void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
         return;
     }
     hits++;
+    tower_was_hit = 1;
     if (!verify) {
         tower_hit(c, O, k.quarter);
         return;
@@ -4171,7 +4210,20 @@ static inline int ptr_ok_heap_first(uint32_t a)
 {
     return a - g_ok_lo[1] < g_ok_len[1] || a - g_ok_lo[0] < g_ok_len[0];
 }
+static void urf_body(Ctx *c);
+extern int g_ts_on;
+extern uint64_t g_ts[32];
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
+{
+    if (__builtin_expect(g_ts_on > 0 && g_tw_trace_on, 0)) {   /* (MINA_TOWER_STATS: its instructions in the tower's Update) */
+        const uint64_t i0 = v3k_icount();
+        urf_body(c);
+        g_ts[23] += v3k_icount() - i0;
+        return;
+    }
+    urf_body(c);
+}
+static void urf_body(Ctx *c)
 {
     CALLS(3);
     if (__builtin_expect(g_tw_trace_on, 0) && g_tw_trace_n < TW_TRACE)
