@@ -117,21 +117,22 @@ void renc_draw_indexed(Ctx *c);
  * the way before. MINA_DC_AB=1 (Vita3K-icount.app): by turns of 32 presented frames, turn t % 4 == 0
  * all pieces new, turn k (1 to 3) the piece of bit 1 << (k - 1) as before (g_dc_old), the guest
  * instructions of every DrawCall (all it calls included) summed per turn. Bits: 1 the fallback
- * loop ---- */
+ * loop, 2 every constant buffer slot looked at ---- */
 int g_dc_old;
 /* dc_fallback: the twelve sampler descriptors' words (P+0x1c0, filter in byte 0, the compare and
  * the "own sampler" flag in byte 3) asked whether the game's own switch must make the draw's
  * sampler: (b3 & 0x80) && (filter > 5 || (b3 & 0x7f) >= 8), as a word's bits, all twelve, no
  * branch and no early way out (the old loop: two byte loads and four branches a slot). */
 static int g_verify_dc;
-static uint32_t dc_checked, dc_bad[1];
+static uint32_t dc_checked, dc_bad[2];
 static void dc_check(int piece, int bad)
 {
-    static const char *name[] = { "fallback" };
+    static const char *name[] = { "fallback", "constant buffers" };
     if (bad && dc_bad[piece]++ < 10)
         rt_log("[verify] DrawCall %s: differs\n", name[piece]);
     if ((++dc_checked & 0xffff) == 0)
-        rt_log("[verify] DrawCall: %u checked; differ: fallback %u\n", dc_checked, dc_bad[0]);
+        rt_log("[verify] DrawCall: %u checked; differ: fallback %u, constant buffers %u\n", dc_checked, dc_bad[0],
+               dc_bad[1]);
 }
 static inline __attribute__((always_inline)) uint32_t dc_fallback(uint8_t *gm_, uint64_t P)
 {
@@ -585,7 +586,25 @@ pipeline_set:
 
     if (pass) {
         /* ---- constant buffers ---- */
-        for (int i = 0; i < 8; i++) {
+        /* (only the slots the shader reads, R+0x10 | R+0x20: a slot of neither is skipped with no
+         * effect, whatever its base; nothing in the loop writes the shader's masks: the encoder's
+         * natives, the device's newBuffer and contents) */
+        uint32_t cbits = (uint32_t)((L64(R + 0x10) | L64(R + 0x20)) & 0xff);
+        if (__builtin_expect(g_dc_old & 2, 0))
+            cbits = 0xff;
+        else if (__builtin_expect(g_verify_dc, 0)) {
+            uint32_t want = 0, got = 0;
+            for (int i = 0; i < 8; i++) {
+                const uint64_t bit = 1ull << i;
+                if (L64(P + 0x40 + i * 0x18) && ((L64(R + 0x10) & bit) | (L64(R + 0x20) & bit)))
+                    want |= 1u << i;
+                if ((cbits >> i & 1) && L64(P + 0x40 + i * 0x18))
+                    got |= 1u << i;
+            }
+            dc_check(1, want != got);
+        }
+        for (; cbits; cbits &= cbits - 1) {
+            const int i = __builtin_ctz(cbits);
             const uint64_t e = P + 0x40 + i * 0x18, base = L64(e);
             if (!base)
                 continue;
