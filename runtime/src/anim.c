@@ -284,32 +284,82 @@ int anim_verify_urf(void)
 {
     static int v = -1;
     if (v < 0)
-        v = getenv("MINA_VERIFY_URF") != NULL;
+        if (v < 0) {
+        const char *s = getenv("MINA_VERIFY_URF");
+        v = s ? (atoi(s) > 1 ? atoi(s) : 1) : 0;
+    }
     return v;
 }
-void anim_verify_same(Ctx *c, uint32_t O, uint32_t F)
+extern volatile int g_par_active;
+static void urf_orig(Ctx *c, uint32_t O)
 {
-    GM_BEGIN;
-    static Snap before;
-    static uint32_t checked, bad, skipped;
-    before.nr = 0;
-    before.used = 0;
-    if (!add_urf(gm_, &before, O, F)) {
-        skipped++;
-        return;
-    }
-    snap_take(gm_, &before);
     const Ctx save = *c;
     c->x[0] = O;
     g_iv_orig = 1;
     f_d3d2c_orig(c);
     g_iv_orig = 0;
     *c = save;        /* (a void function: x0 is what InitTexture left, the frame; not compared) */
+}
+/* MINA_VERIFY_URF=2: the component's first 0x200 bytes, the frame and the boxes compared (all of
+ * them, not only what UpdateRenderFrame writes); a byte that differs: the game's code run again
+ * from the same state (before), alone: the same change again is the game's code's, none is a write
+ * by someone else during the first run; the change seen kept */
+void anim_verify_same(Ctx *c, uint32_t O, uint32_t F)
+{
+    GM_BEGIN;
+    static Snap before, after;
+    static uint32_t checked, bad, skipped, in_par, again, not_again;
+    const int wide = anim_verify_urf() == 2;
+    before.nr = 0;
+    before.used = 0;
+    int ok;
+    if (wide) {
+        ok = snap_add(&before, O, 0x200) && snap_add(&before, F, 0x58);
+        for (int k = 0; ok && k < 4; k++) {
+            const uint32_t b = (uint32_t)lp(O + 0x80 + 8 * k);
+            if (!b)
+                break;
+            ok = snap_add(&before, b, 24);
+        }
+    } else {
+        ok = add_urf(gm_, &before, O, F);
+    }
+    if (!ok) {
+        skipped++;
+        return;
+    }
+    const int par = g_par_active;
+    in_par += par != 0;
+    snap_take(gm_, &before);
+    urf_orig(c, O);
     checked++;
     uint32_t at = 0;
     const int d = snap_diff(gm_, &before, &at);
-    if (d >= 0 && bad++ < 10)
-        rt_log("[verify] UpdateRenderFrame (same frame) differs: component %#x, region %d, byte %#x\n", O, d, at);
-    if ((checked & 0xfff) == 0)
-        rt_log("[verify] UpdateRenderFrame same frame: %u checked, %u differ, %u not checked\n", checked, bad, skipped);
+    if (d >= 0) {
+        bad++;
+        after = before;
+        snap_take(gm_, &after);
+        uint32_t o = 0;
+        for (int i = 0; i < d; i++)
+            o += before.r[i].n;
+        const uint32_t k = o + (at - before.r[d].a) - ((at - before.r[d].a) & 3);
+        const uint32_t w0 = rt_ld32(before.b + k), w1 = rt_ld32(after.b + k);
+        snap_put(gm_, &before);
+        urf_orig(c, O);
+        uint32_t at2 = 0;
+        const int d2 = snap_diff(gm_, &before, &at2);
+        if (d2 >= 0)
+            again++;
+        else
+            not_again++;
+        if (bad <= 20)
+            rt_log("[verify] UpdateRenderFrame (same frame) differs: component %#x (+%#x), region %d, byte %#x, word "
+                   "%08x -> %08x; worker running: %d; the game's code again from before: %s\n",
+                   O, at - O, d, at, w0, w1, par, d2 >= 0 ? "the same change (the game's code)" : "no change");
+        snap_put(gm_, &after);
+    }
+    if ((checked & 0xfff) == 0 || (d >= 0 && bad <= 20))
+        rt_log("[verify] UpdateRenderFrame same frame%s: %u checked, %u differ (%u again from before, %u not), "
+               "%u not checked, %u while the worker runs\n",
+               wide ? " (wide)" : "", checked, bad, again, not_again, skipped, in_par);
 }

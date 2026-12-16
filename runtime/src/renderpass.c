@@ -145,6 +145,7 @@ static uint64_t const_alloc(Ctx *c, uint64_t size, uint64_t sp, uint64_t *blk_ou
 
 static int rp_stats = -1, rp_verify_on;
 static uint32_t st_calls, st_early, st_vp, st_view, st_light, st_objs, st_scan, st_lights;
+static uint32_t st_cut, st_cut_drawn, st_cut_bb, st_cut_pal, st_tile;
 
 static inline V128 v16at(const uint8_t *gm_, uint64_t a) { V128 r; memcpy(&r, GP(a), 16); return r; }
 static inline V128 v32at(const uint8_t *gm_, uint64_t a) { return vset_u32(rt_ld32(GP(a))); }
@@ -319,6 +320,25 @@ void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c
 int rt_native_off(const char *name);
 enum { CUTTER_RENDER = 0x10d589c, TILELEVEL_RENDER = 0x1701d88 };
 static uint64_t direct_cutter = 1, direct_tile = 1;     /* the addresses called directly (1: none) */
+static int cutter_skip;    /* sprites that draw nothing not called (not with MINA_VERIFY_CUTTER) */
+
+/* MINA_VERIFY_RPRENDER: a sprite not called, called: its context (registers, sp) and the guest
+ * stack below it (0x400 bytes) as they were */
+static void skip_check(Ctx *c)
+{
+    GM_BEGIN;
+    static uint32_t checked, bad;
+    static Ctx before;
+    static uint8_t stack[0x400];
+    before = *c;
+    memcpy(stack, GP(c->sp - 0x400), 0x400);
+    nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(c);
+    checked++;
+    if ((memcmp(&before, c, sizeof before) || memcmp(stack, GP(c->sp - 0x400), 0x400)) && bad++ < 10)
+        rt_log("[verify] a sprite that draws nothing changed its context or the stack\n");
+    if ((checked & 0xfff) == 0)
+        rt_log("[verify] sprites not called: %u checked, %u differ\n", checked, bad);
+}
 
 /* each visible object's Render(obj, ctx), the context at S (the guest sp of the calls), with the
  * registers the game's call site leaves: x0, x1, x8 (the target), v0..v7 (V; v0..v3 then as the
@@ -348,8 +368,29 @@ static void rp_objects(Ctx *c, uint64_t RP, uint64_t v, uint64_t S, const V128 *
             c->v[6] = v6;
             c->v[7] = v7;
             c->sp = S;
-            if (fn == direct_cutter)
+            if (rp_stats > 0) {
+                const uint8_t *ob = GP(obj);
+                if (fn == CUTTER_RENDER) {
+                    st_cut++;
+                    if (ob[0xfd] && ob[0xdf] && rt_ld32(GP(obj + 0xcc)) && ld64(gm_, obj + 0xb8)) {
+                        st_cut_drawn++;
+                        st_cut_bb += ob[0xe0] != 0;
+                        st_cut_pal += ld64(gm_, obj + 0xd0) != 0;
+                    }
+                } else if (fn == TILELEVEL_RENDER)
+                    st_tile++;
+            }
+            if (fn == direct_cutter) {
+                /* a sprite that draws nothing: the native returns at once, writing nothing (memory,
+                 * registers): not called (cutter_render's first tests, game.c) */
+                const uint8_t *ob = GP(obj);
+                if (cutter_skip && (!ob[0xfd] || !ob[0xdf] || !rt_ld32(GP(obj + 0xcc)) || !lp(obj + 0xb8))) {
+                    if (rp_verify_on)
+                        skip_check(c);
+                    continue;
+                }
                 nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(c);
+            }
             else if (fn == direct_tile)
                 nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(c);
             else
@@ -371,7 +412,10 @@ static void rp_stats_tick(void)
            "(%.1f entries looked at, %.1f lights each), %.1f objects a call that renders\n",
            fu, st_early, st_vp, st_view, st_light, st_light ? (double)st_scan / st_light : 0.0,
            st_light ? (double)st_lights / st_light : 0.0, 600 - st_early ? (double)st_objs / (600 - st_early) : 0.0);
+    rt_log("[rp]   objects: %u sprites (%u drawn: %u billboards, %u with a palette), %u tile layers, %u others\n",
+           st_cut, st_cut_drawn, st_cut_bb, st_cut_pal, st_tile, st_objs - st_cut - st_tile);
     st_early = st_vp = st_view = st_light = st_objs = st_scan = st_lights = 0;
+    st_cut = st_cut_drawn = st_cut_bb = st_cut_pal = st_tile = 0;
 }
 
 /* verify: the constant space the call takes, 0 when it needs a new block (not checked then) */
@@ -510,6 +554,7 @@ void nat__ZN12ycRenderPass6RenderEP15ycRenderCmdListPK16ycRenderDrawCally(Ctx *c
             direct_tile = TILELEVEL_RENDER;
         if (getenv("MINA_RP_NODIRECT"))
             direct_cutter = direct_tile = 1;
+        cutter_skip = !getenv("MINA_VERIFY_CUTTER") && !getenv("MINA_RP_NOSKIP");
         if (rp_stats) {     /* where things are on the host (a sampled address seen in memcpy's lr) */
             int here;
             rt_log("[rp] g_mem %p (guest 0x6039f88 at %p), host stack %p, ctx %p\n", (void *)g_mem,

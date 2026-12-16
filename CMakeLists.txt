@@ -50,6 +50,8 @@ endif()
 # MINA_MEMTRACE: the game thread's loads and stores recorded by segment (runtime/src/memtrace.c,
 # runtime/memtrace.txt; MINA_MEMTRACE=first,every,last at run time)
 option(MINA_MEMTRACE "build with the memory trace" OFF)
+option(MINA_FASTMEM_AB "memcpy/memmove/memcmp/memset before and now by turns (runtime/src/fastmem.c)" OFF)
+option(MINA_MEMSTAT "memcpy, memmove and memset counted by caller (runtime/src/memstat.c)" OFF)
 set(MINA_GEN_MEMTRACE "")
 if(MINA_MEMTRACE)
   set(MINA_GEN_MEMTRACE --memtrace ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt)
@@ -167,6 +169,15 @@ if(VITA)
   # room after the code for vita-elf-create's SCE data (4 KiB+): without it the link fails when
   # the code happens to end just short of a 64 KiB boundary ("segment 1 overlaps")
   target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000)
+  # MINA_FASTMEM_AB (runtime/src/fastmem.c): the copies before and now by turns of 32 frames
+  if(MINA_FASTMEM_AB)
+    set_property(SOURCE runtime/src/fastmem.c runtime/src/metal_enc.c APPEND PROPERTY COMPILE_DEFINITIONS MINA_FASTMEM_AB=1)
+  endif()
+  # MINA_MEMSTAT (runtime/src/memstat.c): memcpy, memmove and memset counted by caller
+  if(MINA_MEMSTAT)
+    set_source_files_properties(runtime/src/memstat.c PROPERTIES COMPILE_DEFINITIONS MINA_MEMSTAT=1)
+    target_link_options(mina PRIVATE -Wl,--wrap=memcpy -Wl,--wrap=memmove -Wl,--wrap=memset)
+  endif()
   # MINA_SCENELOG (runtime/src/scenelog.c): the GXM scenes our GL calls make
   target_link_options(mina PRIVATE -Wl,--wrap=glBindFramebuffer -Wl,--wrap=glViewport -Wl,--wrap=vglRestartScene
     -Wl,--wrap=glDrawArrays -Wl,--wrap=glDrawElements -Wl,--wrap=glDrawArraysInstanced

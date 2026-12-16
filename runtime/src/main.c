@@ -120,6 +120,8 @@ int main(int argc, char **argv)
     char *apple_s[1] = { (char *)"executable_path=" };
     uint32_t gapple = guest_strv(1, apple_s);
 
+    void fastmem_selftest(void);
+    fastmem_selftest();
     rt_log("[boot] runtime ready: the game's static initializers\n");
     for (uint32_t k = 0; k < g_mod_init_count; k++) {
         uint64_t fn = rt_ld64(G(g_mod_init + 8 * k));
