@@ -4387,19 +4387,36 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
         return;
     }
     const uint64_t mine = c->x[0];
-    /* everything the native wrote saved first, then restored (they may overlap) */
-    memcpy(s1, GP(S), sizeof s1);
-    for (uint32_t k = 0; k < nd; k++)
-        memcpy(d1[k], GP(dp[k]), 0x18);
-    memcpy(t1, GP(tab0), 32 * nt);
-    memcpy(GP(tab0), t0, 32 * nt);
-    for (uint32_t k = 0; k < nd; k++)
-        memcpy(GP(dp[k]), d0[k], 0x18);
-    memcpy(GP(S), s0, sizeof s0);
+    /* everything the native wrote saved first, then restored (they overlap: a short list sits in
+     * the shape itself, its first 4 entries at +0xf8..+0x178, inside the 0x1a0 bytes saved).
+     * MINA_VERIFY_SHAPES_OLD_ORDER=1: the order used before 426cbdf (the list saved after the
+     * shape was restored), to show its false differences. */
+    static int old_order = -1;
+    if (old_order < 0)
+        old_order = getenv("MINA_VERIFY_SHAPES_OLD_ORDER") != NULL;
+    if (old_order) {
+        memcpy(s1, GP(S), sizeof s1);
+        memcpy(GP(S), s0, sizeof s0);
+        for (uint32_t k = 0; k < nd; k++)
+            memcpy(d1[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), d0[k], 0x18);
+        memcpy(t1, GP(tab0), 32 * nt);
+        memcpy(GP(tab0), t0, 32 * nt);
+    } else {
+        memcpy(s1, GP(S), sizeof s1);
+        for (uint32_t k = 0; k < nd; k++)
+            memcpy(d1[k], GP(dp[k]), 0x18);
+        memcpy(t1, GP(tab0), 32 * nt);
+        memcpy(GP(tab0), t0, 32 * nt);
+        for (uint32_t k = 0; k < nd; k++)
+            memcpy(GP(dp[k]), d0[k], 0x18);
+        memcpy(GP(S), s0, sizeof s0);
+    }
     *c = save;
     f_987cac_orig(c);
     checked++;
     moved += mine != 0;
+    static uint32_t inl;
+    inl += tab0 >= S && tab0 < S + 0x1a0;
     int dk = -1;
     for (uint32_t k = 0; k < nd && dk < 0; k++)
         if (memcmp(d1[k], GP(dp[k]), 0x18))
@@ -4444,7 +4461,8 @@ void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
         }
     }
     if ((checked & 0xfff) == 0)
-        rt_log("[verify] UpdateShapes: %u fast returns checked (%u moved), %u differ\n", checked, moved, bad);
+        rt_log("[verify] UpdateShapes: %u fast returns checked (%u moved, %u with the list inside the shape), %u differ\n",
+               checked, moved, inl, bad);
 }
 #define LB8(a) (*(uint8_t *)GP(a))
 /* One shape taken into the bounds (bc centre, bh half sizes), as the game's loop at 0x100988044 /
@@ -4672,7 +4690,11 @@ static int shapes_slow(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt)
             return 0;
         }
         const uint64_t cnt = rt_ld64(GP(S + 0x180)), tab = lp(S + 0x178), names = c->x[1];
-        const uint32_t n50 = rt_ld32(GP(S + 0x50)), narg = (uint32_t)c->x[2], f198 = rt_ld32(GP(S + 0x198));
+        const uint32_t n50 = rt_ld32(GP(S + 0x50)), narg = (uint32_t)c->x[2];
+        /* +0x198 (the flags for shapes not kept yet, its 0x400 read by every shape) is read again
+         * by the game for each shape: were it a forgotten entry's flags it would change (it is not:
+         * the list sits at +0xf8 or on the heap; kept exact anyway) */
+        uint32_t f198 = rt_ld32(GP(S + 0x198));
         const uint64_t sp0 = c->sp;
         /* the lookups use c: the arguments kept for the game's code when it runs instead */
         uint64_t sx[31];
@@ -4748,6 +4770,8 @@ static int shapes_slow(Ctx *c, uint8_t *gm_, uint64_t S, uint32_t st, float dt)
                     return 0;
                 }
                 kind[i] = SHK_CLEAR;
+                if (ptr && e + 0x10 == S + 0x198)
+                    f198 = 2;
             }
         }
         memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->sp = sp0;
