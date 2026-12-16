@@ -5981,7 +5981,7 @@ void f_9748c0_orig(Ctx *c);     /* PhysicsManager::Overlap */
 typedef struct { uint32_t a, b, c, d; } PhysRec;
 static PhysRec phys_rec_buf[2][512];
 static int phys_rec_n[2], phys_rec_on = -1;   /* [0]: the game's calls, [1]: this one's */
-static uint32_t phys_q, phys_slots, phys_cand, phys_tn[3];
+static uint32_t phys_q, phys_slots, phys_cand, phys_tn[3], phys_pass[4];
 uint32_t g_phys_q_total;   /* Overlap and Sweep queries so far (MINA_PU_SLOW) */
 static int phys_stats_on = -1;
 static void phys_stats_tick(void)
@@ -5993,7 +5993,10 @@ static void phys_stats_tick(void)
         return;
     rt_log("[phys] per fixed update: %.1f queries, %.0f slots scanned, %.1f shape tests; overlap tiles: %.0f entities, %.0f components, %.0f layers\n",
            phys_q / 300.0, phys_slots / 300.0, phys_cand / 300.0, phys_tn[0] / 300.0, phys_tn[1] / 300.0, phys_tn[2] / 300.0);
+    rt_log("[phys] Overlap's slots per fixed update past the mask %.0f, past all the filters %.0f\n",
+           phys_pass[0] / 300.0, phys_pass[3] / 300.0);
     memset(phys_tn, 0, sizeof phys_tn);
+    memset(phys_pass, 0, sizeof phys_pass);
     n = 0;
     phys_q = phys_slots = phys_cand = 0;
 }
@@ -6077,7 +6080,16 @@ static inline float gt_sel(float a, float b, float t, float f) { return a > b ? 
 static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
 
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg);
-static void phys_overlap(Ctx *c, int dry)
+static int phys_ic_on;
+static uint64_t phys_ic_mid;   /* MINA_PHYS_IC: the counter where the dry Overlap's pool scan ended */
+static void phys_ic(Ctx *c, void (*nat)(Ctx *, int), void (*nat0)(Ctx *, int), int w);
+static void phys_overlap_v0(Ctx *c, int dry);
+static void phys_sweep_v0(Ctx *c, int dry);
+/* v = 1: the slot filters in the order that rejects soonest (the climb: of ~1080 live slots a
+ * query, ~400 pass the mask, ~380 the owner and z, ~350 x, ~3 y): mask, y, x, then owner and z.
+ * They only read memory, so the order changes which reads are made, not what is found or called.
+ * v = 0: the previous order (mask, owner, z, x, y), kept for MINA_PHYS_IC's comparison */
+static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry, const int v)
 {
     GM_BEGIN;
     const uint64_t T = c->x[0], S = c->x[2], L = c->x[4];
@@ -6196,29 +6208,48 @@ static void phys_overlap(Ctx *c, int dry)
                         const uint8_t *mp = mb + (j << 6);
                         if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
                             continue;
+                        if (stats_on)
+                            phys_pass[0]++;
                         const uint64_t O = (uint32_t)(ob + (j << 6));
+#define OV_OWNZ                                                                                   \
+                        if (L64(O + 0x20) == ign)                                                 \
+                            continue;                                                             \
+                        if (zz) {                                                                 \
+                            uint32_t dz = zz - L32(O + 0x3c);                                     \
+                            if ((int32_t)dz < 0)                                                  \
+                                dz = -dz;                                                         \
+                            if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))               \
+                                continue;                                                         \
+                        }
+#define OV_X                                                                                      \
+                        {                                                                         \
+                            const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);         \
+                            const float lo = t - hw, hi = hw + t;                                 \
+                            if (s9 > hi || lo > s10)                                              \
+                                continue;                                                         \
+                        }
+#define OV_Y                                                                                      \
+                        {                                                                         \
+                            const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);   \
+                            const float lo = t - hh, hi = hh + t;                                 \
+                            if (s12 > hi || lo > s11)                                             \
+                                continue;                                                         \
+                        }
+                        if (v) {
+                            OV_Y
+                            OV_X
+                            OV_OWNZ
+                        } else {
+                            OV_OWNZ
+                            OV_X
+                            OV_Y
+                        }
+#undef OV_OWNZ
+#undef OV_X
+#undef OV_Y
+                        if (stats_on)
+                            phys_pass[3]++;
                         const uint64_t own = L64(O + 0x20);
-                        if (own == ign)
-                            continue;
-                        if (zz) {
-                            uint32_t dz = zz - L32(O + 0x3c);
-                            if ((int32_t)dz < 0)
-                                dz = -dz;
-                            if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))
-                                continue;
-                        }
-                        {
-                            const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);
-                            const float lo = t - hw, hi = hw + t;
-                            if (s9 > hi || lo > s10)
-                                continue;
-                        }
-                        {
-                            const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);
-                            const float lo = t - hh, hi = hh + t;
-                            if (s12 > hi || lo > s11)
-                                continue;
-                        }
                         for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                             const uint64_t cp = L64(nd + 8);
                             for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
@@ -6280,6 +6311,8 @@ static void phys_overlap(Ctx *c, int dry)
             w9 = nw;
         }
     }
+    if (dry && phys_ic_on > 0)
+        phys_ic_mid = v3k_icount();
     if (kind == 1) {
         if (!dry) {
             rt_st64(GP(L + 0x8), T);
@@ -6373,6 +6406,8 @@ done:
     ret = L64(L + 0x1480) != 0;
     c->x[0] = ret;
 }
+static void phys_overlap(Ctx *c, int dry) { phys_overlap_v(c, dry, 1); }
+static void phys_overlap_v0(Ctx *c, int dry) { phys_overlap_v(c, dry, 0); }
 
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
@@ -6380,6 +6415,12 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0) {
         phys_verify(c, phys_overlap, f_9748c0_orig, "Overlap", 5);
+        return;
+    }
+    if (phys_ic_on < 0)
+        phys_ic_on = getenv("MINA_PHYS_IC") != NULL;
+    if (phys_ic_on > 0) {
+        phys_ic(c, phys_overlap, phys_overlap_v0, 0);
         return;
     }
     phys_overlap(c, 0);
@@ -6408,7 +6449,8 @@ void nat__ZN18TileLevelCollision14TileLayerSweepEPN26TileLevelCollisionCallback1
     f_7bd5bc_orig(c);
 }
 
-static void phys_sweep(Ctx *c, int dry)
+/* v: as Overlap's (phys_overlap_v) */
+static inline __attribute__((always_inline)) void phys_sweep_v(Ctx *c, int dry, const int v)
 {
     GM_BEGIN;
     const uint64_t T = c->x[0], S = c->x[2], G = c->x[4], L = c->x[5];
@@ -6553,28 +6595,43 @@ static void phys_sweep(Ctx *c, int dry)
                     if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
                         continue;
                     const uint64_t O = (uint32_t)(ob + (j << 6));
+#define SW_OWNZ                                                                                   \
+                    if (L64(O + 0x20) == ign)                                                     \
+                        continue;                                                                 \
+                    if (zz) {                                                                     \
+                        uint32_t dz = zz - L32(O + 0x3c);                                         \
+                        if ((int32_t)dz < 0)                                                      \
+                            dz = -dz;                                                             \
+                        if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))                   \
+                            continue;                                                             \
+                    }
+#define SW_X                                                                                      \
+                    {                                                                             \
+                        const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);             \
+                        const float l = t - hw, h = hw + t;                                       \
+                        if (s8 > h || l > s9)                                                     \
+                            continue;                                                             \
+                    }
+#define SW_Y                                                                                      \
+                    {                                                                             \
+                        const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);       \
+                        const float l = t - hh, h = hh + t;                                       \
+                        if (s11 > h || l > s10)                                                   \
+                            continue;                                                             \
+                    }
+                    if (v) {
+                        SW_Y
+                        SW_X
+                        SW_OWNZ
+                    } else {
+                        SW_OWNZ
+                        SW_X
+                        SW_Y
+                    }
+#undef SW_OWNZ
+#undef SW_X
+#undef SW_Y
                     const uint64_t own = L64(O + 0x20);
-                    if (own == ign)
-                        continue;
-                    if (zz) {
-                        uint32_t dz = zz - L32(O + 0x3c);
-                        if ((int32_t)dz < 0)
-                            dz = -dz;
-                        if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))
-                            continue;
-                    }
-                    {
-                        const float t = ldfp(O + 0x10) + ldfp(O + 0x8), hw = ldfp(O);
-                        const float l = t - hw, h = hw + t;
-                        if (s8 > h || l > s9)
-                            continue;
-                    }
-                    {
-                        const float hh = ldfp(O + 0x4), t = ldfp(O + 0x14) + ldfp(O + 0xc);
-                        const float l = t - hh, h = hh + t;
-                        if (s11 > h || l > s10)
-                            continue;
-                    }
                     for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
                         const uint64_t cp = L64(nd + 8);
                         for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
@@ -6731,6 +6788,52 @@ static void phys_sweep(Ctx *c, int dry)
 done:
     c->x[0] = L64(L + 0x1480) != 0;
 }
+static void phys_sweep(Ctx *c, int dry) { phys_sweep_v(c, dry, 1); }
+static void phys_sweep_v0(Ctx *c, int dry) { phys_sweep_v(c, dry, 0); }
+
+/* MINA_PHYS_IC=1 (Vita3K's counter build): each Overlap/Sweep call runs this one's scan dry first
+ * (the slots and tile layers it would test, nothing called) on the same state, then for real;
+ * logged per 4096 calls of each: instructions of the dry scan and of the whole call (callees in) */
+static int phys_ic_on = -1;
+static void phys_ic(Ctx *c, void (*nat)(Ctx *, int), void (*nat0)(Ctx *, int), int w)
+{
+    static uint32_t calls[2], bad[2];
+    static uint64_t dry_i[2], all_i[2], recs[2], pool_i, ref_i[2];
+    static PhysRec ref[512];
+    static const char *const name[2] = {"Overlap", "Sweep"};
+    const Ctx save = *c;
+    /* the previous filter order first, dry: its records and instructions */
+    phys_rec_n[1] = 0;
+    const uint64_t r0 = v3k_icount();
+    nat0(c, 1);
+    ref_i[w] += v3k_icount() - r0;
+    const int nref = phys_rec_n[1];
+    memcpy(ref, phys_rec_buf[1], sizeof(PhysRec) * (nref < 512 ? nref : 512));
+    *c = save;
+    phys_rec_n[1] = 0;
+    phys_ic_mid = 0;
+    const uint64_t i0 = v3k_icount();
+    nat(c, 1);
+    const uint64_t i1 = v3k_icount();
+    recs[w] += (uint64_t)phys_rec_n[1];
+    if (phys_rec_n[1] != nref || memcmp(ref, phys_rec_buf[1], sizeof(PhysRec) * (nref < 512 ? nref : 512)))
+        if (bad[w]++ < 10)
+            rt_log("[physic] %s: the two orders' tests differ (%d against %d)\n", name[w], phys_rec_n[1], nref);
+    *c = save;
+    const uint64_t i2 = v3k_icount();
+    nat(c, 0);
+    const uint64_t i3 = v3k_icount();
+    dry_i[w] += i1 - i0;
+    if (w == 0)
+        pool_i += (phys_ic_mid ? phys_ic_mid : i1) - i0;
+    all_i[w] += i3 - i2;
+    if ((++calls[w] & 1023) == 0) {
+        rt_log("[physic] %s, %u calls: the scan (dry) %.0f instructions a call (the pools %.0f), the previous order's "
+               "%.0f; the whole call %.0f; %.2f tests a call, %u calls where the orders' tests differ\n", name[w],
+               calls[w], dry_i[w] / (double)calls[w], w == 0 ? pool_i / (double)calls[w] : 0.0,
+               ref_i[w] / (double)calls[w], all_i[w] / (double)calls[w], recs[w] / (double)calls[w], bad[w]);
+    }
+}
 
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg)
 {
@@ -6764,8 +6867,14 @@ void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQ
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0)
         phys_verify(c, phys_sweep, f_974fe0_orig, "Sweep", 6);
-    else
-        phys_sweep(c, 0);
+    else {
+        if (phys_ic_on < 0)
+            phys_ic_on = getenv("MINA_PHYS_IC") != NULL;
+        if (phys_ic_on > 0)
+            phys_ic(c, phys_sweep, phys_sweep_v0, 1);
+        else
+            phys_sweep(c, 0);
+    }
 }
 
 /* ---- ycBezier::GetLengthAppox ------------------------------------------------------------------
