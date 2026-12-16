@@ -3389,6 +3389,10 @@ void metal_present(uint64_t drawable)
                        frames * 1e6 / (double)(t1 - window), (t1 - window) / 1000.0 / frames, frame_max / 1000.0,
                        swap_us / 1000.0 / frames, g_updates / (double)frames, g_update_us / 1000.0 / frames,
                        g_fixed_updates / (double)frames, g_fixed_us / 1000.0 / frames);
+                {
+                    void bd_report(int frames, uint64_t window_us, uint64_t swap_us);
+                    bd_report(frames, t1 - window, swap_us);
+                }
                 extern uint32_t g_composites, g_bounds, g_depth_fs_draws, g_depth_restarts;
                 rt_log("[fps]   per frame: %u Composite, %u UpdateBounds; %.1f depth-testing shader draws, %.1f scene restarts\n",
                        g_composites / frames, g_bounds / frames, g_depth_fs_draws / (double)frames,

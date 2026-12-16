@@ -112,6 +112,11 @@ uint32_t tls_block(Ctx *c);
 
 extern int g_trace_imports;
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* Guest instructions executed so far by the calling thread, read from our Vita3K fork (speed
+ * mode, VITA3K_CPU_MHZ); 0 on the console, on the Mac build and in an emulator without it. A
+ * measurement taken as the difference of two reads does not jump with the host's scheduling. */
+uint64_t v3k_icount(void);
+int v3k_icount_on(void);
 void guest_backtrace(char *out, size_t cap, int max);
 
 #if defined(__vita__)

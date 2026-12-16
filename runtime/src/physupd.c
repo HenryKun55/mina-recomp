@@ -4871,7 +4871,7 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
     if (slow) {
         extern uint32_t g_fixed_updates;
         static uint32_t calls, nslow, hist[8];   /* hist: <0.1, <0.3, <1, <3, <10, <30, <100 ms, more */
-        static uint64_t tot, totslow;
+        static uint64_t tot, totslow, itot;
         memset(pu_st, 0, sizeof pu_st);
         memset(pu_sn, 0, sizeof pu_sn);
         memset(pu_tmark, 0, sizeof pu_tmark);
@@ -4879,19 +4879,26 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
         pu_slow = 1;
         extern uint32_t g_phys_q_total;
         const uint32_t q0 = g_phys_q_total;
+        const uint64_t i0 = v3k_icount();
         const uint64_t t0 = pu_now_us();
         phys_update(c);
         const uint64_t t1 = pu_now_us(), dt = t1 - t0;
+        const uint64_t di = v3k_icount() - i0;   /* guest instructions (Vita3K; 0 elsewhere) */
+        itot += di;
         pu_slow = 0;
         {   /* a probe: the same fixed work each call (a loop of 10000 steps), timed the same way:
                how often the clock jumps with no physics in it */
             static uint32_t pn, plong, phist[8];
-            static uint64_t ptot;
+            static uint64_t ptot, pimin = ~0ull, pimax;
             volatile uint32_t sink = 0;
+            const uint64_t pi0 = v3k_icount();
             const uint64_t p0 = pu_now_us();
             for (uint32_t i = 0; i < 10000; i++)
                 sink += i;
             const uint64_t pd = pu_now_us() - p0;
+            const uint64_t pi = v3k_icount() - pi0;
+            pimin = pi < pimin ? pi : pimin;
+            pimax = pi > pimax ? pi : pimax;
             (void)sink;
             pn++;
             ptot += pd;
@@ -4899,7 +4906,8 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
             phist[pd < 300 ? 0 : pd < 500 ? 1 : pd < 1000 ? 2 : pd < 2000 ? 3 : 4]++;
             if ((pn & 511) == 0)
                 rt_log("[puslow] probe (10000 steps): %u runs, mean %.0f us; <0.3 ms %u, <0.5 %u, <1 %u, <2 %u, "
-                       "more %u\n", pn, ptot / (double)pn, phist[0], phist[1], phist[2], phist[3], phist[4]);
+                       "more %u; instructions min %llu max %llu\n", pn, ptot / (double)pn, phist[0], phist[1], phist[2],
+                       phist[3], phist[4], (unsigned long long)pimin, (unsigned long long)pimax);
         }
         calls++;
         tot += dt;
@@ -4932,15 +4940,17 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
                     break;
             }
             sites[o] = 0;
-            rt_log("[puslow] fixed update %u: %.1f ms (phase 1 %.1f, 2 %.1f, 2b %.1f, 3 %.1f, rest %.1f); "
+            rt_log("[puslow] fixed update %u: %.1f ms, %llu instructions (phase 1 %.1f, 2 %.1f, 2b %.1f, 3 %.1f, rest %.1f); "
                    "live slots p1 %u p3 %u, pairs %u, queries %u;%s\n", g_fixed_updates, dt / 1000.0,
+                   (unsigned long long)di,
                    (m[1] - m[0]) / 1000.0, (m[2] - m[1]) / 1000.0, (m[3] - m[2]) / 1000.0,
                    (m[4] - m[3]) / 1000.0, (m[5] - m[4]) / 1000.0, pu_cnt[0], pu_cnt[2], pu_cnt[1], g_phys_q_total - q0, sites);
         }
         if ((calls & 511) == 0)
             rt_log("[puslow] %u calls, %.1f ms in all, %u over 1 ms (%.1f ms); by time <0.1 %u, <0.3 %u, <1 %u, "
-                   "<3 %u, <10 %u, <30 %u, <100 %u, more %u\n", calls, tot / 1000.0, nslow, totslow / 1000.0,
-                   hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+                   "<3 %u, <10 %u, <30 %u, <100 %u, more %u; %.0f instructions a call\n", calls, tot / 1000.0, nslow,
+                   totslow / 1000.0, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7],
+                   itot / (double)calls);
         return;
     }
     static int ab = -1;
@@ -4951,17 +4961,19 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
                  * fixed updates of a frame). Logged: the mean and the median of each */
         enum { PU_HB = 8192 };
         static uint32_t rnd = 0x9e3779b9u, n[2], hist[2][PU_HB + 1];
-        static uint64_t us[2];
+        static uint64_t us[2], ins[2];
         rnd ^= rnd << 13;
         rnd ^= rnd >> 17;
         rnd ^= rnd << 5;
         const int orig = rnd >> 31;
+        const uint64_t i0 = v3k_icount();
         const uint64_t t0 = pu_now_us();
         if (orig)
             f_9706d8_orig(c);
         else
             phys_update(c);
         const uint64_t dt = pu_now_us() - t0;
+        ins[orig] += v3k_icount() - i0;
         us[orig] += dt;
         hist[orig][dt < PU_HB ? dt : PU_HB]++;
         if ((++n[orig] & 1023) == 0 && n[!orig] >= 1024) {
@@ -4972,9 +4984,10 @@ void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
                     b++;
                 med[k] = b;
             }
-            rt_log("[pu] PhysicsManager::Update, %u / %u calls: the game's code mean %.1f us, median %u; "
-                   "this mean %.1f us, median %u\n", n[1], n[0], us[1] / (double)n[1], med[1],
-                   us[0] / (double)n[0], med[0]);
+            rt_log("[pu] PhysicsManager::Update, %u / %u calls: the game's code mean %.1f us, median %u, "
+                   "%.0f instructions; this mean %.1f us, median %u, %.0f instructions\n", n[1], n[0],
+                   us[1] / (double)n[1], med[1], ins[1] / (double)n[1], us[0] / (double)n[0], med[0],
+                   ins[0] / (double)n[0]);
         }
         return;
     }

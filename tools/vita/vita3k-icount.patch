@@ -1,0 +1,65 @@
+diff --git a/vita3k/cpu/include/cpu/functions.h b/vita3k/cpu/include/cpu/functions.h
+index 005a138..a8d919b 100644
+--- a/vita3k/cpu/include/cpu/functions.h
++++ b/vita3k/cpu/include/cpu/functions.h
+@@ -36,6 +36,10 @@ void vita_speed_charge(uint64_t guest_instructions);
+ void vita_speed_charge_bytes(uint64_t bytes, double vita_mb_per_s);
+ // Profiler: record the HLE time billed during the import call that just returned.
+ void vita_speed_profile_hle(uint32_t thread_id, uint32_t pc, uint32_t lr);
++// Guest instructions executed so far by the guest thread on the calling host thread (counted only
++// in speed mode, VITA3K_CPU_MHZ, where the JIT counts cycles). Read by the guest through
++// sceKernelGetThreadCpuAffinityMask(0x56334B21, ...) (module_parent.cpp).
++uint64_t vita_guest_icount();
+ int run(CPUState &state);
+ int step(CPUState &state);
+ void stop(CPUState &state);
+diff --git a/vita3k/cpu/src/dynarmic_cpu.cpp b/vita3k/cpu/src/dynarmic_cpu.cpp
+index 2cb9051..5bb2cb3 100644
+--- a/vita3k/cpu/src/dynarmic_cpu.cpp
++++ b/vita3k/cpu/src/dynarmic_cpu.cpp
+@@ -165,6 +165,12 @@ static std::counting_semaphore<64> &core_slots() {
+ static thread_local uint64_t hle_debt = 0;
+ // HLE time billed during the current import call (for the profiler).
+ static thread_local uint64_t hle_call_cost = 0;
++// Guest instructions run by the guest thread on this host thread (see vita_guest_icount).
++static thread_local uint64_t guest_icount = 0;
++
++uint64_t vita_guest_icount() {
++    return guest_icount;
++}
+ 
+ // Guest sampling profiler for speed mode: VITA3K_PROFILE=<file>. Takes one sample every
+ // THROTTLE_SLICE guest instructions (the countdown carries across JIT exits, so the PC is
+@@ -453,6 +459,7 @@ public:
+     }
+ 
+     void AddTicks(uint64_t ticks) override {
++        guest_icount += ticks;
+         const double ips = throttle_ips();
+         if (ips <= 0)
+             return;
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 1264b97..5cf969b 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -178,6 +178,20 @@ void call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread
+         auto lr = read_lr(cpu);
+         log_import_call('H', nid, thread_id, hle_nid_blacklist, lr);
+     }
++    // Instruction counter for the guest's own measurements: sceKernelGetThreadCpuAffinityMask
++    // (0xF1AE5654) with the UID 0x56334B21 ('V3K!', no thread has it, so a console returns an
++    // error) returns this thread's executed guest instructions in r0:r1, or, when r1 is
++    // 0x50524F42 ('PROB'), r0 = 0x56334B21 so the guest can tell it runs here. Billed nothing.
++    if (nid == 0xF1AE5654 && read_reg(cpu, 0) == 0x56334B21) {
++        if (read_reg(cpu, 1) == 0x50524F42) {
++            write_reg(cpu, 0, 0x56334B21);
++        } else {
++            const uint64_t n = vita_guest_icount();
++            write_reg(cpu, 0, static_cast<uint32_t>(n));
++            write_reg(cpu, 1, static_cast<uint32_t>(n >> 32));
++        }
++        return;
++    }
+     const ImportFn *fn = resolve_import(nid);
+     if (fn) {
+         (*fn)(emuenv, cpu, thread_id);
