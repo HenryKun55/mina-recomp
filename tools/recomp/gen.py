@@ -2372,7 +2372,8 @@ def main():
     ap.add_argument("exe")
     ap.add_argument("out")
     ap.add_argument("--only", help="comma-separated function addresses (debug)")
-    ap.add_argument("--natives", help="file listing guest functions replaced by natives")
+    ap.add_argument("--natives", action="append", default=[],
+                    help="file listing guest functions replaced by natives (may be given more than once)")
     ap.add_argument("--timed", help="file listing guest functions timed on the device (MINA_FPS)")
     ap.add_argument("--profile", action="store_true", help="functions record their index for the sampling profiler")
     ap.add_argument("--memtrace", help="file of 'kind substring' lines: calls traced as segments (runtime/src/memtrace.c)")
@@ -2400,12 +2401,13 @@ def main():
                 if len(line) == 2:
                     MEMTRACE.append((line[1], int(line[0])))
     natives = set()
-    if args.natives:
-        with open(args.natives) as f:
+    for path in args.natives:
+        with open(path) as f:
             for line in f:
                 line = line.split("#", 1)[0].strip()
                 if line:
                     natives.add(line)
+    if args.natives:
         known = set(prog.names.values())
         for n in sorted(natives - known):
             print("warning: native %s matches no function" % n, file=sys.stderr)

@@ -6374,8 +6374,10 @@ done:
     c->x[0] = ret;
 }
 
+#ifdef MINA_PROBE
 static void phys_overlap0(Ctx *c) { phys_overlap(c, 0); }
 void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));    /* (MINA_PROBE) */
+#endif
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
     if (phys_rec_on < 0)
@@ -6384,7 +6386,11 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         phys_verify(c, phys_overlap, f_9748c0_orig, "Overlap", 5);
         return;
     }
+#ifdef MINA_PROBE
     pr_probe(c, 40, "PhysicsManager::Overlap", phys_overlap0);
+#else
+    phys_overlap(c, 0);
+#endif
 }
 
 /* ---- PhysicsManager::Sweep ---------------------------------------------------------------------
@@ -6760,7 +6766,9 @@ static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), co
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, calls[w], bad[w]);
 }
 
+#ifdef MINA_PROBE
 static void phys_sweep0(Ctx *c) { phys_sweep(c, 0); }
+#endif
 void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQueryListenerj(Ctx *c)
 {
     if (phys_rec_on < 0)
@@ -6768,7 +6776,11 @@ void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQ
     if (phys_rec_on > 0)
         phys_verify(c, phys_sweep, f_974fe0_orig, "Sweep", 6);
     else
+#ifdef MINA_PROBE
         pr_probe(c, 41, "PhysicsManager::Sweep", phys_sweep0);
+#else
+        phys_sweep(c, 0);
+#endif
 }
 
 /* ---- ycBezier::GetLengthAppox ------------------------------------------------------------------
@@ -12132,6 +12144,7 @@ static void uq_remove_item(Ctx *c)
     rt_st64(GP(P + 0x10), cnt - 1);
 }
 
+#ifdef MINA_PROBE  /* (cmake -DMINA_PROBE=ON: runtime/natives_probe.txt) */
 /* ---- MINA_ENEMY_STATS=1 (Vita3K-icount.app): EnemyComponent::Update(float) in guest instructions
  * by enemy (the component's vtable) and by the state it runs (its Update: the state machine's state
  * at +0x2c0, vtable +8, at the call), logged every 100 fixed updates. The game's code runs. */
@@ -12204,6 +12217,7 @@ static int pr_cmp(const void *a, const void *b)
     const Probe *x = a, *y = b;
     return x->own < y->own ? 1 : x->own > y->own ? -1 : 0;
 }
+static void pq_report(uint32_t fx);
 static void pr_report(void)
 {
     const uint32_t fx = g_fixed_mono - pr_fixed0;
@@ -12218,9 +12232,91 @@ static void pr_report(void)
         rt_log("[probe]   %-44s %8.2f calls, %9.0f instr incl, %9.0f own a fixed update (%.0f / %.0f a call)\n", t[i].name,
                (double)t[i].n / fx, (double)t[i].ins / fx, (double)t[i].own / fx, (double)t[i].ins / t[i].n,
                (double)t[i].own / t[i].n);
+    pq_report(fx);
     for (int i = 0; i < PR_MAX; i++)
         pr_t[i].n = pr_t[i].ins = pr_t[i].own = 0;
     pr_fixed0 = g_fixed_mono;
+}
+/* Overlap (40) and Sweep (41) under MINA_PROBE: each query's inputs hashed (the call's registers,
+ * its shapes and the boxes they point at, the segment, the listener's first 32 bytes); a query
+ * whose inputs were already seen in the same fixed update is a repeat. By the probed function
+ * that asked (the innermost one running): queries, repeats, their instructions. */
+static int pr_cur = -1;
+typedef struct { uint64_t n, rep, ins, rep_ins; } PqEnt;
+static PqEnt pq_t[2][PR_MAX + 1];
+static uint64_t pq_seen[512];
+static uint32_t pq_seen_n, pq_fixed;
+static uint64_t pq_mix(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static uint64_t pq_key(Ctx *c, int sweep)
+{
+    GM_BEGIN;
+    uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)sweep;
+    const uint64_t regs[6] = { c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5] };
+    h = pq_mix(h, regs, sizeof regs);
+    if (sweep)
+        h = pq_mix(h, &c->x[6], 8);
+    else
+        for (int i = 0; i < 3; i++)
+            h = pq_mix(h, &c->v[i], 4);
+    const uint32_t shapes = (uint32_t)c->x[2], n = (uint32_t)c->x[3];
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        const uint32_t e = shapes + 40 * i;
+        h = pq_mix(h, GP(e), 40);
+        const uint32_t sh = (uint32_t)lp(e + 0x10);
+        if (sh) {
+            h = pq_mix(h, GP(sh), 16);
+            const uint32_t d = (uint32_t)lp(sh + 8);
+            if (d)
+                h = pq_mix(h, GP(d), 24);
+        }
+    }
+    if (sweep)
+        h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
+    const uint32_t lis = (uint32_t)(sweep ? c->x[5] : c->x[4]);
+    if (lis)
+        h = pq_mix(h, GP(lis), 32);
+    return h;
+}
+static void pq_note(int sweep, int par, uint64_t key, uint64_t ins)
+{
+    if (pq_fixed != g_fixed_mono) {
+        pq_fixed = g_fixed_mono;
+        pq_seen_n = 0;
+    }
+    int rep = 0;
+    for (uint32_t i = 0; i < pq_seen_n; i++)
+        if (pq_seen[i] == key) {
+            rep = 1;
+            break;
+        }
+    if (!rep && pq_seen_n < 512)
+        pq_seen[pq_seen_n++] = key;
+    PqEnt *e = &pq_t[sweep][par < 0 ? PR_MAX : par];
+    e->n++;
+    e->ins += ins;
+    if (rep) {
+        e->rep++;
+        e->rep_ins += ins;
+    }
+}
+static void pq_report(uint32_t fx)
+{
+    for (int s = 0; s < 2; s++)
+        for (int k = 0; k <= PR_MAX; k++) {
+            PqEnt *e = &pq_t[s][k];
+            if (!e->n)
+                continue;
+            rt_log("[probe]   %s asked by %-36s %6.2f a fixed update (%.0f instr), repeats %.2f (%.0f instr)\n",
+                   s ? "Sweep  " : "Overlap", k < PR_MAX && pr_t[k].name ? pr_t[k].name : "(no probe)",
+                   (double)e->n / fx, (double)e->ins / fx, (double)e->rep / fx, (double)e->rep_ins / fx);
+            memset(e, 0, sizeof *e);
+        }
 }
 static inline void pr_run(Ctx *c, int k, const char *name, void (*orig)(Ctx *))
 {
@@ -12234,9 +12330,15 @@ static inline void pr_run(Ctx *c, int k, const char *name, void (*orig)(Ctx *))
     }
     const uint64_t ch0 = pr_child;
     pr_child = 0;
+    const int par = pr_cur;
+    const uint64_t key = k == 40 || k == 41 ? pq_key(c, k == 41) : 0;
+    pr_cur = k;
     const uint64_t i0 = v3k_icount();
     orig(c);
     const uint64_t d = v3k_icount() - i0;
+    pr_cur = par;
+    if (k == 40 || k == 41)
+        pq_note(k == 41, par, key, d);
     Probe *p = &pr_t[k];
     p->name = name;
     p->n++;
@@ -12297,3 +12399,4 @@ PROBE(45, _ZN6Player18UpdateMoveTurnLerpE6ycVec3fffffbf, a1039c, "Player::Update
 PROBE(46, _ZN19CombatTargetTracker15IsTargetInRangeERKNS_9AggroInfoEibb, 7dd074, "CombatTargetTracker::IsTargetInRange")
 PROBE(47, _ZN19CombatTargetTracker15SetupAggroBoxesEP10SpawnPointPNS_9AggroInfoEPKcPb, 7dcb4c, "CombatTargetTracker::SetupAggroBoxes")
 PROBE(48, _ZN9HealthBar12UpdateHealthEv, 2c079c, "HealthBar::UpdateHealth")
+#endif
