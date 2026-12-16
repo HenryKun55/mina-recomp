@@ -14,7 +14,8 @@
  * native's writes were taken back, and compares the context, the command, the constants, the
  * list's and the block's headers byte for byte (and the global list pointer: the list, 0 after); the objects then
  * render from the game's context.
- * MINA_RP_STATS=1: per 600 calls, how many did each part, objects and lights looked at. */
+ * MINA_RP_STATS=1: per 600 calls, how many did each part, objects and lights looked at.
+ * MINA_RP_AB=1: the game's code and this by turns of 4096 calls (both in one profile). */
 #include "runtime.h"
 
 #include <arm_neon.h>
@@ -198,9 +199,11 @@ static void rp_prologue(Ctx *c, uint64_t RP, uint64_t L, uint64_t T, uint64_t v,
             }
         }
         if (!w[5])
-            memset(a + 3, 0, 9 * sizeof a[0]);
+            for (int i = 3; i < 12; i++)
+                a[i] = 0.0f;
         if (!w[4])
-            memset(a, 0, 3 * sizeof a[0]);
+            for (int i = 0; i < 3; i++)
+                a[i] = 0.0f;
         uint8_t *k = GP(cb);
         memcpy(k, w + 0xc, 16);
         memcpy(k + 0x10, a + 0, 12);
@@ -266,6 +269,7 @@ static void rp_objects(Ctx *c, uint64_t RP, uint64_t v, uint64_t S)
             const uint64_t fn = ld64(gm_, ld64(gm_, obj) + 0x10);
             c->x[0] = obj;
             c->x[1] = S;
+            c->x[8] = fn;       /* as the game's call site leaves it */
             c->sp = S;
             RT_CALL_IC(c, fn, ic[(fn >> 2) & 15]);
         } while (--n);
@@ -405,10 +409,18 @@ static void rp_verify(Ctx *c, uint64_t RP, uint64_t L, uint64_t T, uint64_t v, u
 void nat__ZN12ycRenderPass6RenderEP15ycRenderCmdListPK16ycRenderDrawCally(Ctx *c)
 {
     GM_BEGIN;
-    static int verify = -1;
+    static int verify = -1, ab;
     if (verify < 0) {
         verify = getenv("MINA_VERIFY_RPRENDER") != NULL;
         rp_stats = getenv("MINA_RP_STATS") != NULL;
+        ab = getenv("MINA_RP_AB") != NULL;
+    }
+    if (ab) {               /* by turns of 4096 calls (~40 frames): the game's code, then this */
+        static uint32_t n;
+        if (n++ & 4096) {
+            f_1e1fd8_orig(c);
+            return;
+        }
     }
     const uint64_t RP = c->x[0], L = c->x[1], T = c->x[2], v = c->x[3];
     const uint64_t cam = ld64(gm_, RP + 8 * v + 0x10);
