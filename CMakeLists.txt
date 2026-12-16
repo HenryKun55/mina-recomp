@@ -50,6 +50,7 @@ endif()
 # MINA_MEMTRACE: the game thread's loads and stores recorded by segment (runtime/src/memtrace.c,
 # runtime/memtrace.txt; MINA_MEMTRACE=first,every,last at run time)
 option(MINA_MEMTRACE "build with the memory trace" OFF)
+option(MINA_FASTMEM_AB "memcpy/memmove/memcmp/memset before and now by turns (runtime/src/fastmem.c)" OFF)
 option(MINA_MEMSTAT "memcpy, memmove and memset counted by caller (runtime/src/memstat.c)" OFF)
 set(MINA_GEN_MEMTRACE "")
 if(MINA_MEMTRACE)
@@ -135,6 +136,7 @@ set_source_files_properties(runtime/src/physupd.c PROPERTIES COMPILE_OPTIONS
   "-O3;-g0;-fno-var-tracking;-fno-var-tracking-assignments;-Wno-unused-label;-Wno-unused-variable;-Wno-unused-but-set-variable")
 set_source_files_properties(runtime/src/tower.c PROPERTIES COMPILE_OPTIONS "-O3")
 set_source_files_properties(runtime/src/anim.c PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(runtime/src/props.c PROPERTIES COMPILE_OPTIONS "-O3")
 if(MINA_MEMTRACE AND VITA)
   # the traced accesses' branches: Thumb's conditional branches no longer reach in the biggest functions
   target_compile_options(mina_gen PRIVATE -marm)
@@ -168,6 +170,10 @@ if(VITA)
   # room after the code for vita-elf-create's SCE data (4 KiB+): without it the link fails when
   # the code happens to end just short of a 64 KiB boundary ("segment 1 overlaps")
   target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000)
+  # MINA_FASTMEM_AB (runtime/src/fastmem.c): the copies before and now by turns of 32 frames
+  if(MINA_FASTMEM_AB)
+    set_property(SOURCE runtime/src/fastmem.c runtime/src/metal_enc.c APPEND PROPERTY COMPILE_DEFINITIONS MINA_FASTMEM_AB=1)
+  endif()
   # MINA_MEMSTAT (runtime/src/memstat.c): memcpy, memmove and memset counted by caller
   if(MINA_MEMSTAT)
     set_source_files_properties(runtime/src/memstat.c PROPERTIES COMPILE_DEFINITIONS MINA_MEMSTAT=1)

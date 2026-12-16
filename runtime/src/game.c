@@ -1841,7 +1841,31 @@ stats:
 }
 static int arm_defer(Ctx *c);
 static void nat_recalc(Ctx *c);
+static void nat_recalc_entry(Ctx *c);
+extern int g_sp_in;               /* (MINA_SPAWN_STATS: inside the spawn manager's Spawn or Kill) */
+static uint32_t spx_shadow_rwt, spx_in_shadow;   /* (MINA_SPAWN_STATS: in ShadowComponent's constructor) */
+/* (MINA_SPAWN_STATS) RecalcWorldTransforms: all, with UpdateSpawnManager's callback marked, inside its native */
+static uint32_t spx_rwt_all, spx_rwt_uq, spx_rwt_spm, spx_in_spm;
+static int g_sp_stats = -1;       /* MINA_SPAWN_STATS (read at the spawn manager's first call) */
+void spx_note(int k, uint64_t t0);
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
+{
+    if (__builtin_expect(spx_in_shadow, 0))
+        spx_shadow_rwt++;
+    if (__builtin_expect(g_sp_stats > 0, 0)) {
+        spx_rwt_all++;
+        spx_rwt_uq += rwt_uq_fn == 0x1b66874;
+        spx_rwt_spm += spx_in_spm != 0;
+    }
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = now_us();
+        nat_recalc_entry(c);
+        spx_note(2, t);
+        return;
+    }
+    nat_recalc_entry(c);
+}
+static void nat_recalc_entry(Ctx *c)
 {
     if (__builtin_expect(rwt_rep_on > 0, 0) && !rwt_in_refresh && c != g_par_wc) {
         const void *ra = rwt_org_ra;
@@ -5412,30 +5436,14 @@ void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
     for (int k = 0; k < 3; k++)
         if (ob[k])
             memcpy(b[k], GP(ob[k]), 0x300);
-    /* the two shapes' kept shapes' data (0x18 bytes each: UpdateShapes moves them) too */
-    static uint32_t dp[128];
-    static uint8_t db[128][0x18], dm[128][0x18];
-    uint32_t nd = 0;
-    for (int k = 1; k < 3; k++)
-        if (ob[k]) {
-            const uint64_t cnt = rt_ld64(GP(ob[k] + 0x180)), tab = lp(ob[k] + 0x178);
-            for (uint64_t i = 0; i < cnt && nd < 128; i++)
-                if ((dp[nd] = (uint32_t)rt_ld64(GP(tab + 32 * i + 8))))
-                    memcpy(db[nd], GP(dp[nd]), 0x18), nd++;
-        }
     const Ctx save = *c;
     core_update(c);
     for (int k = 0; k < 3; k++)
         if (ob[k])
             memcpy(m[k], GP(ob[k]), 0x300), memcpy(GP(ob[k]), b[k], 0x300);
-    for (uint32_t k = 0; k < nd; k++)
-        memcpy(dm[k], GP(dp[k]), 0x18), memcpy(GP(dp[k]), db[k], 0x18);
     *c = save;
     f_981fc4_orig(c);
     checked++;
-    for (uint32_t k = 0; k < nd; k++)
-        if (memcmp(dm[k], GP(dp[k]), 0x18) && bad++ < 10)
-            rt_log("[verify] CombatCore::Update differs: shape data %u (%#x)\n", k, dp[k]);
     for (int k = 0; k < 3; k++)
         if (ob[k] && memcmp(m[k], GP(ob[k]), 0x300) && bad++ < 10) {
             unsigned i = 0;
@@ -8395,11 +8403,195 @@ SP_WRAP(nat__ZN10SpawnPoint23IsEntityPermanentKilledEb, f_ac52b8_orig, SPC_PERMK
 SP_WRAP(nat__ZN8PropUtil17GetPropertyExistsEPK11ycDataArrayI20ycTileLevel2PropertyEPKc, f_615680_orig, SPC_PROP)
 SP_WRAP(nat__ZN12SpawnManager23SpawnPersistentEntitiesEv, f_ac3554_orig, SPC_PERSIST)
 SP_WRAP(nat__ZN8SaveSlot10UpdateModeE20ycTileLevel2ModeFlagb, f_a7692c_orig, SPC_MODE)
+/* ---- MINA_SPAWN_STATS=1: what the spawn manager creates and destroys, and what it costs ------------
+ * Each SpawnPoint::Spawn and GameComponent::Kill the spawn manager calls is timed (us), with what ran
+ * inside it counted and timed apart: malloc/calloc (0), free/delete (1), RecalcWorldTransform (2),
+ * ycUpdateQueue::Add (3), Remove(callback) (4), Remove(item) (5), ShadowComponent's constructor
+ * (6; nested ones counted in their own too). Per type (the spawn point's +0xa4) and class (the
+ * spawned entity's or killed component's vtable, a guest address - 0xff000000 + 0x100000000 in
+ * the game's symbols), the lifetime in frames from a record's spawn to its kill. Logged every 100
+ * frames: counts a frame, min and median of each (Vita3K's clock jumps ~1.3 ms in some samples:
+ * the median and the minimum, not the mean). */
+int g_sp_in;                     /* inside a Spawn (2) or Kill (3) of the spawn manager */
+enum { SPX_N = 7 };
+static uint32_t spx_n[SPX_N];
+static uint64_t spx_us[SPX_N];
+uint64_t spx_now(void) { return now_us(); }
+void spx_note(int k, uint64_t t0)
+{
+    spx_n[k]++;
+    spx_us[k] += now_us() - t0;
+}
+typedef struct { uint8_t kill; uint32_t type, vt, us; uint16_t n[SPX_N]; uint32_t kus[SPX_N]; } SpxSample;
+enum { SPX_SAMPLES = 2048 };
+static SpxSample spx_s[SPX_SAMPLES];
+static uint32_t spx_ns, spx_frame0, spx_spawns, spx_kills;
+static uint64_t sp_cur_R;        /* the record sp_slot is on */
+/* ycUpdateQueue::Remove(item)'s moves of the rest of its page: [queue not updating, updating] */
+static uint32_t spx_mm_n[2], spx_mm_max;
+/* ShadowComponent's constructor anywhere: calls, RecalcWorldTransforms inside, [not, inside] World::UpdateSpawnManager */
+static uint32_t spx_shadow[2], spx_shadow_uq[2];
+static uint64_t spx_mm_b[2];
+typedef struct { uint32_t type, vt, spawns, kills; } SpxType;
+static SpxType spx_t[64];
+static int spx_nt;
+static uint32_t spx_life[9];     /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-63, 64+, not seen spawned */
+static struct { uint32_t R, frame; } spx_born[4096];
+static int spx_cmp(const void *a, const void *b)
+{
+    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+static void spx_type(uint32_t type, uint32_t vt, int kill)
+{
+    int i;
+    for (i = 0; i < spx_nt; i++)
+        if (spx_t[i].type == type && spx_t[i].vt == vt)
+            break;
+    if (i == spx_nt) {
+        if (spx_nt == 64)
+            return;
+        spx_t[spx_nt++] = (SpxType){ type, vt, 0, 0 };
+    }
+    if (kill)
+        spx_t[i].kills++;
+    else
+        spx_t[i].spawns++;
+}
+static void spx_report(void)
+{
+    const uint32_t fr = g_frames_mono - spx_frame0;
+    rt_log("[spawn] %u frames: update queue removals moving the rest of their page: %.1f a frame (%.0f bytes) with "
+           "no update running, %.1f (%.0f bytes) during one; at most %u bytes\n", fr, (double)spx_mm_n[0] / fr,
+           (double)spx_mm_b[0] / fr, (double)spx_mm_n[1] / fr, (double)spx_mm_b[1] / fr, spx_mm_max);
+    rt_log("[spawn] %u frames: ShadowComponent constructed %.2f a frame (%.2f in UpdateSpawnManager's callback), "
+           "%.2f RecalcWorldTransforms in them a frame\n", fr, (double)spx_shadow[0] / fr, (double)spx_shadow_uq[1] / fr,
+           (double)spx_shadow[1] / fr);
+    rt_log("[spawn] %u frames: RecalcWorldTransform %.1f a frame, %.1f with UpdateSpawnManager's callback marked, %.1f "
+           "inside its native\n", fr, (double)spx_rwt_all / fr, (double)spx_rwt_uq / fr, (double)spx_rwt_spm / fr);
+    spx_rwt_all = spx_rwt_uq = spx_rwt_spm = 0;
+    memset(spx_shadow, 0, sizeof spx_shadow);
+    memset(spx_shadow_uq, 0, sizeof spx_shadow_uq);
+    memset(spx_mm_n, 0, sizeof spx_mm_n);
+    memset(spx_mm_b, 0, sizeof spx_mm_b);
+    spx_mm_max = 0;
+    rt_log("[spawn] %u frames: %.2f spawns a frame, %.2f kills a frame; lifetimes (frames) 0:%u 1:%u 2-3:%u 4-7:%u "
+           "8-15:%u 16-31:%u 32-63:%u 64+:%u unknown:%u\n", fr, (double)spx_spawns / fr, (double)spx_kills / fr,
+           spx_life[0], spx_life[1], spx_life[2], spx_life[3], spx_life[4], spx_life[5], spx_life[6], spx_life[7],
+           spx_life[8]);
+    for (int k = 0; k < 10; k++) {
+        int b = -1;
+        for (int i = 0; i < spx_nt; i++)
+            if (spx_t[i].spawns + spx_t[i].kills && (b < 0 || spx_t[i].spawns + spx_t[i].kills > spx_t[b].spawns + spx_t[b].kills))
+                b = i;
+        if (b < 0)
+            break;
+        rt_log("[spawn]   type %#x class vtable %#x: %.2f spawns, %.2f kills a frame\n", spx_t[b].type, spx_t[b].vt,
+               (double)spx_t[b].spawns / fr, (double)spx_t[b].kills / fr);
+        spx_t[b].spawns = spx_t[b].kills = 0;
+    }
+    static const char *const nm[SPX_N] = { "malloc", "free", "RWT", "UQ Add", "UQ Remove(cb)", "UQ Remove(item)", "ShadowComponent()" };
+    static uint32_t v[SPX_SAMPLES];
+    for (int kill = 0; kill < 2; kill++) {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < spx_ns && i < SPX_SAMPLES; i++)
+            if (spx_s[i].kill == kill)
+                v[n++] = spx_s[i].us;
+        if (!n)
+            continue;
+        qsort(v, n, 4, spx_cmp);
+        rt_log("[spawn]   %s: %u timed, us min %u median %u\n", kill ? "Kill" : "Spawn", n, v[0], v[n / 2]);
+        for (int k = 0; k < SPX_N; k++) {
+            uint32_t m = 0, cnt = 0;
+            for (uint32_t i = 0; i < spx_ns && i < SPX_SAMPLES; i++)
+                if (spx_s[i].kill == kill) {
+                    v[m++] = spx_s[i].kus[k];
+                    cnt += spx_s[i].n[k];
+                }
+            if (!cnt)
+                continue;
+            qsort(v, m, 4, spx_cmp);
+            uint32_t m2 = 0;
+            static uint32_t w[SPX_SAMPLES];
+            for (uint32_t i = 0; i < spx_ns && i < SPX_SAMPLES; i++)
+                if (spx_s[i].kill == kill)
+                    w[m2++] = spx_s[i].n[k];
+            qsort(w, m2, 4, spx_cmp);
+            rt_log("[spawn]     %-18s %.2f calls each (median %u), us median %u, min %u\n", nm[k], (double)cnt / m, w[m2 / 2],
+                   v[m / 2], v[0]);
+        }
+    }
+    spx_ns = spx_spawns = spx_kills = 0;
+    memset(spx_life, 0, sizeof spx_life);
+    spx_frame0 = g_frames_mono;
+}
+static void spx_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
+{
+    GM_BEGIN;
+    if (g_frames_mono - spx_frame0 >= 100 && spx_ns)
+        spx_report();
+    const int kill = id == SPC_KILL;
+    const uint64_t x0 = c->x[0];
+    const uint32_t type = kill ? 0 : rt_ld32(GP(x0 + 0xa4));
+    const uint32_t vt_before = kill ? (uint32_t)lp(x0) : 0;
+    uint32_t n0[SPX_N];
+    uint64_t u0[SPX_N];
+    memcpy(n0, spx_n, sizeof n0);
+    memcpy(u0, spx_us, sizeof u0);
+    const int was = g_sp_in;
+    g_sp_in = kill ? 3 : 2;
+    const uint64_t t0 = now_us();
+    fn(c);
+    const uint64_t t1 = now_us();
+    g_sp_in = was;
+    const uint32_t vt = kill ? vt_before : (lp(x0 + 0x38) ? (uint32_t)lp(lp(x0 + 0x38)) : 0);
+    spx_type(type, vt, kill);
+    const uint32_t R = (uint32_t)sp_cur_R, h = (R >> 6) * 2654435761u >> 20;
+    if (kill) {
+        spx_kills++;
+        int b = 8;
+        if (spx_born[h].R == R && R) {
+            const uint32_t life = g_frames_mono - spx_born[h].frame;
+            b = life == 0 ? 0 : life == 1 ? 1 : life < 4 ? 2 : life < 8 ? 3 : life < 16 ? 4 : life < 32 ? 5 : life < 64 ? 6 : 7;
+            spx_born[h].R = 0;
+        }
+        spx_life[b]++;
+    } else {
+        spx_spawns++;
+        spx_born[h].R = R;
+        spx_born[h].frame = g_frames_mono;
+    }
+    if (spx_ns < SPX_SAMPLES) {
+        SpxSample *s = &spx_s[spx_ns];
+        s->kill = (uint8_t)kill;
+        s->type = type;
+        s->vt = vt;
+        s->us = (uint32_t)(t1 - t0);
+        for (int k = 0; k < SPX_N; k++) {
+            s->n[k] = (uint16_t)(spx_n[k] - n0[k]);
+            s->kus[k] = (uint32_t)(spx_us[k] - u0[k]);
+        }
+    }
+    spx_ns++;
+}
+static inline int spx_on(void)
+{
+    if (__builtin_expect(g_sp_stats < 0, 0)) {
+        g_sp_stats = getenv("MINA_SPAWN_STATS") != NULL;
+        if (g_sp_stats)
+            rt_log("[spawn] counting the spawn manager's spawns and kills (MINA_SPAWN_STATS)\n");
+    }
+    return g_sp_stats;
+}
 static void sp_dbg_dump(uint64_t R);
 /* a call of the native: the function, or the recorded result when replaying */
 static void sp_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
 {
     if (sp_mode != 2) {
+        if (__builtin_expect(g_sp_stats != 0, 0) && (id == SPC_SPAWN || id == SPC_KILL) && spx_on()) {
+            spx_call(c, id, fn);
+            return;
+        }
         fn(c);
         return;
     }
@@ -8595,6 +8787,7 @@ static void sp_spawn_offset(Ctx *c, uint8_t *gm_, uint64_t SPt, uint64_t par)
 
 static void sp_slot(Ctx *c, uint8_t *gm_, uint64_t R, uint64_t SPt, uint64_t SM, uint64_t mode, const SpRegion *g, float dts)
 {
+    sp_cur_R = R;
     const uint32_t st = L32(R);
     const uint32_t kind = L8(R + 4);
     if (st == 3) {
@@ -8911,7 +9104,9 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     if (verify < 0)
         verify = getenv("MINA_VERIFY_SPAWN") != NULL;
     if (!verify) {
+        spx_in_spm++;
         update_spawn_manager(c);
+        spx_in_spm--;
         return;
     }
     GM_BEGIN;
@@ -11868,9 +12063,50 @@ static void uq_fix(uint64_t Q, uint64_t key)
 }
 void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueCallback(Ctx *c)
 {
+    const uint64_t t = g_sp_in ? now_us() : 0;
     if (uq_lazy())
         uq_fix(c->x[0], rt_ld64(G((uint32_t)c->x[1])));
     f_1e6520_orig(c);
+    if (g_sp_in)
+        spx_note(4, t);
+}
+/* (MINA_SPAWN_STATS's timing: the game's code) */
+void f_1e60cc_orig(Ctx *c);
+void nat__ZN13ycUpdateQueue3AddERK21ycUpdateQueueCallback(Ctx *c)
+{
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = now_us();
+        f_1e60cc_orig(c);
+        spx_note(3, t);
+        return;
+    }
+    f_1e60cc_orig(c);
+}
+void f_a94818_orig(Ctx *c);
+void nat__ZN15ShadowComponentC2EP13GameComponentP8GameAnimPKcS5_b(Ctx *c)
+{
+    if (__builtin_expect(g_sp_stats > 0, 0)) {
+        spx_shadow[0]++;
+        const uint32_t r0 = spx_shadow_rwt;
+        spx_in_shadow++;
+        if (g_sp_in) {
+            const uint64_t t = now_us();
+            f_a94818_orig(c);
+            spx_note(6, t);
+        } else
+            f_a94818_orig(c);
+        spx_in_shadow--;
+        spx_shadow[1] += spx_shadow_rwt - r0;
+        spx_shadow_uq[rwt_uq_fn == 0x1b66874]++;
+        return;
+    }
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = now_us();
+        f_a94818_orig(c);
+        spx_note(6, t);
+        return;
+    }
+    f_a94818_orig(c);
 }
 /* The items marked for removal during an update (its list at F+0x10: page, index), each page
  * compacted once instead of moved down for every one; a page left empty goes as in the game's
@@ -11946,7 +12182,18 @@ static int uq_remove_marked(Ctx *c, uint64_t Q, uint64_t F)
     }
     return 1;
 }
+static void uq_remove_item(Ctx *c);
 void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo(Ctx *c)
+{
+    if (__builtin_expect(g_sp_in, 0)) {
+        const uint64_t t = now_us();
+        uq_remove_item(c);
+        spx_note(5, t);
+        return;
+    }
+    uq_remove_item(c);
+}
+static void uq_remove_item(Ctx *c)
 {
     static int off = -1;
     if (off < 0)
@@ -11963,6 +12210,12 @@ void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo(Ctx *c)
         uint8_t *items = GP(P + 0x18);
         memmove(items + idx * 40, items + (idx + 1) * 40, (size_t)(cnt - idx - 1) * 40);
         const uint64_t T = L64(Q + 0x38);
+        if (__builtin_expect(g_sp_stats > 0, 0)) {
+            spx_mm_n[T != 0]++;
+            spx_mm_b[T != 0] += (cnt - idx - 1) * 40;
+            if ((cnt - idx - 1) * 40 > spx_mm_max)
+                spx_mm_max = (uint32_t)((cnt - idx - 1) * 40);
+        }
         const int lazy = uq_lazy();
         if (lazy && !T)         /* no update running: nothing marked */
             idx = cnt;

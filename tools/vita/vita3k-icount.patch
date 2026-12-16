@@ -1,3 +1,16 @@
+diff --git a/vita3k/CMakeLists.txt b/vita3k/CMakeLists.txt
+index e4126f8..8d8c654 100644
+--- a/vita3k/CMakeLists.txt
++++ b/vita3k/CMakeLists.txt
+@@ -299,7 +299,7 @@ if(APPLE)
+ 		POST_BUILD
+ 		COMMAND ${CMAKE_COMMAND} -E copy_if_different "${discord_dylib}" "$<TARGET_FILE_DIR:vita3k>/../Resources")
+ 	endif()
+-	set_target_properties(vita3k PROPERTIES LINK_FLAGS "-rpath @loader_path/../Frameworks/ -rpath @loader_path/../Resources/ -ld64")
++	set_target_properties(vita3k PROPERTIES LINK_FLAGS "-rpath @loader_path/../Frameworks/ -rpath @loader_path/../Resources/")
+ 	target_sources(vita3k PRIVATE Vita3K.icns)
+ 	set(MACOSX_BUNDLE_ICON_FILE Vita3K.icns)
+ 	set(MACOSX_BUNDLE_GUI_IDENTIFIER "com.github.Vita3K.Vita3K")
 diff --git a/vita3k/cpu/include/cpu/functions.h b/vita3k/cpu/include/cpu/functions.h
 index 005a138..a8d919b 100644
 --- a/vita3k/cpu/include/cpu/functions.h

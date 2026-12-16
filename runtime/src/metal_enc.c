@@ -1,4 +1,7 @@
 /* Metal on OpenGL: render and blit command encoders (executed immediately). */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 #include <stddef.h>
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
@@ -939,6 +942,14 @@ static void re_endEncoding(Ctx *c)
     gpu_unlock();
 }
 
+/* MINA_FASTMEM_AB (a build option, runtime/src/fastmem.c): the copies as before every other 32
+ * presented frames */
+#ifdef MINA_FASTMEM_AB
+extern int g_present_frames;
+#define FM_OLD ((g_present_frames >> 5) & 1)
+#else
+#define FM_OLD 0
+#endif
 static void set_binding(Binding *b, uint64_t buf, uint32_t offset)
 {
     if (b->obj != buf) {
@@ -964,7 +975,14 @@ static void set_bytes(Binding *b, uint64_t src, uint32_t n)
         b->cap = n < 4096 ? 4096 : n;
         b->bytes = malloc(b->cap);
     }
-    memcpy(b->bytes, G(src), n);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (!(n & 15) && n <= 512 && !FM_OLD) {     /* a uniform block (128, 144 bytes): no call */
+        const uint8_t *s = G(src);
+        for (uint32_t k = 0; k < n; k += 16)
+            vst1q_u8(b->bytes + k, vld1q_u8(s + k));
+    } else
+#endif
+        memcpy(b->bytes, G(src), n);
     b->nbytes = n;
 }
 static const uint8_t *binding_data(const Binding *b, uint32_t *avail)
@@ -2195,9 +2213,16 @@ static int batch_append(REnc *e, const uint8_t *idx, uint32_t count, uint32_t ty
         B.idx = realloc(B.idx, B.icap * sizeof B.idx[0]);
     }
     uint8_t *o = B.v + B.nv * B.stride;
-    for (uint32_t v = lo; v <= hi; v++, o += B.stride) {
-        memcpy(o, vd + v * B.vstride, B.vstride);
-        memcpy(o + B.voff, m, 64);
+    if (B.vstride == 20 && !FM_OLD) {   /* the sprites' (a constant size: stores here, no call) */
+        for (uint32_t v = lo; v <= hi; v++, o += B.stride) {
+            memcpy(o, vd + v * 20, 20);
+            memcpy(o + 20, m, 64);
+        }
+    } else {
+        for (uint32_t v = lo; v <= hi; v++, o += B.stride) {
+            memcpy(o, vd + v * B.vstride, B.vstride);
+            memcpy(o + B.voff, m, 64);
+        }
     }
     for (uint32_t i = 0; i < count; i++) {
         const uint32_t v = type ? rt_ld32(idx + 4 * i) : rt_ld16(idx + 2 * i);
