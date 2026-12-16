@@ -3132,23 +3132,10 @@ static int rpu_memo_pre(uint8_t *gm_, uint64_t RP, uint32_t *in_len)
 uint64_t g_rpu_slots;     /* object slots looked at, all calls (MINA_FPS logs it) */
 static uint64_t rpu_sort_ic[2];     /* the sorts' instructions by thread (MINA_BREAKDOWN) */
 static int g_rpu_old = -1;
-/* one view of a pass (camera at RP + 0x10 + 8v): its planes, the scan of the pass's objects, the
- * sort. fr: 0x80 bytes of the thread's guest stack (c->sp is fr), T: the thread's state. On the
- * worker (rpu_batch: passes whose key function is known), 1 when the view's lists are full: it
- * stops there, to be done again on the game thread (the lists grow). */
-static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, const uint64_t fr, RpuThr *T,
-                     const int stats, uint64_t *t_scan)
+/* a view's camera: its inverse at fr + 0x20 (the game's ycMtx4::Inverted, or the thread's cache of
+ * the cameras seen), its planes (rpu_view's part before the scan) */
+static CamCache *rpu_cam(Ctx *c, uint8_t *gm_, const uint64_t cam, const uint64_t fr, RpuThr *T, const int stats)
 {
-    const uint64_t cam = lp(RP + 0x10 + 8 * v);
-    if (!cam)
-        return 0;
-    if (stats)
-        rpu.views++;
-    if (__builtin_expect(g_cull_axis < 0, 0)) {
-        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
-        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
-    }
-    const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
     const float *A = GP(cam), *B = GP(cam + 0x40);
     /* the camera's matrices (A, B: 128 bytes) seen in an earlier call: its
      * inverse and planes again (the passes of a frame share a few cameras) */
@@ -3223,6 +3210,28 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
         cc->soa[6][k] = on ? act[k].w : -__builtin_inff();
     }
     }
+    return cc;
+}
+/* one view of a pass (camera at RP + 0x10 + 8v): its planes, the scan of the pass's objects, the
+ * sort. fr: 0x80 bytes of the thread's guest stack (c->sp is fr), T: the thread's state. On the
+ * worker (rpu_batch: passes whose key function is known), 1 when the view's lists are full: it
+ * stops there, to be done again on the game thread (the lists grow). */
+static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, const uint64_t fr, RpuThr *T,
+                     const int stats, uint64_t *t_scan)
+{
+    const uint64_t cam = lp(RP + 0x10 + 8 * v);
+    if (!cam)
+        return 0;
+    if (stats)
+        rpu.views++;
+    if (__builtin_expect(g_cull_axis < 0, 0)) {
+        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
+        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
+    }
+    const uint32_t mask = *(uint8_t *)GP(RP + 0x9);
+    CamCache *cc = rpu_cam(c, gm_, cam, fr, T, stats);
+    const PlaneA *act = cc->act;
+    const int nact = cc->nact;
     /* the planes by axis (MINA_NO_CULL_AXIS=1: never; MINA_CULL_AB=1: by turns of 512 views) */
     const int axis = cc->axis.ok && g_cull_axis && !(g_cull_ab && (++g_cull_turn & 512));
     const float *Binv = GP(fr + 0x20);
@@ -3433,6 +3442,436 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
     return 0;
 }
 
+static int par_worker_on;
+static const uint32_t rpu_seq[26];
+/* ---- the big view split by pages (Game::Update's batch, rpu_batch). In the spark tower's heavy
+ * stretch one view (pass 0x60516a8: ~4500 objects) held ~85-90% of the passes' work, all on one
+ * thread. Its pages go in RPS_CH ranges (about as many objects each), units of par_run like the
+ * views: each range's scan (the same cull and keys as rpu_view, which calls no game code for the
+ * known key functions) into host lists of its own - every object's box, the visible ones' keys,
+ * objects and boxes - and its visible ones sorted by (key, position from last to first). Then here,
+ * in page order: the two bounds grown over the boxes one after the other (grow4: the order
+ * matters), the lists written (merged: the game's sort orders by key, ties by position from last to
+ * first, a total order, so the ranges' sorted runs merged give the same lists; a tie between ranges
+ * takes the later range first), the count. When the lists would grow (more visible objects than
+ * their room) or the sort is the game's buffers' (more than RPU_MAXN), the visible objects go into
+ * the lists in scan order, growing them where the game's scan does, then rpu_sort as before.
+ * The camera (ycMtx4::Inverted on a miss) is done here first. MINA_NO_RPU_SPLIT=1: not split.
+ * MINA_VERIFY_RPU_PAR=1 compares each such pass with the one-thread path, every frame. */
+enum { RPS_CH = 4, RPS_MIN = 1536 };
+/* ranges (MINA_RPU_SPLIT_CH, 2..4, default 2) and the first one's share of the objects in percent
+ * (MINA_RPU_SPLIT_FIRST, default 50; the game thread takes it, the worker the next and the rest) */
+static int rps_nch = -1, rps_first = 50;
+typedef struct {
+    uint32_t pg0, pg1, n_all, n_vis, cap, mn, mcap;
+    uint32_t *vis_box, *vis_key, *vis_obj, *mkeys;
+    uint16_t *morder;
+    uint64_t *pa, *pb, *srt;
+    uint64_t slots;
+} RpsChunk;
+typedef struct {
+    int on;
+    uint8_t k, v;
+    uint32_t sortfn, layers, skip_flag, objs, cost[RPS_CH];
+    int axis;
+    float cp[3], cd[3];
+    float ab[8];            /* the bounds of all objects (rps_allbounds): center 3, -, extent 3, - */
+    CamCache cc;
+    RpsChunk ch[RPS_CH];
+} RpsView;
+static RpsView rps;
+static uint64_t rps_views, rps_fallback;
+/* MINA_RPU_SPLIT_AB=1: split and not by turns, batch by batch: the game thread's time (par_run and
+ * the join) and its guest instructions (Vita3K-icount) for each, logged every 256 batches with a
+ * view of RPS_MIN objects or more */
+static int rps_ab = -1, rps_ab_turn, rps_ab_min;   /* MINA_RPU_SPLIT_AB=N: batches whose big view has N objects or more */
+static uint64_t rps_ab_us[2], rps_ab_ins[2], rps_ab_n[2], rps_ab_join, rps_ab_wait[2], rps_ab_units[2], rps_ab_wunits[2];
+static void rps_reserve(RpsChunk *C, uint32_t n)
+{
+    if (C->cap >= n)
+        return;
+    C->cap = n + 256;
+    C->vis_box = realloc(C->vis_box, 4 * (size_t)C->cap);
+    C->vis_key = realloc(C->vis_key, 4 * (size_t)C->cap);
+    C->vis_obj = realloc(C->vis_obj, 4 * (size_t)C->cap);
+    C->pa = realloc(C->pa, 8 * (size_t)C->cap);
+    C->pb = realloc(C->pb, 8 * (size_t)C->cap);
+}
+/* a range's visible objects sorted by (key, ~position): the last order kept (the same keys:
+ * the same order; else the last order checked for strictly increasing pairs, as rpu_sort) */
+static void rps_sort(RpsChunk *C)
+{
+    const uint32_t n = C->n_vis;
+    const uint32_t *keys = C->vis_key;
+    uint64_t *pa = C->pa, *pb = C->pb;
+    for (uint32_t j = 0; j < n; j++)
+        pa[j] = (uint64_t)keys[j] << 32 | (uint32_t)~j;
+    C->srt = pa;
+    if (n < 2)
+        return;
+    uint32_t i;
+    for (i = 1; i < n && pa[i - 1] < pa[i]; i++)
+        ;
+    if (i == n)
+        return;
+    if (C->mn == n) {
+        if (!memcmp(C->mkeys, keys, 4 * (size_t)n)) {
+            for (uint32_t j = 0; j < n; j++)
+                pb[j] = pa[C->morder[j]];
+            C->srt = pb;
+            return;
+        }
+        uint32_t j;
+        pb[0] = pa[C->morder[0]];
+        for (j = 1; j < n; j++) {
+            pb[j] = pa[C->morder[j]];
+            if (!(pb[j - 1] < pb[j]))
+                break;
+        }
+        if (j == n) {
+            memcpy(C->mkeys, keys, 4 * (size_t)n);
+            C->srt = pb;
+            return;
+        }
+    }
+    uint64_t *src = pa, *dst = pb;
+    for (uint32_t w = 1; w < n; w *= 2) {
+        for (uint32_t s0 = 0; s0 < n; s0 += 2 * w) {
+            const uint32_t mid = s0 + w < n ? s0 + w : n, end = s0 + 2 * w < n ? s0 + 2 * w : n;
+            uint32_t x = s0, y = mid, d = s0;
+            while (x < mid && y < end)
+                dst[d++] = src[x] < src[y] ? src[x++] : src[y++];
+            while (x < mid)
+                dst[d++] = src[x++];
+            while (y < end)
+                dst[d++] = src[y++];
+        }
+        uint64_t *t = src;
+        src = dst;
+        dst = t;
+    }
+    C->srt = src;
+    if (C->mcap < n) {
+        C->mcap = n + 256;
+        C->mkeys = realloc(C->mkeys, 4 * (size_t)C->mcap);
+        C->morder = realloc(C->morder, 2 * (size_t)C->mcap);
+    }
+    memcpy(C->mkeys, keys, 4 * (size_t)n);
+    for (uint32_t j = 0; j < n; j++)
+        C->morder[j] = (uint16_t)~(uint32_t)src[j];
+    C->mn = n;
+}
+/* the bounds of all the view's objects, page after page (a unit of its own: every object's box,
+ * the order of the scan; it needs nothing of the cull) */
+static void rps_allbounds(uint8_t *gm_)
+{
+    RpsView *S = &rps;
+    const uint64_t RP = rpu_seq[S->k];
+    const float neg_max = hexf(0xfe7fffff);
+    float32x4_t abc = vdupq_n_f32(0.0f), abe = vdupq_n_f32(neg_max);
+    const uint32_t np = (uint32_t)lp(RP + 0x138);
+    for (uint32_t pg = 0; pg < np; pg++) {
+        const uint32_t pages = (uint32_t)lp(RP + 0x130);
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        const uint32_t *slot = GP(page);
+        const float *box = GP(page + 0x4800);
+        for (uint32_t j = 0; left; j++, slot += 2, box += 6) {
+            if (!slot[0])
+                continue;
+            left--;
+            grow4(&abc, &abe, vld1q_f32(box), vld1q_f32(box + 3));
+        }
+    }
+    vst1q_f32(S->ab, abc);
+    vst1q_f32(S->ab + 4, abe);
+}
+/* one range of pages: rpu_view's loop, into the range's lists (no game code, no guest writes) */
+static void rps_scan(uint8_t *gm_, int ci)
+{
+    RpsView *S = &rps;
+    RpsChunk *C = &S->ch[ci];
+    const uint64_t RP = rpu_seq[S->k];
+    const CamCache *cc = &S->cc;
+    const PlaneA *act = cc->act;
+    const int nact = cc->nact, axis = S->axis;
+    const uint32_t layers = S->layers, skip_flag = S->skip_flag, sortfn = S->sortfn;
+    const float cp0 = S->cp[0], cp1 = S->cp[1], cp2 = S->cp[2], cd0 = S->cd[0], cd1 = S->cd[1], cd2 = S->cd[2];
+    uint32_t na = 0, nv = 0;
+    uint32_t *const vis_box = C->vis_box, *const vis_key = C->vis_key,
+                   *const vis_obj = C->vis_obj;
+    uint64_t slots = 0;
+    for (uint32_t pg = C->pg0; pg < C->pg1; pg++) {
+        const uint32_t pages = (uint32_t)lp(RP + 0x130);
+        uint32_t left = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (!left)
+            continue;
+        const uint32_t page = (uint32_t)lp(pages + 8 * pg);
+        uint32_t cullm = 0;
+        uint32_t j = 0;
+        for (; left; j++) {
+            if (!(j & 15) && nact) {
+                if (axis)
+                    cullm = cull16_axis(GP(page + 0x4800 + 0x18 * j), &cc->axis, act, nact);
+                else
+                    cullm = cull16(GP(page + 0x4800 + 0x18 * j), act, nact);
+            }
+            const uint32_t obj = rt_ld32(GP(page + 8 * j));
+            if (!obj)
+                continue;
+            left--;
+            const uint32_t boxa = page + 0x4800 + 0x18 * j;
+            na++;
+            const uint8_t layer = *(uint8_t *)GP(page + 8 * j + 0x6001);
+            if (!(layers & layer))
+                continue;
+            const uint64_t fa = page + 8 * j + 0x6000;
+            const uint8_t f = *(uint8_t *)GP(fa);
+            if (f & skip_flag)
+                continue;
+            if ((f & 1) && (cullm >> (j & 15) & 1))
+                continue;
+            const float *box = GP(boxa);
+            uint32_t key;
+            if (f & 6) {
+                key = (f >> 1 & 1) - 1u;
+            } else if (sortfn == 0x11e0ae4u) {
+                key = 0;
+            } else {
+                float kf;
+                if (sortfn == 0x11e28e0u) {
+                    kf = box[2] + 100.0f;
+                } else {
+                    kf = (box[0] - cp0) * cd0;
+                    const float k1 = (box[1] - cp1) * cd1, k2 = (box[2] - cp2) * cd2;
+                    kf = kf + k1;
+                    kf = kf + k2;
+                    kf = ldfp(fa + 4) + kf;
+                }
+                if (sortfn == 0x11e28e0u)
+                    kf = kf + ldfp(fa + 4);
+                kf = kf > 0.0f ? kf : 0.0f;
+                memcpy(&key, &kf, 4);
+                if (sortfn != 0x11e2894u)
+                    key = ~key;
+            }
+            vis_key[nv] = key;
+            vis_obj[nv] = obj;
+            vis_box[nv] = boxa;
+            nv++;
+        }
+        slots += j;
+    }
+    C->n_all = na;
+    C->n_vis = nv;
+    C->slots = slots;
+    if (sortfn != 0x11e0ae4u)
+        rps_sort(C);
+}
+/* the split view set up here before the batch: 1 when it is split */
+static int rps_setup(Ctx *c, uint8_t *gm_, int k, uint32_t v, uint32_t objs)
+{
+    static int off = -1;
+    if (off < 0) {
+        off = getenv("MINA_NO_RPU_SPLIT") != NULL;
+        const char *e = getenv("MINA_RPU_SPLIT_CH");
+        rps_nch = e ? atoi(e) : 2;
+        rps_nch = rps_nch < 2 ? 2 : rps_nch > RPS_CH ? RPS_CH : rps_nch;
+        e = getenv("MINA_RPU_SPLIT_FIRST");
+        rps_first = e ? atoi(e) : 50;
+        rps_first = rps_first < 10 ? 10 : rps_first > 90 ? 90 : rps_first;
+        rt_log("[rpu] the big view split: %s (%d ranges, the first %d%%)\n", off ? "off" : "on", rps_nch, rps_first);
+    }
+    if (off || g_rpu_old || objs < RPS_MIN || rps.on || !par_worker_on)
+        return 0;
+    if (rps_ab > 0 && rps_ab_turn)
+        return 0;
+    const uint64_t RP = rpu_seq[k], cam = lp(RP + 0x10 + 8 * v);
+    if (__builtin_expect(g_cull_axis < 0, 0)) {
+        g_cull_ab = getenv("MINA_CULL_AB") != NULL;
+        g_cull_axis = getenv("MINA_NO_CULL_AXIS") == NULL;
+    }
+    if (g_cull_ab)
+        return 0;
+    const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
+    c->sp = fr;
+    CamCache *cc = rpu_cam(c, gm_, cam, fr, &rpu_thr[0], 0);
+    c->sp = saved_sp;
+    RpsView *S = &rps;
+    S->cc = *cc;
+    S->axis = cc->axis.ok && g_cull_axis;
+    const float *Binv = GP(fr + 0x20);
+    S->cp[0] = Binv[12];
+    S->cp[1] = Binv[13];
+    S->cp[2] = Binv[14];
+    memcpy(S->cd, GP(cam + 0x10c), 12);
+    {   /* (rpu_view leaves them on the guest stack: the same) */
+        float *campos = GP(fr), *camdir = GP(fr + 0x10);
+        memcpy(campos, S->cp, 12);
+        memcpy(camdir, S->cd, 12);
+    }
+    S->k = (uint8_t)k;
+    S->v = (uint8_t)v;
+    S->sortfn = (uint32_t)lp(RP + 0x128);
+    S->layers = *(uint8_t *)GP(RP + 0x8);
+    S->skip_flag = ((1u << v) & *(uint8_t *)GP(RP + 0x9)) ? 8 : 0;
+    S->objs = objs;
+    /* the ranges: the first rps_first percent of the objects, the rest in equal parts */
+    const uint32_t pages = (uint32_t)lp(RP + 0x130), np = (uint32_t)lp(RP + 0x138);
+    uint32_t pg = 0, acc = 0;
+    const uint32_t first = (uint32_t)((uint64_t)objs * rps_first / 100);
+    for (int ci = 0; ci < RPS_CH; ci++) {
+        RpsChunk *C = &S->ch[ci];
+        C->pg0 = pg;
+        const uint32_t target = ci == 0 ? first : first + (uint32_t)((uint64_t)(objs - first) * ci / (rps_nch - 1));
+        uint32_t n = 0;
+        while (pg < np && ci < rps_nch && (ci == rps_nch - 1 || acc < target)) {
+            const uint32_t m = *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+            acc += m;
+            n += m;
+            pg++;
+        }
+        C->pg1 = pg;
+        C->n_all = C->n_vis = 0;
+        C->slots = 0;
+        S->cost[ci] = n + 1;
+        rps_reserve(C, n + 1);
+    }
+    S->on = 1;
+    rps_views++;
+    return 1;
+}
+/* after the batch: bounds, lists, count, in page order (here) */
+static void rps_join(Ctx *c, uint8_t *gm_)
+{
+    RpsView *S = &rps;
+    S->on = 0;
+    const uint64_t RP = rpu_seq[S->k];
+    const uint32_t v = S->v;
+    const float neg_max = hexf(0xfe7fffff);
+    float32x4_t vcc = vdupq_n_f32(0.0f), vce = vdupq_n_f32(neg_max);
+    uint32_t N = 0;
+    for (int ci = 0; ci < RPS_CH; ci++) {
+        const RpsChunk *C = &S->ch[ci];
+        for (uint32_t i = 0; i < C->n_vis; i++) {
+            const float *box = GP(C->vis_box[i]);
+            grow4(&vcc, &vce, vld1q_f32(box), vld1q_f32(box + 3));
+        }
+        N += C->n_vis;
+        rpu_thr[0].slots += C->slots;
+    }
+    {
+        float ab[8];
+        float *abm = GP(RP + 0xb0 + 0x18 * v);
+        memcpy(ab, S->ab, sizeof ab);
+        abm[0] = ab[0]; abm[1] = ab[1]; abm[2] = ab[2];
+        abm[3] = ab[4]; abm[4] = ab[5]; abm[5] = ab[6];
+        static int poison = -1;
+        if (poison < 0)
+            poison = getenv("MINA_POISON_ALLBOUNDS") != NULL;
+        if (poison)
+            for (int k = 0; k < 6; k++)
+                abm[k] = __builtin_nanf("");
+        float *vb = GP(RP + 0x150 + 0x18 * v);
+        vst1q_f32(ab, vcc);
+        vst1q_f32(ab + 4, vce);
+        vb[0] = ab[0]; vb[1] = ab[1]; vb[2] = ab[2];
+        vb[3] = ab[4]; vb[4] = ab[5]; vb[5] = ab[6];
+    }
+    const uint32_t cap = (uint32_t)lp(RP + 0x148);
+    const int nullsort = S->sortfn == 0x11e0ae4u;
+    if (N > cap || N > RPU_MAXN || nullsort || N < 2) {
+        /* in scan order, the lists growing where the scan grows them, then the sort as before */
+        if (N > cap || N > RPU_MAXN)
+            rps_fallback++;
+        const uint64_t saved_sp = c->sp;
+        c->sp = saved_sp - 0x80;
+        uint32_t n = 0, cp = cap;
+        uint32_t *keyl = GP(lp(RP + 0x1f0 + 8 * v));
+        uint8_t *objl = GP(lp(RP + 0x218 + 8 * v));
+        for (int ci = 0; ci < RPS_CH; ci++) {
+            const RpsChunk *C = &S->ch[ci];
+            for (uint32_t i = 0; i < C->n_vis; i++) {
+                if (n == cp) {
+                    c->x[0] = RP;
+                    c->x[1] = (uint64_t)n * 2;
+                    f_1e0ca0(c);
+                    cp = (uint32_t)lp(RP + 0x148);
+                    keyl = GP(lp(RP + 0x1f0 + 8 * v));
+                    objl = GP(lp(RP + 0x218 + 8 * v));
+                }
+                memcpy((uint8_t *)keyl + 4 * (size_t)n, &C->vis_key[i], 4);
+                const uint64_t o64 = C->vis_obj[i];
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+                n++;
+            }
+        }
+        c->sp = saved_sp;
+        if (!nullsort && N >= 2)
+            rpu_sort(gm_, RP, v, N, &rpu_thr[0]);
+    } else {
+        /* the ranges' runs merged: the smallest key first, a tie to the later range */
+        uint8_t *keyl = GP(lp(RP + 0x1f0 + 8 * v));
+        uint8_t *objl = GP(lp(RP + 0x218 + 8 * v));
+        uint32_t h[RPS_CH] = { 0 };
+        if (rps_nch == 2) {
+            const RpsChunk *A = &S->ch[0], *B = &S->ch[1];
+            const uint64_t *sa = A->srt, *sb = B->srt;
+            const uint32_t na = A->n_vis, nb = B->n_vis;
+            uint32_t x = 0, y = 0, n = 0;
+            while (x < na && y < nb) {
+                const uint32_t ka = (uint32_t)(sa[x] >> 32), kb = (uint32_t)(sb[y] >> 32);
+                uint32_t kk, o;
+                if (kb <= ka) {          /* a tie: the later range first */
+                    kk = kb;
+                    o = B->vis_obj[~(uint32_t)sb[y++]];
+                } else {
+                    kk = ka;
+                    o = A->vis_obj[~(uint32_t)sa[x++]];
+                }
+                memcpy(keyl + 4 * (size_t)n, &kk, 4);
+                const uint64_t o64 = o;
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+                n++;
+            }
+            for (; x < na; x++, n++) {
+                const uint32_t kk = (uint32_t)(sa[x] >> 32);
+                const uint64_t o64 = A->vis_obj[~(uint32_t)sa[x]];
+                memcpy(keyl + 4 * (size_t)n, &kk, 4);
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+            }
+            for (; y < nb; y++, n++) {
+                const uint32_t kk = (uint32_t)(sb[y] >> 32);
+                const uint64_t o64 = B->vis_obj[~(uint32_t)sb[y]];
+                memcpy(keyl + 4 * (size_t)n, &kk, 4);
+                memcpy(objl + 8 * (size_t)n, &o64, 8);
+            }
+        } else
+        for (uint32_t n = 0; n < N; n++) {
+            int best = -1;
+            uint32_t bk = 0;
+            for (int ci = RPS_CH - 1; ci >= 0; ci--) {
+                const RpsChunk *C = &S->ch[ci];
+                if (h[ci] == C->n_vis)
+                    continue;
+                const uint32_t kk = (uint32_t)(C->srt[h[ci]] >> 32);
+                if (best < 0 || kk < bk) {
+                    best = ci;
+                    bk = kk;
+                }
+            }
+            RpsChunk *C = &S->ch[best];
+            const uint32_t at = ~(uint32_t)C->srt[h[best]++];
+            memcpy(keyl + 4 * (size_t)n, &bk, 4);
+            const uint64_t o64 = C->vis_obj[at];
+            memcpy(objl + 8 * (size_t)n, &o64, 8);
+        }
+    }
+    memcpy(GP(RP + 0x1c8 + 8 * v), &(uint64_t){ N }, 8);
+}
+
 static void render_pass_update(Ctx *c)
 {
     GM_BEGIN;
@@ -3546,8 +3985,8 @@ static const uint32_t rpu_seq[26] = {
     0x604f200, 0x604e610, 0x60516a8, 0x604f460, 0x604f6c0, 0x604fb80, 0x604fde0, 0x604d6e8, 0x604f920,
     0x604d9c0, 0x604d460, 0x6050040, 0x6039ff0, 0x60453a0, 0x6045600, 0x6045140, 0x6045860,
 };
-typedef struct { uint8_t k, v, redo; uint32_t cost; } RpuUnit;
-static RpuUnit rpu_units[26 * 5];
+typedef struct { uint8_t k, v, redo, ch; uint32_t cost; } RpuUnit;   /* ch: a range of the split view (0xff: none) */
+static RpuUnit rpu_units[26 * 5 + 8];
 static uint8_t *rpu_pend[26];            /* each pass's inputs for its memo (rpu_gbuf serves one pass) */
 static uint32_t rpu_pend_cap[26], rpu_in_len[26];
 static uint64_t rpu_lists_before[26];
@@ -3566,7 +4005,7 @@ static volatile ParFn par_fn;
 /* job number << 22 | units << 11 | next unit */
 static volatile uint32_t par_claim;
 static volatile uint32_t par_ndone, par_by_worker;
-static int par_worker_on = -1;
+static int par_worker_on = -1;     /* (declared above: rps_setup) */
 static int par_take(uint32_t job)
 {
     uint32_t v = __atomic_load_n(&par_claim, __ATOMIC_ACQUIRE);
@@ -3645,6 +4084,8 @@ static void par_start(Ctx *c)
 #endif
 }
 volatile int g_par_active;     /* par_run with the worker (MINA_VERIFY_URF=2's log) */
+static int g_par_wait_on;         /* (MINA_RPU_SPLIT_AB) the game thread's instructions waiting for the worker */
+static uint64_t g_par_wait_ins;
 static void par_run(Ctx *c, ParFn fn, int n)
 {
     static uint32_t job;
@@ -3691,8 +4132,11 @@ static void par_run(Ctx *c, ParFn fn, int n)
     c->sp = sp;
     __atomic_fetch_add(&par_ndone, (uint32_t)mine, __ATOMIC_RELEASE);
     const uint64_t tb = bd ? bd_now() : 0;
+    const uint64_t wi0 = g_par_wait_on ? v3k_icount() : 0;
     while (__atomic_load_n(&par_ndone, __ATOMIC_ACQUIRE) < (uint32_t)n)
         __asm__ volatile("yield");
+    if (g_par_wait_on)
+        g_par_wait_ins += v3k_icount() - wi0;
     if (bd) {
         const uint64_t tc = bd_now();
         bd_par_us[tag] += tc - ta;
@@ -3711,6 +4155,15 @@ static void rpu_par_unit(Ctx *c, int i, int thr)
 {
     GM_BEGIN;
     RpuUnit *u = &rpu_units[i];
+    if (u->ch != 0xff) {
+        if (u->ch == 0x80)
+            rps_allbounds(gm_);
+        else
+            rps_scan(gm_, u->ch);
+        if (thr)
+            rpu_by_worker++;
+        return;
+    }
     const uint64_t saved_sp = c->sp, fr = saved_sp - 0x80;
     c->sp = fr;
     uint64_t t = 0;
@@ -3825,7 +4278,11 @@ static int rpu_batch(Ctx *c)
         return 0;
     GM_BEGIN;
     const uint64_t t0 = now_us();
-    int nu = 0;
+    int nu = 0, big = 0;
+    if (rps_ab < 0) {
+        rps_ab = getenv("MINA_RPU_SPLIT_AB") != NULL;
+        rps_ab_min = rps_ab ? atoi(getenv("MINA_RPU_SPLIT_AB")) : 0;
+    }
     for (int k = 0; k < 26; k++) {
         const uint64_t P = rpu_seq[k];
         rpu_did[k] = 0;
@@ -3850,6 +4307,8 @@ static int rpu_batch(Ctx *c)
         const uint32_t pages = (uint32_t)lp(P + 0x130), np = (uint32_t)lp(P + 0x138);
         for (uint32_t pg = 0; pg < np; pg++)
             objs += *(uint16_t *)GP(pages + 0x6660 + 2 * pg);
+        if (objs >= (uint32_t)rps_ab_min && objs >= RPS_MIN && rpu_known_sort((uint32_t)lp(P + 0x128)))
+            big = 1;
         if (!rpu_known_sort((uint32_t)lp(P + 0x128))) {
             rpu_run_pass(c, P);
             continue;
@@ -3858,18 +4317,33 @@ static int rpu_batch(Ctx *c)
         for (uint32_t v = 0; v < 5; v++) {
             if (!lp(P + 0x10 + 8 * v))
                 continue;
-            int at = nu++;
-            while (at && rpu_units[at - 1].cost < objs + 1) {    /* the biggest first, else in order */
-                rpu_units[at] = rpu_units[at - 1];
-                at--;
+            const int split = rps_setup(c, gm_, k, v, objs);
+            for (int ch = 0; ch < (split ? rps_nch + 1 : 1); ch++) {
+                const uint32_t cost = !split ? objs + 1 : ch < rps_nch ? rps.cost[ch] : objs / 4 + 1;
+                int at = nu++;
+                while (at && rpu_units[at - 1].cost < cost) {    /* the biggest first, else in order */
+                    rpu_units[at] = rpu_units[at - 1];
+                    at--;
+                }
+                rpu_units[at] = (RpuUnit){ (uint8_t)k, (uint8_t)v, 0,
+                                           !split ? 0xff : ch < rps_nch ? (uint8_t)ch : 0x80, cost };
             }
-            rpu_units[at] = (RpuUnit){ (uint8_t)k, (uint8_t)v, 0, objs + 1 };
         }
     }
     rpu_units_all += nu;
     const uint64_t t1 = now_us();
+    const uint64_t i1 = rps_ab > 0 ? v3k_icount() : 0;
+    g_par_wait_on = rps_ab > 0;
+    g_par_wait_ins = 0;
+    const uint32_t byw0 = rpu_by_worker;
     par_tag = 1;
     par_run(c, rpu_par_unit, nu);
+    if (rps.on) {
+        const uint64_t j0 = rps_ab > 0 ? v3k_icount() : 0;
+        rps_join(c, gm_);
+        if (rps_ab > 0)
+            rps_ab_join += v3k_icount() - j0;
+    }
     const uint64_t t2 = now_us();
     for (int u = 0; u < nu; u++)          /* the views whose lists were full on the worker */
         if (rpu_units[u].redo) {
@@ -3880,6 +4354,33 @@ static int rpu_batch(Ctx *c)
     const uint64_t t3 = now_us();
     rpu_t_pre += t1 - t0;
     rpu_t_mine += t2 - t1;
+    if (rps_ab > 0 && big) {
+        const int m = rps_ab_turn;
+        rps_ab_us[m] += t2 - t1;
+        rps_ab_ins[m] += v3k_icount() - i1 - g_par_wait_ins;
+        rps_ab_wait[m] += g_par_wait_ins;
+        rps_ab_units[m] += nu;
+        rps_ab_wunits[m] += rpu_by_worker - byw0;
+        if (++rps_ab_n[m] == 256 && rps_ab_n[!m] >= 256) {
+            rt_log("[rpu] split by turns, per batch with a big view: split %.3f ms, %.0f instructions on the game "
+                   "thread (the join %.0f); not split %.3f ms, %.0f instructions (%llu split views, %llu by the scan's order)\n",
+                   rps_ab_us[0] / 256000.0, rps_ab_ins[0] / 256.0, rps_ab_join / 256.0, rps_ab_us[1] / 256000.0,
+                   rps_ab_ins[1] / (double)rps_ab_n[1], (unsigned long long)rps_views, (unsigned long long)rps_fallback);
+            memset(rps_ab_us, 0, sizeof rps_ab_us);
+            memset(rps_ab_ins, 0, sizeof rps_ab_ins);
+            rt_log("[rpu]   waiting for the worker: split %.0f instructions, not split %.0f; units %.1f (worker %.1f) and %.1f "
+                   "(worker %.1f)\n", rps_ab_wait[0] / 256.0, rps_ab_wait[1] / (double)rps_ab_n[1], rps_ab_units[0] / 256.0,
+                   rps_ab_wunits[0] / 256.0, rps_ab_units[1] / (double)rps_ab_n[1], rps_ab_wunits[1] / (double)rps_ab_n[1]);
+            memset(rps_ab_wait, 0, sizeof rps_ab_wait);
+            memset(rps_ab_units, 0, sizeof rps_ab_units);
+            memset(rps_ab_wunits, 0, sizeof rps_ab_wunits);
+            memset(rps_ab_n, 0, sizeof rps_ab_n);
+            rps_ab_join = 0;
+        }
+    }
+    g_par_wait_on = 0;
+    if (rps_ab > 0)
+        rps_ab_turn = !rps_ab_turn;
     rpu_t_wait += t3 - t2;
     for (int k = 0; k < 26; k++) {
         const uint64_t P = rpu_seq[k];
