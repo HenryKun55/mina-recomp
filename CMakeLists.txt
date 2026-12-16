@@ -34,6 +34,7 @@ set(GEN_INPUTS
   ${CMAKE_SOURCE_DIR}/tools/recomp/simd.py
   ${CMAKE_SOURCE_DIR}/tools/analysis/macho.py
   ${CMAKE_SOURCE_DIR}/runtime/natives.txt
+  ${CMAKE_SOURCE_DIR}/runtime/natives_probe.txt
   ${CMAKE_SOURCE_DIR}/runtime/timed.txt
   ${CMAKE_SOURCE_DIR}/runtime/hot.txt
   ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt
@@ -57,6 +58,14 @@ if(MINA_MEMTRACE)
   set(MINA_GEN_MEMTRACE --memtrace ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt)
   add_compile_definitions(MINA_MEMTRACE=1)
 endif()
+# MINA_PROBE: a few of the game's functions passed through natives that count their guest
+# instructions (runtime/natives_probe.txt; MINA_PROBE=1 / MINA_ENEMY_STATS=1 at run time, Vita3K-icount)
+option(MINA_PROBE "build with the instruction-counting probes" OFF)
+set(MINA_GEN_PROBE "")
+if(MINA_PROBE)
+  set(MINA_GEN_PROBE --natives ${CMAKE_SOURCE_DIR}/runtime/natives_probe.txt)
+  add_compile_definitions(MINA_PROBE=1)
+endif()
 # MINA_HOT: functions that never ran in the profiles (not in runtime/hot.txt) compiled for size, apart
 option(MINA_HOT "separate the code that runs from the rest (runtime/hot.txt)" ${VITA})
 set(MINA_GEN_HOT "")
@@ -73,7 +82,7 @@ endif()
 execute_process(
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/recomp/gen.py ${MINA_EXE} ${GEN_DIR}
           --natives ${CMAKE_SOURCE_DIR}/runtime/natives.txt --timed ${CMAKE_SOURCE_DIR}/runtime/timed.txt
-          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT} ${MINA_GEN_MEMTRACE} ${MINA_GEN_JTAB}
+          ${MINA_GEN_PROFILE} ${MINA_GEN_HOT} ${MINA_GEN_MEMTRACE} ${MINA_GEN_JTAB} ${MINA_GEN_PROBE}
   RESULT_VARIABLE GEN_RESULT)
 if(NOT GEN_RESULT EQUAL 0)
   message(FATAL_ERROR "recompilation failed")

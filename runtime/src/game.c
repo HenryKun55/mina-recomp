@@ -8049,6 +8049,10 @@ done:
 static void phys_overlap(Ctx *c, int dry) { phys_overlap_v(c, dry, 1); }
 static void phys_overlap_v0(Ctx *c, int dry) { phys_overlap_v(c, dry, 0); }
 
+#ifdef MINA_PROBE
+static void phys_overlap0(Ctx *c) { phys_overlap(c, 0); }
+void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));    /* (MINA_PROBE) */
+#endif
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
     if (phys_rec_on < 0)
@@ -8063,7 +8067,11 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         phys_ic(c, phys_overlap, phys_overlap_v0, 0);
         return;
     }
+#ifdef MINA_PROBE
+    pr_probe(c, 40, "PhysicsManager::Overlap", phys_overlap0);
+#else
     phys_overlap(c, 0);
+#endif
 }
 
 /* ---- PhysicsManager::Sweep ---------------------------------------------------------------------
@@ -8524,6 +8532,9 @@ static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), co
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, calls[w], bad[w]);
 }
 
+#ifdef MINA_PROBE
+static void phys_sweep0(Ctx *c) { phys_sweep(c, 0); }
+#endif
 void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQueryListenerj(Ctx *c)
 {
     if (phys_rec_on < 0)
@@ -8536,7 +8547,11 @@ void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQ
         if (phys_ic_on > 0)
             phys_ic(c, phys_sweep, phys_sweep_v0, 1);
         else
+#ifdef MINA_PROBE
+            pr_probe(c, 41, "PhysicsManager::Sweep", phys_sweep0);
+#else
             phys_sweep(c, 0);
+#endif
     }
 }
 
@@ -10788,6 +10803,46 @@ static void uqi_init(void)
     rt_log("[uqi] ycUpdateQueue::Update in guest instructions; one counter read: %llu instructions\n",
            (unsigned long long)k);
 }
+/* by callback (its address): calls and instructions, the queue runs inside it apart (uqi_child:
+ * the instructions of the queue runs nested in the call under way) */
+typedef struct { uint32_t fn, n; uint64_t ins, nest; } UqiFn;
+static UqiFn uqi_fn[1024];
+static uint64_t uqi_child;
+static void uqi_fn_note(uint32_t fn, uint64_t ins)
+{
+    uint32_t h = (fn >> 2) * 0x9e3779b1u >> 22;
+    while (uqi_fn[h].fn && uqi_fn[h].fn != fn)
+        h = (h + 1) & 1023;
+    UqiFn *e = &uqi_fn[h];
+    e->fn = fn;
+    e->n++;
+    e->ins += ins - uqi_child;
+    e->nest += uqi_child;
+}
+static int uqi_fn_cmp(const void *a, const void *b)
+{
+    const UqiFn *x = a, *y = b;
+    return x->ins < y->ins ? 1 : x->ins > y->ins ? -1 : 0;
+}
+static void uqi_fn_report(uint32_t fx)
+{
+    static UqiFn t[1024];
+    int n = 0;
+    uint64_t all = 0;
+    for (int i = 0; i < 1024; i++)
+        if (uqi_fn[i].fn) {
+            t[n++] = uqi_fn[i];
+            all += uqi_fn[i].ins;
+        }
+    qsort(t, n, sizeof *t, uqi_fn_cmp);
+    rt_log("[uqi] callbacks by their own instructions (queue runs inside apart), %d kinds, %.0f a fixed update in all\n", n,
+           (double)all / fx);
+    for (int i = 0; i < n && i < 30; i++)
+        rt_log("[uqi]   fn %#010x (game %#llx) %7.1f calls %9.0f instr a fixed update (%.0f a call)%s%.0f\n", t[i].fn,
+               (unsigned long long)t[i].fn + 0xff000000ull, (double)t[i].n / fx, (double)t[i].ins / fx,
+               (double)t[i].ins / t[i].n, t[i].nest ? ", queues inside " : "", t[i].nest ? (double)t[i].nest / fx : 0.0);
+    memset(uqi_fn, 0, sizeof uqi_fn);
+}
 static void uqi_report(void)
 {
     const uint32_t fx = g_fixed_mono - uqi_fixed0;
@@ -10810,6 +10865,7 @@ static void uqi_report(void)
     memset(uqi_seg, 0, sizeof uqi_seg);
     memset(uqi_n, 0, sizeof uqi_n);
     memset(uqi_cb, 0, sizeof uqi_cb);
+    uqi_fn_report(fx);
     uqi_runs = uqi_pages = uqi_icmiss = 0;
     uqi_fixed0 = g_fixed_mono;
     uqi_frame0 = g_frames_mono;
@@ -10821,6 +10877,7 @@ static void uqi_report(void)
             const uint64_t n_ = v3k_icount();               \
             uqi_seg[k] += n_ - ilast - uqi_k;               \
             ilast = n_;                                     \
+            uqi_child = 0;                                  \
         }                                                   \
     } while (0)
 #define UQI_CB(k)                                           \
@@ -10828,6 +10885,7 @@ static void uqi_report(void)
         if (iq) {                                           \
             const uint64_t n_ = v3k_icount();               \
             uqi_cb[k] += n_ - ilast - uqi_k;                \
+            uqi_fn_note((uint32_t)fn, n_ - ilast - uqi_k);  \
             ilast = n_;                                     \
         }                                                   \
     } while (0)
@@ -11139,6 +11197,7 @@ static void uq_update(Ctx *c)
     const int iq = uqi_on && !on;
     uint64_t ilast = iq ? v3k_icount() : 0;
     int icat = UQI_SETUP;
+    const uint64_t irun0 = ilast, ich0 = uqi_child;
     if (iq && g_frames_mono - uqi_frame0 >= 100)
         uqi_report();
     if (iq)
@@ -11398,6 +11457,8 @@ static void uq_update(Ctx *c)
     f_1e5e34(c);
     c->sp = saved_sp;
     UQI_MARK(icat);
+    if (iq)
+        uqi_child = ich0 + (ilast - irun0) + uqi_k;     /* (this run, for the call it is in) */
     if (bdt) {
         const uint64_t t = bd_now();
         bq->tail_us += t - ttail;
@@ -13872,3 +13933,285 @@ static void uq_remove_item(Ctx *c)
     }
     rt_st64(GP(P + 0x10), cnt - 1);
 }
+
+#ifdef MINA_PROBE  /* (cmake -DMINA_PROBE=ON: runtime/natives_probe.txt) */
+/* ---- MINA_ENEMY_STATS=1 (Vita3K-icount.app): EnemyComponent::Update(float) in guest instructions
+ * by enemy (the component's vtable) and by the state it runs (its Update: the state machine's state
+ * at +0x2c0, vtable +8, at the call), logged every 100 fixed updates. The game's code runs. */
+void f_866828_orig(Ctx *c);
+typedef struct { uint32_t vt, st, n; uint64_t ins; } EcEnt;
+static EcEnt ec_t[512];
+static uint32_t ec_fixed0;
+static int ec_cmp(const void *a, const void *b)
+{
+    const EcEnt *x = a, *y = b;
+    return x->ins < y->ins ? 1 : x->ins > y->ins ? -1 : 0;
+}
+void nat__ZN14EnemyComponent6UpdateEf(Ctx *c)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_ENEMY_STATS") && v3k_icount_on();
+    if (!on) {
+        f_866828_orig(c);
+        return;
+    }
+    GM_BEGIN;
+    const uint64_t O = c->x[0];
+    const uint32_t vt = (uint32_t)lp(O), S = (uint32_t)lp(O + 0x2c0);
+    const uint32_t st = S ? (uint32_t)lp(lp(S) + 8) : 0;
+    const uint64_t i0 = v3k_icount();
+    f_866828_orig(c);
+    const uint64_t d = v3k_icount() - i0;
+    uint32_t h = (vt * 0x9e3779b1u ^ st * 0x85ebca6bu) >> 23;
+    while (ec_t[h].n && (ec_t[h].vt != vt || ec_t[h].st != st))
+        h = (h + 1) & 511;
+    ec_t[h].vt = vt;
+    ec_t[h].st = st;
+    ec_t[h].n++;
+    ec_t[h].ins += d;
+    const uint32_t fx = g_fixed_mono - ec_fixed0;
+    if (fx >= 100) {
+        static EcEnt t[512];
+        int n = 0;
+        uint64_t all = 0, calls = 0;
+        for (int i = 0; i < 512; i++)
+            if (ec_t[i].n) {
+                t[n++] = ec_t[i];
+                all += ec_t[i].ins;
+                calls += ec_t[i].n;
+            }
+        qsort(t, n, sizeof *t, ec_cmp);
+        rt_log("[enemy] EnemyComponent::Update: %.1f calls, %.0f instructions a fixed update (%u fixed updates)\n",
+               (double)calls / fx, (double)all / fx, fx);
+        for (int i = 0; i < n && i < 16; i++)
+            rt_log("[enemy]   vtable game %#llx state Update game %#llx: %.2f calls %.0f instr a fixed update (%.0f a call)\n",
+                   (unsigned long long)t[i].vt + 0xff000000ull, (unsigned long long)t[i].st + 0xff000000ull,
+                   (double)t[i].n / fx, (double)t[i].ins / fx, (double)t[i].ins / t[i].n);
+        memset(ec_t, 0, sizeof ec_t);
+        ec_fixed0 = g_fixed_mono;
+    }
+}
+
+/* ---- MINA_PROBE=1 (Vita3K-icount.app): a few of the game's functions passed through with their
+ * guest instructions counted: calls, inclusive and own (the probed functions they call taken off),
+ * by fixed update, logged every 100 fixed updates. The game's code runs. */
+typedef struct { const char *name; uint64_t n, ins, own; } Probe;
+enum { PR_MAX = 64 };
+static Probe pr_t[PR_MAX];
+static uint64_t pr_child;
+static int pr_on = -1;
+static uint32_t pr_fixed0;
+static int pr_cmp(const void *a, const void *b)
+{
+    const Probe *x = a, *y = b;
+    return x->own < y->own ? 1 : x->own > y->own ? -1 : 0;
+}
+static void pq_report(uint32_t fx);
+static void pr_report(void)
+{
+    const uint32_t fx = g_fixed_mono - pr_fixed0;
+    static Probe t[PR_MAX];
+    int n = 0;
+    for (int i = 0; i < PR_MAX; i++)
+        if (pr_t[i].n)
+            t[n++] = pr_t[i];
+    qsort(t, n, sizeof *t, pr_cmp);
+    rt_log("[probe] %u fixed updates (own instructions: the probed calls inside taken off)\n", fx);
+    for (int i = 0; i < n; i++)
+        rt_log("[probe]   %-44s %8.2f calls, %9.0f instr incl, %9.0f own a fixed update (%.0f / %.0f a call)\n", t[i].name,
+               (double)t[i].n / fx, (double)t[i].ins / fx, (double)t[i].own / fx, (double)t[i].ins / t[i].n,
+               (double)t[i].own / t[i].n);
+    pq_report(fx);
+    for (int i = 0; i < PR_MAX; i++)
+        pr_t[i].n = pr_t[i].ins = pr_t[i].own = 0;
+    pr_fixed0 = g_fixed_mono;
+}
+/* Overlap (40) and Sweep (41) under MINA_PROBE: each query's inputs hashed (the call's registers,
+ * its shapes and the boxes they point at, the segment, the listener's first 32 bytes); a query
+ * whose inputs were already seen in the same fixed update is a repeat. By the probed function
+ * that asked (the innermost one running): queries, repeats, their instructions. */
+static int pr_cur = -1;
+typedef struct { uint64_t n, rep, ins, rep_ins; } PqEnt;
+static PqEnt pq_t[2][PR_MAX + 1];
+static uint64_t pq_seen[512];
+static uint32_t pq_seen_n, pq_fixed;
+static uint64_t pq_mix(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static uint64_t pq_key(Ctx *c, int sweep)
+{
+    GM_BEGIN;
+    uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)sweep;
+    const uint64_t regs[6] = { c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5] };
+    h = pq_mix(h, regs, sizeof regs);
+    if (sweep)
+        h = pq_mix(h, &c->x[6], 8);
+    else
+        for (int i = 0; i < 3; i++)
+            h = pq_mix(h, &c->v[i], 4);
+    const uint32_t shapes = (uint32_t)c->x[2], n = (uint32_t)c->x[3];
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        const uint32_t e = shapes + 40 * i;
+        h = pq_mix(h, GP(e), 40);
+    }
+    if (sweep)
+        h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
+    const uint32_t lis = (uint32_t)(sweep ? c->x[5] : c->x[4]);
+    if (lis)
+        h = pq_mix(h, GP(lis), 32);
+    return h;
+}
+static uint64_t pq_loose(Ctx *c, int sweep)
+{
+    GM_BEGIN;
+    uint64_t h = 0x84222325cbf29ce4ull ^ (uint64_t)sweep;
+    const uint32_t r[4] = { (uint32_t)c->x[1], (uint32_t)c->x[3], (uint32_t)(sweep ? c->x[6] : c->x[5]), 0 };
+    h = pq_mix(h, r, sizeof r);
+    if (sweep)
+        h = pq_mix(h, GP((uint32_t)c->x[4]), 24);
+    else
+        for (int i = 0; i < 3; i++)
+            h = pq_mix(h, &c->v[i], 4);
+    return h;
+}
+static uint64_t pq_lseen[512];
+static uint32_t pq_lseen_n;
+static uint64_t pq_lrep[2][PR_MAX + 1];
+static void pq_note_loose(int sweep, int par, uint64_t key)
+{
+    if (pq_fixed != g_fixed_mono)
+        pq_lseen_n = 0;
+    for (uint32_t i = 0; i < pq_lseen_n; i++)
+        if (pq_lseen[i] == key) {
+            pq_lrep[sweep][par < 0 ? PR_MAX : par]++;
+            return;
+        }
+    if (pq_lseen_n < 512)
+        pq_lseen[pq_lseen_n++] = key;
+}
+static void pq_note(int sweep, int par, uint64_t key, uint64_t ins)
+{
+    if (pq_fixed != g_fixed_mono) {
+        pq_fixed = g_fixed_mono;
+        pq_seen_n = 0;
+    }
+    int rep = 0;
+    for (uint32_t i = 0; i < pq_seen_n; i++)
+        if (pq_seen[i] == key) {
+            rep = 1;
+            break;
+        }
+    if (!rep && pq_seen_n < 512)
+        pq_seen[pq_seen_n++] = key;
+    PqEnt *e = &pq_t[sweep][par < 0 ? PR_MAX : par];
+    e->n++;
+    e->ins += ins;
+    if (rep) {
+        e->rep++;
+        e->rep_ins += ins;
+    }
+}
+static void pq_report(uint32_t fx)
+{
+    for (int s = 0; s < 2; s++)
+        for (int k = 0; k <= PR_MAX; k++) {
+            PqEnt *e = &pq_t[s][k];
+            if (!e->n)
+                continue;
+            rt_log("[probe]   %s asked by %-36s %6.2f a fixed update (%.0f instr), repeats %.2f (%.0f instr), same mask/count/position %.2f\n",
+                   s ? "Sweep  " : "Overlap", k < PR_MAX && pr_t[k].name ? pr_t[k].name : "(no probe)",
+                   (double)e->n / fx, (double)e->ins / fx, (double)e->rep / fx, (double)e->rep_ins / fx,
+                   (double)pq_lrep[s][k] / fx);
+            memset(e, 0, sizeof *e);
+            pq_lrep[s][k] = 0;
+        }
+}
+static inline void pr_run(Ctx *c, int k, const char *name, void (*orig)(Ctx *))
+{
+    if (pr_on < 0) {
+        pr_on = getenv("MINA_PROBE") && v3k_icount_on();
+        pr_fixed0 = g_fixed_mono;
+    }
+    if (!pr_on) {
+        orig(c);
+        return;
+    }
+    const uint64_t ch0 = pr_child;
+    pr_child = 0;
+    const int par = pr_cur;
+    const uint64_t key = k == 40 || k == 41 ? pq_key(c, k == 41) : 0;
+    if (k == 40 || k == 41)
+        pq_note_loose(k == 41, par, pq_loose(c, k == 41));
+    pr_cur = k;
+    const uint64_t i0 = v3k_icount();
+    orig(c);
+    const uint64_t d = v3k_icount() - i0;
+    pr_cur = par;
+    if (k == 40 || k == 41)
+        pq_note(k == 41, par, key, d);
+    Probe *p = &pr_t[k];
+    p->name = name;
+    p->n++;
+    p->ins += d;
+    p->own += d - pr_child;
+    pr_child = ch0 + d;
+    if (g_fixed_mono - pr_fixed0 >= 100)
+        pr_report();
+}
+void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *))
+{
+    pr_run(c, k, name, fn);
+}
+#define PROBE(k, sym, addr, name)                                  \
+    void f_##addr##_orig(Ctx *c);                                  \
+    void nat_##sym(Ctx *c) { pr_run(c, k, name, f_##addr##_orig); }
+PROBE(0, _ZN19CombatTargetTracker9SearchDirEP13SearchDirInfo, 7dff94, "CombatTargetTracker::SearchDir")
+PROBE(1, _ZN19CombatTargetTracker10FindTargetEb, 7dd2b0, "CombatTargetTracker::FindTarget")
+PROBE(2, _ZN19CombatTargetTracker11FindClosestE6ycVec3, 7ddcb0, "CombatTargetTracker::FindClosest")
+PROBE(3, _ZN19CombatTargetTracker14GetDirToTargetERK6ycVec3S2_S2_, 7df590, "CombatTargetTracker::GetDirToTarget")
+PROBE(4, _ZN11PhysicsUtil14IsGroundAroundEP16PhysicsComponentRK6ycAABByy6ycVec3S5_RS5_Pjbj22CollisionLayerPriorityybbb, 97b8c4, "PhysicsUtil::IsGroundAround")
+PROBE(5, _ZN14EnemyComponent11UpdateStateEv, 8613dc, "EnemyComponent::UpdateState")
+PROBE(6, _ZN13GameComponent12UpdateFacingEv, 9aca34, "GameComponent::UpdateFacing")
+PROBE(7, _ZN16FurryWalkerEnemy11UpdateStateEv, 506250, "FurryWalkerEnemy::UpdateState")
+PROBE(8, _ZN13MandrakeEnemy11UpdateStateEv, 8b4940, "MandrakeEnemy::UpdateState")
+PROBE(9, _ZN19CombatTargetTracker16IsTargetInGroundEf, 7dfbec, "CombatTargetTracker::IsTargetInGround")
+PROBE(10, _ZN12StateMachine6UpdateEf, ad90ec, "StateMachine::Update")
+PROBE(11, _ZN19CombatTargetTracker18IsTargetDetectableEv, 7dd84c, "CombatTargetTracker::IsTargetDetectable")
+PROBE(12, _ZN19CombatTargetTracker19GetDistanceToTargetEbRK6ycVec3, 7dda4c, "CombatTargetTracker::GetDistanceToTarget")
+PROBE(13, _ZN11PhysicsUtil11IsWallSweepEP16PhysicsComponenty6ycVec3S2_PS2_PfbP6ycAABBP20PhysicsQueryListener, 979c10, "PhysicsUtil::IsWallSweep")
+PROBE(14, _ZN6Player16UpdateLocomotionEf, a2bb0c, "Player::UpdateLocomotion")
+PROBE(15, _ZN12_GLOBAL__N_116IsGroundInternalERN11PhysicsUtil15IsGroundOptionsE, 97aac8, "IsGroundInternal")
+PROBE(16, _ZNK6Player8IsInWallERNS_13IsInWallParamE, a1d404, "Player::IsInWall")
+PROBE(17, _ZN6Player18UpdateInteractableEP17InteractComponent, a2f138, "Player::UpdateInteractable")
+PROBE(18, _ZN11LongNoseNPC16IsInLongNoseDropEP5World6ycVec3, 333fe8, "LongNoseNPC::IsInLongNoseDrop")
+PROBE(19, _ZNK16PhysicsComponent7GetAABBEbj, 96b63c, "PhysicsComponent::GetAABB")
+PROBE(20, _ZN10AnimNumber12UpdateDigitsEb, 564c18, "AnimNumber::UpdateDigits")
+PROBE(21, _ZN9HealthBar6UpdateEf, 2c2004, "HealthBar::Update")
+PROBE(22, _ZN9PlayerHUD11UpdateMoneyEb, a45e3c, "PlayerHUD::UpdateMoney")
+PROBE(23, _ZN9PlayerHUD16UpdateTwoSidearmEb, a467a8, "PlayerHUD::UpdateTwoSidearm")
+PROBE(24, _ZN16PlayerHUDLevelUp13UpdateLevelUpEb, 60a160, "PlayerHUDLevelUp::UpdateLevelUp")
+PROBE(25, _ZN8HUDTimer10UpdateTimeEv, 2f82d8, "HUDTimer::UpdateTime")
+PROBE(26, _ZN13EquipmentSlot15UpdateItemShakeEf, 22da2c, "EquipmentSlot::UpdateItemShake")
+PROBE(27, _ZN13EquipmentSlot15UpdateItemCountEb, 22cdf4, "EquipmentSlot::UpdateItemCount")
+PROBE(28, _ZN13EquipmentSlot14UpdateItemTypeEb, 22bf74, "EquipmentSlot::UpdateItemType")
+PROBE(29, _ZN9PlayerHUD18UpdateEquipmentPosEv, a460dc, "PlayerHUD::UpdateEquipmentPos")
+PROBE(30, _ZN15ycTextComponent8SetTextFEPKcz, 1c0f74, "ycTextComponent::SetTextF")
+PROBE(31, _ZN18ycTextRenderObject7SetTextEPKcij, 1c6604, "ycTextRenderObject::SetText")
+PROBE(32, _ZN9PlayerHUD6UpdateEP20ycUpdateQueueContext, a41cf0, "PlayerHUD::Update")
+PROBE(33, _ZN9PlayerHUD12UpdateWeaponEb, a47dac, "PlayerHUD::UpdateWeapon")
+PROBE(34, _ZN9PlayerHUD11UpdateBeastEb, a46a8c, "PlayerHUD::UpdateBeast")
+PROBE(35, _ZN6Player7CanJumpEb, a1dc44, "Player::CanJump")
+PROBE(36, _ZN19CombatTargetTracker6UpdateEP20ycUpdateQueueContext, 7dc9a8, "CombatTargetTracker::Update")
+PROBE(42, _ZN6Player15UpdateTowerMoveEv, a2f94c, "Player::UpdateTowerMove")
+PROBE(43, _ZN6Player20ProcessBurrowWallHitEv, a3000c, "Player::ProcessBurrowWallHit")
+PROBE(44, _ZNK6Player11GetInputDirEbRK6ycVec3, a08c18, "Player::GetInputDir")
+PROBE(45, _ZN6Player18UpdateMoveTurnLerpE6ycVec3fffffbf, a1039c, "Player::UpdateMoveTurnLerp")
+PROBE(46, _ZN19CombatTargetTracker15IsTargetInRangeERKNS_9AggroInfoEibb, 7dd074, "CombatTargetTracker::IsTargetInRange")
+PROBE(47, _ZN19CombatTargetTracker15SetupAggroBoxesEP10SpawnPointPNS_9AggroInfoEPKcPb, 7dcb4c, "CombatTargetTracker::SetupAggroBoxes")
+PROBE(48, _ZN9HealthBar12UpdateHealthEv, 2c079c, "HealthBar::UpdateHealth")
+#endif
