@@ -176,3 +176,7 @@ __ZN18ycPaletteComponent10SetDefaultEv
 
 # The cutter anims (runtime/src/anim.c)
 __ZN17ycCutterAnimFrame9InitVertsEv
+
+# Property lookups by name (runtime/src/props.c)
+__ZNK21ycCutterAnimComponent11GetPropertyEjii
+__ZNK9SpawnBase11GetPropertyEPKc11ycStringRef
