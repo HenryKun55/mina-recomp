@@ -5674,7 +5674,21 @@ static void cmdlist_draw_call(Ctx *c)
 
 /* MINA_VERIFY_CUTTER: each sprite's draw call made by both, captured at
  * ycRenderCmdList::DrawCall (not drawn), compared (the struct but its constant
- * pointers, and the 0x100 bytes of constants), then the native's is drawn */
+ * pointers, and the 0x100 bytes of constants), then the native's is drawn.
+ * The constants are the next 0x100 bytes of the command list's memory, and
+ * neither writes all of them: 0x68..0x6f and 0x80..0xff never, 0x70..0x77 only
+ * with a second palette (O+0xe8) or a UV rect (O+0x98 < O+0x9c), 0x78..0x7f
+ * only with the rect (the game's code: the stores to x22+112..124 at d5cf8 and
+ * d5d18..d5d40). What is there is what an earlier frame left in that memory,
+ * different for the two runs (each takes its own 0x100 bytes): so before each
+ * run those bytes are filled with the same pattern, and all 0x100 compared
+ * (a run that makes a new block of memory first: not filled, those bytes left
+ * out). Before this, ~20% of sprites differed in 0x78..0x7f (constants byte
+ * 0x7e): the leftovers, not the native. Whether each draws (the list it draws
+ * to, 0: none) is compared too, and only a draw the native made is drawn: the
+ * list was left from the last sprite, and a sprite that draws nothing drew a
+ * zeroed draw call (the renderer then read through its null pointers: the
+ * invalid reads of MINA_VERIFY_CUTTER runs). */
 void f_1df70c_orig(Ctx *c);
 static int cutter_capture;           /* 1, 2: the call that DrawCall records */
 static uint8_t cutter_dc[2][0x220], cutter_k[2][0x100];
@@ -5692,6 +5706,20 @@ void nat__ZN15ycRenderCmdList8DrawCallEPK16ycRenderDrawCall(Ctx *c)
     }
     cmdlist_draw_call(c);
 }
+/* the constants' 0x100 bytes the next sprite will take, filled with a pattern;
+ * 0 when it will make a new block (as cutter_render decides) */
+static int cutter_prefill(void)
+{
+    GM_BEGIN;
+    const uint64_t cl = lp(0x6039f88), blk = lp(cl + 0x50);
+    if (!blk)
+        return 0;
+    const uint64_t cb = lp(blk + 8);
+    if (!(blk - cb + 0x80000 > 0xff))
+        return 0;
+    memset(GP(cb), 0xa5, 0x100);
+    return 1;
+}
 void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
 {
     static int verify = -1;
@@ -5701,13 +5729,17 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
         cutter_render(c);
         return;
     }
-    static uint32_t checked, bad;
+    static uint32_t checked, bad, unfilled;
     cutter_direct = 0;
     Ctx save = *c;
     memset(cutter_dc, 0, sizeof cutter_dc);
+    memset(cutter_list, 0, sizeof cutter_list);   /* (was left from the last sprite: one that draws
+                                                   * nothing then drew a zeroed draw call) */
+    const int pf0 = cutter_prefill();
     cutter_capture = 1;
     cutter_render(c);
     *c = save;
+    const int pf1 = cutter_prefill();
     cutter_capture = 2;
     f_d589c_orig(c);
     cutter_capture = 0;
@@ -5717,10 +5749,11 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
     memcpy(b, cutter_dc[1], sizeof b);
     memset(a + 0x50, 0, 16);         /* the constants' block and address */
     memset(b + 0x50, 0, 16);
-    memset(cutter_k[0] + 0x68, 0, 8);   /* written by neither (SetOnDrawCall writes 0x60..0x67) */
-    memset(cutter_k[1] + 0x68, 0, 8);
-    memset(cutter_k[0] + 0x80, 0, 0x80);
-    memset(cutter_k[1] + 0x80, 0, 0x80);
+    if (!pf0 || !pf1) {                    /* not filled: the bytes neither writes left out */
+        unfilled++;
+        memset(cutter_k[0] + 0x68, 0, 0x98);
+        memset(cutter_k[1] + 0x68, 0, 0x98);
+    }
     if ((memcmp(a, b, sizeof a) || memcmp(cutter_k[0], cutter_k[1], 0x100) || cutter_list[0] != cutter_list[1]) &&
         bad++ < 10) {
         int i = 0;
@@ -5733,8 +5766,9 @@ void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx
                i < 0x220 ? a[i] : 0, i < 0x220 ? b[i] : 0, j);
     }
     if ((checked & 0x3ff) == 0)
-        rt_log("[verify] cutter render: %u checked, %u differ\n", checked, bad);
-    if (cutter_dc[0][0] || cutter_list[0]) {     /* the native's draw call, drawn */
+        rt_log("[verify] cutter render: %u checked, %u differ (%u with the constants not filled: 0x68..0xff "
+               "left out)\n", checked, bad, unfilled);
+    if (cutter_list[0]) {     /* the native's draw call, drawn (if it made one) */
         memcpy(G(save.sp - 0x2b0 + 0x40), cutter_dc[0], 0x220);
         c->x[0] = cutter_list[0];
         c->x[1] = save.sp - 0x2b0 + 0x40;
