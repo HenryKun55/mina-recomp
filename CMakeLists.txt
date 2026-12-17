@@ -239,6 +239,8 @@ if(VITA)
   # room after the code for vita-elf-create's SCE data (4 KiB+): without it the link fails when
   # the code happens to end just short of a 64 KiB boundary ("segment 1 overlaps")
   target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000)
+  # the renderer's and the game thread's reent and pthread_t kept (runtime/src/threads.c)
+  target_link_options(mina PRIVATE -Wl,--wrap=__getreent -Wl,--wrap=pthread_self)
   # MINA_FASTMEM_AB (runtime/src/fastmem.c): the copies before and now by turns of 32 frames
   if(MINA_FASTMEM_AB)
     set_property(SOURCE runtime/src/fastmem.c runtime/src/metal_enc.c APPEND PROPERTY COMPILE_DEFINITIONS MINA_FASTMEM_AB=1)
@@ -266,7 +268,9 @@ if(VITA)
       math(EXPR HLE_I "${HLE_I} + 1")
     endforeach()
     file(WRITE ${GEN_DIR}/hlecount_list.h "${HLE_H}")
-    target_link_options(mina PRIVATE -Wl,--wrap=__getreent -Wl,--wrap=free)
+    target_link_options(mina PRIVATE -Wl,--wrap=free -Wl,--wrap=vitasdk_get_tls_data
+      -Wl,--wrap=vitasdk_get_pthread_data -Wl,--wrap=pthread_getspecific
+      -Wl,--wrap=getenv -Wl,--wrap=snprintf)
     set_source_files_properties(runtime/src/hlecount.c PROPERTIES COMPILE_OPTIONS "-marm"
       COMPILE_DEFINITIONS MINA_HLECOUNT=1)
   endif()
