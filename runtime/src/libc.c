@@ -239,29 +239,94 @@ static int lazy_candidate(const char *path)
            st.st_size > (16 << 20);
 }
 
+uint64_t a_now(void);
 /* Moves the bank's Ogg pointers into its window (after the engine parsed it). */
 void lazy_fixup(void)
 {
     pthread_mutex_lock(&lazy_lock);
+    static int tr = -1;
+    if (tr < 0)
+        tr = getenv("MINA_AUDIOTRACE") != NULL;
+    if (tr)
+        for (int i = 0; i < nlazy; i++)
+            rt_log("[atrace]   lazy_fixup: %s data %#x loaded %u fixed %d\n", lazy[i].path, lazy[i].data,
+                   lazy[i].loaded, lazy[i].fixed);
+    static int delay = -1;          /* (tests) MINA_LAZY_DELAY_US: the card's checks below slower too */
+    if (delay < 0) {
+        const char *v = getenv("MINA_LAZY_DELAY_US");
+        delay = v ? atoi(v) : 0;
+    }
     for (int i = 0; i < nlazy; i++) {
         LazyBlob *b = &lazy[i];
         if (!b->data || b->fixed)
             continue;
         b->fixed = 1;
+        /* Every word of the prefix that points into the bank is a candidate: one that points into
+         * the prefix itself is checked there, in memory (7756 of defaultsfx's 8180); the others
+         * on the card in the file's order, 4 KiB a read for the ones close by. Before, a pread
+         * of 4 bytes each: on the console 7.6 s for the three banks (06.55 to 14.23), with the
+         * banks' lock held: every LoadEvents / CacheEvents waited (all three loader threads),
+         * and the intro played without its music */
+        const uint64_t f0 = a_now();
         int moved = 0;
+        uint32_t ncand = 0, nmem = 0, nread = 0, cap = 0;
+        struct { uint32_t a, off; } *cand = NULL;
         uint32_t lo = (b->data + 7) & ~7u, hi = b->data + b->loaded;
         for (uint32_t a = lo; a + 8 <= hi; a += 8) {
             uint64_t v = rt_ld64(G(a));
             if (v < b->data || v >= (uint64_t)b->data + b->size)
                 continue;
-            uint64_t off = v - b->data;
-            char magic[4];
-            if (pread(b->fd, magic, 4, (off_t)off) == 4 && memcmp(magic, "OggS", 4) == 0) {
-                rt_st64(G(a), (uint64_t)b->win + off);
+            const uint32_t off = (uint32_t)(v - b->data);
+            ncand++;
+            if ((uint64_t)off + 4 <= b->loaded) {
+                nmem++;
+                if (memcmp(G(b->data + off), "OggS", 4) == 0) {
+                    rt_st64(G(a), (uint64_t)b->win + off);
+                    moved++;
+                }
+                continue;
+            }
+            if (ncand > cap) {
+                cap = cap ? 2 * cap : 4096;
+                cand = realloc(cand, cap * sizeof *cand);
+            }
+            cand[ncand - nmem - 1].a = a;
+            cand[ncand - nmem - 1].off = off;
+        }
+        const uint32_t nc = ncand - nmem;
+        /* (insertion sort by offset: the prefix's pointers come mostly in order) */
+        for (uint32_t k = 1; k < nc; k++) {
+            const uint32_t ka = cand[k].a, ko = cand[k].off;
+            uint32_t j = k;
+            while (j && cand[j - 1].off > ko) {
+                cand[j] = cand[j - 1];
+                j--;
+            }
+            cand[j].a = ka;
+            cand[j].off = ko;
+        }
+        enum { FIXBLK = 4u << 10 };
+        uint8_t *buf = nc ? malloc(FIXBLK) : NULL;
+        uint32_t bo = 0, blen = 0;
+        for (uint32_t k = 0; k < nc && buf; k++) {
+            const uint32_t off = cand[k].off;
+            if (!blen || off < bo || off + 4 > bo + blen) {
+                if (delay)
+                    usleep(delay);
+                const ssize_t r = pread(b->fd, buf, FIXBLK, (off_t)off);
+                bo = off;
+                blen = r > 0 ? (uint32_t)r : 0;
+                nread++;
+            }
+            if (off + 4 <= bo + blen && memcmp(buf + (off - bo), "OggS", 4) == 0) {
+                rt_st64(G(cand[k].a), (uint64_t)b->win + off);
                 moved++;
             }
         }
-        rt_log("[lazy] %s: %d streams on the card\n", b->path, moved);
+        free(buf);
+        free(cand);
+        rt_log("[lazy] %s: %d streams on the card (%u pointers into it: %u checked in memory, %u on the card "
+               "in %u reads; %.1f ms)\n", b->path, moved, ncand, nmem, nc, nread, (a_now() - f0) / 1000.0);
     }
     pthread_mutex_unlock(&lazy_lock);
 }
@@ -282,6 +347,13 @@ static pthread_mutex_t lzc_lock = PTHREAD_MUTEX_INITIALIZER;
  * reads as zeros (vorbisfile skips it) and says why. */
 static ssize_t lazy_pread_fd(LazyBlob *b, void *dst, uint32_t n, uint32_t off)
 {
+    static int delay = -1;          /* (tests) MINA_LAZY_DELAY_US=n: each read of the card n us slower */
+    if (delay < 0) {
+        const char *v = getenv("MINA_LAZY_DELAY_US");
+        delay = v ? atoi(v) : 0;
+    }
+    if (delay)
+        usleep(delay);
     ssize_t r = pread(b->fd, dst, n, (off_t)off);
     for (int t = 0; t < 3 && r != (ssize_t)n; t++) {
         const int e = errno;
@@ -297,19 +369,30 @@ static ssize_t lazy_pread_fd(LazyBlob *b, void *dst, uint32_t n, uint32_t off)
     }
     return r;
 }
+/* (MINA_AUDIOTRACE, audio.c's report) the card's reads for the banks: count, time, the longest,
+ * and the time spent waiting for lzc_lock (another thread's read) */
+uint64_t g_lz_reads, g_lz_us, g_lz_max, g_lz_wait_us, g_lz_hits;
+uint64_t a_now(void);
 static void lazy_pread(int bi, uint32_t off, uint8_t *dst, uint32_t n)
 {
     LazyBlob *b = &lazy[bi];
+    const uint64_t lw0 = a_now();
     static int direct = -1;                    /* MINA_LAZY_DIRECT: every read straight from the card */
     if (direct < 0)
         direct = getenv("MINA_LAZY_DIRECT") != NULL;
     if (direct || n >= LAZY_BLOCK) {           /* a big read: straight from the card */
         const ssize_t r = lazy_pread_fd(b, dst, n, off);
+        const uint64_t d = a_now() - lw0;
+        __atomic_add_fetch(&g_lz_reads, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_lz_us, d, __ATOMIC_RELAXED);
+        if (d > g_lz_max)
+            g_lz_max = d;
         if (r != (ssize_t)n)
             memset(dst + (r > 0 ? r : 0), 0, n - (r > 0 ? (uint32_t)r : 0));
         return;
     }
     pthread_mutex_lock(&lzc_lock);
+    g_lz_wait_us += a_now() - lw0;
     while (n) {
         const uint32_t blk = off & ~(LAZY_BLOCK - 1);
         int k = -1, old = 0, bad = 0;
@@ -327,13 +410,21 @@ static void lazy_pread(int bi, uint32_t off, uint8_t *dst, uint32_t n)
                 lzc[k].buf = malloc(LAZY_BLOCK);
             const uint64_t left = b->size > blk ? b->size - blk : 0;
             const uint32_t want = left < LAZY_BLOCK ? (uint32_t)left : LAZY_BLOCK;
+            const uint64_t r0 = a_now();
             const ssize_t r = lazy_pread_fd(b, lzc[k].buf, want, blk);
+            const uint64_t d = a_now() - r0;
+            g_lz_reads++;
+            g_lz_us += d;
+            if (d > g_lz_max)
+                g_lz_max = d;
             lzc[k].blob = bi;
             lzc[k].off = blk;
             lzc[k].len = r > 0 ? (uint32_t)r : 0;
             if (r != (ssize_t)want)
                 bad = 1;                       /* not kept: the next read tries the card again */
         }
+        else
+            g_lz_hits++;
         lzc[k].used = ++lzc_tick;
         const uint32_t in = off - blk;
         uint32_t take = LAZY_BLOCK - in < n ? LAZY_BLOCK - in : n;
