@@ -11731,6 +11731,31 @@ static void spm_log(void)
 }
 #if defined(MINA_PROFILE)
 int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
+/* MINA_CP_CB=<the callback's Mac address, e.g. 0x10071fab4>: the call profile of each call the update
+ * queue makes of it (a -DMINA_PROFILE=ON build, the icount Vita3K) */
+static uint64_t cp_cb = ~0ull, cp_cb_fn;
+static int cp_cb_on(uint64_t fn)
+{
+    if (__builtin_expect(cp_cb == ~0ull, 0)) {
+        const char *e = getenv("MINA_CP_CB");
+        cp_cb = e ? strtoull(e, NULL, 0) - 0xff000000ull : 0;
+    }
+    return cp_cb && fn == cp_cb;
+}
+static void cp_cb_run(Ctx *c) { rt_call(c, cp_cb_fn); }
+static void cp_cb_call(Ctx *c, uint64_t fn)
+{
+    static char what[40];
+    if (!what[0])
+        snprintf(what, sizeof what, "callback %#llx", (unsigned long long)(fn + 0xff000000ull));
+    extern int g_cp_arm;
+    cp_cb_fn = fn;
+    g_cp_arm = (int)(g_fixed_mono & 1);     /* (on and off by fixed updates: all of one's calls alike) */
+    const int done = cp_window(c, what, cp_cb_run);
+    g_cp_arm = -1;
+    if (!done)
+        rt_call(c, fn);
+}
 #endif
 static void sp_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
 {
@@ -13602,6 +13627,11 @@ static void uq_update(Ctx *c)
                 } else {
                     UQI_SET(UQI_IC);
                     UQI_MARK(icat);
+#if defined(MINA_PROFILE)
+                    if (__builtin_expect(cp_cb_on(fn), 0))
+                        CBX(cp_cb_call(c, fn));
+                    else
+#endif
                     CBX(RT_CALL_IC(c, fn, ic[(uint32_t)fn >> 2 & 255]));
                     UQI_CB(icat);
                 }
