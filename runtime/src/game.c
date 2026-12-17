@@ -9899,6 +9899,12 @@ void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));    /* (MINA_P
 #endif
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
+#ifdef MINA_MEMTRACE
+    {   /* MINA_SLOTWATCH (memtrace.c): the pools' writers */
+        void sw_pools(uint64_t T);
+        sw_pools(c->x[0]);
+    }
+#endif
     if (__builtin_expect(ov_pld < 0, 0)) {
         const char *e = getenv("MINA_OV_PLD");
         ov_pld = e && atoi(e) > 0;

@@ -134,8 +134,183 @@ const uint8_t *mt_ulog_end(size_t *len)
     return g_ulog_full ? NULL : g_ulog;
 }
 
+/* ---- MINA_SLOTWATCH=1 (a MINA_MEMTRACE build, natives off: MINA_NO_NATIVES=1
+ * MINA_KEEP_NATIVES=PhysicsManager7Overlap): every write, from any thread, into PhysicsManager's
+ * slot pools (the 64-byte slots PhysicsManager::Overlap scans, and the pools' live bitmaps) counted
+ * by the host code that made it (the return address into the recompiled function or native that
+ * stored) and the slot field (offset in the slot, 0x40 for a bitmap word). The pools are taken from
+ * the PhysicsManager each Overlap call is given (sw_pools, from Overlap's native). Logged every 600
+ * fixed updates as "[slotwatch]" lines; tools: nm on the ELF maps the addresses. */
+static int g_sw_on = -1;
+static uint8_t *g_sw_page;          /* guest 4 KB pages holding a pool part: bit per page */
+typedef struct { uint32_t a, len, kind; uint8_t *shadow; uint32_t *seen; } SwRange;     /* kind 0: slots, 1: bitmap */
+static SwRange g_sw_r[256];
+static int g_sw_n;
+static uint32_t g_sw_T;
+enum { SWH = 4096 };
+static uint32_t g_sw_key_ra[SWH], g_sw_key_f[SWH], g_sw_cnt[SWH];
+static uint32_t g_sw_lost, g_sw_writes, g_sw_frames;
+/* the check that nothing writes unseen (a native's own stores): at each Overlap call, every word of
+ * the pools compared with its copy from the call before; a word that changed with no store seen
+ * into it in between is counted by field ("unseen"). The copies are made again when the pools
+ * change (that call not compared). */
+static uint64_t g_sw_cmp, g_sw_changed, g_sw_unseen;
+static uint32_t g_sw_unseen_f[0x41];
+static volatile int g_sw_lock;
+static void sw_mark(uint32_t a, uint32_t len, uint32_t kind)
+{
+    if (g_sw_n >= 256 || !len)
+        return;
+    uint8_t *sh = malloc(len);
+    uint32_t *sn = calloc((len / 4 + 31) / 32, 4);
+    if (!sh || !sn) {
+        free(sh);
+        free(sn);
+        return;
+    }
+    memcpy(sh, g_mem + a, len);
+    g_sw_r[g_sw_n++] = (SwRange){ a, len, kind, sh, sn };
+    for (uint32_t pg = a >> 12; pg <= (a + len - 1) >> 12; pg++)
+        g_sw_page[pg >> 3] |= 1u << (pg & 7);
+}
+static inline uint64_t swl64(uint32_t a) { uint64_t v; memcpy(&v, g_mem + a, 8); return v; }
+static inline uint32_t swl32(uint32_t a) { uint32_t v; memcpy(&v, g_mem + a, 4); return v; }
+/* the pools of PhysicsManager T, as Overlap walks them (12 buckets of pools; nw words of 64 slots) */
+void sw_pools(uint64_t T)
+{
+    if (g_sw_on < 0) {
+        const char *e = getenv("MINA_SLOTWATCH");
+        g_sw_on = e && *e == '1';
+        if (g_sw_on) {
+            g_sw_page = calloc(1, 1u << 17);
+            g_sw_on = g_sw_page != NULL;
+            rt_log("[slotwatch] %s\n", g_sw_on ? "on" : "off (no memory)");
+            if (g_sw_on)
+                mt_on = 1;
+        }
+    }
+    if (!g_sw_on)
+        return;
+    while (__atomic_exchange_n(&g_sw_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    /* the pools as they are now: the same ranges as before? */
+    SwRange now[256];
+    int nn = 0;
+    const uint32_t nw = swl32((uint32_t)T + 0x2e4);
+    for (uint32_t b = 0; b < 12; b++) {
+        const uint32_t bk = (uint32_t)T + b * 32;
+        const uint64_t cnt = swl64(bk + 0x168);
+        const uint32_t arr = (uint32_t)swl64(bk + 0x160);
+        for (uint64_t i = 0; i < cnt && i < 64 && nn < 254; i++) {
+            const uint32_t pool = (uint32_t)swl64(arr + (uint32_t)i * 8);
+            now[nn++] = (SwRange){ (uint32_t)swl64(pool + 0x20), nw * 0x1000, 0, NULL, NULL };
+            now[nn++] = (SwRange){ (uint32_t)swl64(pool), nw * 8, 1, NULL, NULL };
+        }
+    }
+    int same = (uint32_t)T == g_sw_T && nn == g_sw_n;
+    for (int i = 0; same && i < nn; i++)
+        same = now[i].a == g_sw_r[i].a && now[i].len == g_sw_r[i].len;
+    if (same) {
+        g_sw_cmp++;
+        for (int i = 0; i < g_sw_n; i++) {
+            SwRange *r = &g_sw_r[i];
+            const uint8_t *m = g_mem + r->a;
+            for (uint32_t w = 0; w < r->len / 4; w++) {
+                uint32_t x, y;
+                memcpy(&x, m + 4 * w, 4);
+                memcpy(&y, r->shadow + 4 * w, 4);
+                if (x == y)
+                    continue;
+                g_sw_changed++;
+                if (!(r->seen[w >> 5] & (1u << (w & 31)))) {
+                    g_sw_unseen++;
+                    g_sw_unseen_f[r->kind ? 0x40 : ((4 * w) & 63)]++;
+                }
+                memcpy(r->shadow + 4 * w, &x, 4);
+            }
+            memset(r->seen, 0, ((r->len / 4 + 31) / 32) * 4);
+        }
+        __atomic_store_n(&g_sw_lock, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    for (int i = 0; i < g_sw_n; i++) {
+        free(g_sw_r[i].shadow);
+        free(g_sw_r[i].seen);
+    }
+    g_sw_T = (uint32_t)T;
+    memset(g_sw_page, 0, 1u << 17);
+    g_sw_n = 0;
+    for (uint32_t b = 0; b < 12; b++) {
+        const uint32_t bk = (uint32_t)T + b * 32;
+        const uint64_t cnt = swl64(bk + 0x168);
+        const uint32_t arr = (uint32_t)swl64(bk + 0x160);
+        for (uint64_t i = 0; i < cnt && i < 64 && g_sw_n < 254; i++) {
+            const uint32_t pool = (uint32_t)swl64(arr + (uint32_t)i * 8);
+            sw_mark((uint32_t)swl64(pool + 0x20), nw * 0x1000, 0);
+            sw_mark((uint32_t)swl64(pool), nw * 8, 1);
+        }
+    }
+    __atomic_store_n(&g_sw_lock, 0, __ATOMIC_RELEASE);
+}
+static void sw_report(void)
+{
+    rt_log("[slotwatch] %u fixed updates: %u writes into the pools (%u not counted: table full)\n", g_sw_frames,
+           g_sw_writes, g_sw_lost);
+    rt_log("[slotwatch] unseen: %llu Overlap calls compared, %llu words changed, %llu with no store seen\n",
+           (unsigned long long)g_sw_cmp, (unsigned long long)g_sw_changed, (unsigned long long)g_sw_unseen);
+    for (int f = 0; f <= 0x40; f += 4)
+        if (g_sw_unseen_f[f])
+            rt_log("[slotwatch]   unseen field %02x: %u\n", f, g_sw_unseen_f[f]);
+    for (int i = 0; i < SWH; i++)
+        if (g_sw_cnt[i])
+            rt_log("[slotwatch]   %08x field %02x: %u\n", g_sw_key_ra[i], g_sw_key_f[i], g_sw_cnt[i]);
+}
+static void sw_access(uint32_t a, unsigned n, uint32_t ra)
+{
+    if (!(g_sw_page[a >> 15] & (1u << ((a >> 12) & 7))) &&
+        !(g_sw_page[(a + n - 1) >> 15] & (1u << (((a + n - 1) >> 12) & 7))))
+        return;
+    while (__atomic_exchange_n(&g_sw_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    for (int i = 0; i < g_sw_n; i++) {
+        const SwRange *r = &g_sw_r[i];
+        if (a + n <= r->a || a >= r->a + r->len)
+            continue;
+        for (uint32_t b = (a < r->a ? r->a : a) & ~3u; b < a + n && b < r->a + r->len; b += 4)
+            r->seen[(b - r->a) >> 7] |= 1u << (((b - r->a) >> 2) & 31);
+        /* each field touched: by slot offset (the first byte's, and the last's if another) */
+        for (uint32_t b = a < r->a ? r->a : a; b < a + n && b < r->a + r->len; b += 4) {
+            const uint32_t f = r->kind ? 0x40 : ((b - r->a) & 63) & ~3u;
+            uint32_t h = (ra * 2654435761u ^ f * 40503u) & (SWH - 1), k = 0;
+            while (g_sw_cnt[h] && (g_sw_key_ra[h] != ra || g_sw_key_f[h] != f) && k++ < SWH)
+                h = (h + 1) & (SWH - 1);
+            if (k >= SWH) {
+                g_sw_lost++;
+                continue;
+            }
+            g_sw_key_ra[h] = ra;
+            g_sw_key_f[h] = f;
+            g_sw_cnt[h]++;
+        }
+        g_sw_writes++;
+        break;
+    }
+    __atomic_store_n(&g_sw_lock, 0, __ATOMIC_RELEASE);
+}
+void sw_frame(void)
+{
+    if (g_sw_on > 0 && ++g_sw_frames % 600 == 0)
+        sw_report();
+}
+
 void mt_access(const void *p, unsigned n, int write)
 {
+    if (g_sw_on > 0) {
+        if (write && n)
+            sw_access((uint32_t)((const uint8_t *)p - g_mem), n, (uint32_t)(uintptr_t)__builtin_return_address(0));
+        if (!g_armed)
+            return;
+    }
     if (!n || tid() != mt_tid)
         return;
     if (g_ulog_on) {
@@ -211,8 +386,10 @@ void mt_enter(uint32_t site, int kind, uint64_t obj, uint64_t sp)
         }
 #endif
     }
-    if (kind == 1 && site == 0x99f430u && g_first < 0)
+    if (kind == 1 && site == 0x99f430u && g_first < 0) {
         g_frame++;
+        sw_frame();
+    }
     if (g_first < 0)
         return;
     if (kind == 1) {
