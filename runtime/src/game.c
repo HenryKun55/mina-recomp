@@ -11084,10 +11084,86 @@ void f_ac5a70_orig(Ctx *c); /* SpawnPoint::DisownParent */
 void f_ac52b8_orig(Ctx *c); /* SpawnPoint::IsEntityPermanentKilled */
 void f_615680_orig(Ctx *c); /* PropUtil::GetPropertyExists */
 enum { SPC_READY = 1, SPC_SPAWN, SPC_KILL, SPC_DISOWN, SPC_PERMKILLED, SPC_PROP, SPC_PERSIST, SPC_MODE, SPC_VCALL };
-typedef struct { uint32_t id; uint64_t a0, a1, r0, r1; } SpCall;
+typedef struct { uint32_t id; uint64_t a0, a1, r0, r1; uint32_t d0, d1; } SpCall;
 static SpCall sp_trace[2048];
+static uint32_t sp_vcall_unver;
 static int sp_n, sp_pos, sp_mode, sp_bad, sp_unverifiable;   /* sp_mode: 1 recording (the game's code), 2 replaying */
 static int sp_depth;        /* only the calls the function itself makes (not those inside them) */
+/* MINA_VERIFY_SPAWN=2: what each call of the game's run changed in the compared regions (the
+ * managers' heads and pools), recorded as runs of bytes [d0, d1) in sp_dbuf, and written again
+ * when the native's replay reaches the same call: the native goes on through the whole function
+ * on the state the game's code saw, and every byte is compared (nothing handed to a call set
+ * aside). A call whose changes do not fit makes the call unverifiable (counted). */
+typedef struct { uint64_t addr; uint32_t len; uint8_t *pre, *game; } SpSnap;
+static int sp_delta;
+static const SpSnap *sp_sn;
+static int sp_nsn;
+static uint8_t *sp_tmp, *sp_dbuf;
+static uint32_t sp_dn, sp_dover;
+enum { SP_DBUF = 8u << 20 };
+static void sp_delta_pre(void)
+{
+    uint8_t *gm_ = g_mem;
+    uint32_t o = 0;
+    for (int i = 0; i < sp_nsn; i++) {
+        memcpy(sp_tmp + o, GP(sp_sn[i].addr), sp_sn[i].len);
+        o += sp_sn[i].len;
+    }
+}
+static void sp_delta_post(int k)
+{
+    uint8_t *gm_ = g_mem;
+    const uint32_t d0 = sp_dn;
+    uint32_t o = 0;
+    for (int i = 0; i < sp_nsn; i++) {
+        const uint8_t *now = GP(sp_sn[i].addr), *was = sp_tmp + o;
+        const uint32_t len = sp_sn[i].len;
+        if (!memcmp(now, was, len)) {
+            o += len;
+            continue;
+        }
+        for (uint32_t b = 0; b < len;) {
+            if ((b & 255) == 0 && b + 256 <= len && !memcmp(now + b, was + b, 256)) {
+                b += 256;
+                continue;
+            }
+            if (now[b] == was[b]) {
+                b++;
+                continue;
+            }
+            uint32_t e = b + 1;
+            while (e < len && (now[e] != was[e] || (e + 8 < len && memcmp(now + e, was + e, 8)))) e++;
+            const uint32_t n = e - b;
+            if (sp_dn + 8 + n + 3 > SP_DBUF) {
+                sp_dover++;
+                sp_unverifiable = 1;
+                return;
+            }
+            const uint32_t a = (uint32_t)(sp_sn[i].addr + b);
+            memcpy(sp_dbuf + sp_dn, &a, 4);
+            memcpy(sp_dbuf + sp_dn + 4, &n, 4);
+            memcpy(sp_dbuf + sp_dn + 8, now + b, n);
+            sp_dn += (8 + n + 3) & ~3u;
+            b = e;
+        }
+        o += len;
+    }
+    if (k >= 0) {
+        sp_trace[k].d0 = d0;
+        sp_trace[k].d1 = sp_dn;
+    }
+}
+static void sp_delta_apply(const SpCall *t)
+{
+    uint8_t *gm_ = g_mem;
+    for (uint32_t q = t->d0; q < t->d1;) {
+        uint32_t a, n;
+        memcpy(&a, sp_dbuf + q, 4);
+        memcpy(&n, sp_dbuf + q + 4, 4);
+        memcpy(GP(a), sp_dbuf + q + 8, n);
+        q += (8 + n + 3) & ~3u;
+    }
+}
 #define SP_WRAP(name, orig, id)                                    \
     void name(Ctx *c)                                              \
     {                                                              \
@@ -11099,7 +11175,9 @@ static int sp_depth;        /* only the calls the function itself makes (not tho
         if (k_ < 0)                                                \
             sp_unverifiable = 1;                                   \
         else                                                       \
-            sp_trace[k_] = (SpCall){ id, c->x[0], c->x[1], 0, 0 }; \
+            sp_trace[k_] = (SpCall){ id, c->x[0], c->x[1], 0, 0, 0, 0 }; \
+        if (sp_delta)                                              \
+            sp_delta_pre();                                        \
         sp_depth++;                                                \
         orig(c);                                                   \
         sp_depth--;                                                \
@@ -11107,6 +11185,8 @@ static int sp_depth;        /* only the calls the function itself makes (not tho
             sp_trace[k_].r0 = c->x[0];                             \
             sp_trace[k_].r1 = c->x[1];                             \
         }                                                          \
+        if (sp_delta)                                              \
+            sp_delta_post(k_);                                     \
     }
 SP_WRAP(nat__ZN10SpawnPoint12IsEventReadyEfPNS_8CoreDataEPS_P11WorldRegion, f_ac4b18_orig, SPC_READY)
 SP_WRAP(nat__ZN10SpawnPoint5SpawnEb, f_ac4f3c_orig, SPC_SPAWN)
@@ -11298,9 +11378,111 @@ static inline int spx_on(void)
 }
 static void sp_dbg_dump(uint64_t R);
 /* a call of the native: the function, or the recorded result when replaying */
+/* MINA_SPM_PROF=1 (the icount Vita3K): World::UpdateSpawnManager's records by state and kind, in
+ * guest instructions: each record's own (sp_slot, its calls apart) and the calls' by id; and
+ * per record, whether its 0x40 bytes and its spawn point's 0xd8 and its outcome (state after,
+ * the calls made) are those of the previous fixed update. Logged every 64 updates. */
+static int g_spm_prof = -1;
+static uint64_t spm_call_ic[16], spm_call_n[16], spm_call_max[16];
+static uint64_t spm_rec_ic[5][16], spm_rec_n[5][16];
+static uint32_t spm_ncalls;
+/* the record table: R -> hash of its bytes and the outcome at the last update */
+typedef struct { uint32_t R, h, o, gen; } SpmEnt;
+enum { SPM_TAB = 16384 };
+static SpmEnt spm_tab[SPM_TAB];
+static uint32_t spm_gen;
+static uint64_t spm_same_in[5], spm_same_all[5], spm_seen[5];
+static uint32_t spm_hash(const uint8_t *p, uint32_t n)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++)
+        h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+static uint64_t spm_call_tot;
+static void spm_call_note(uint32_t id, uint64_t ic)
+{
+    spm_call_tot += ic;
+    spm_ncalls++;
+    id &= 15;
+    spm_call_ic[id] += ic;
+    spm_call_n[id]++;
+    if (ic > spm_call_max[id])
+        spm_call_max[id] = ic;
+}
+static void spm_rec(uint8_t *gm_, uint64_t R, uint64_t SPt, uint32_t st0, uint32_t kind, uint64_t ic, uint32_t calls, uint32_t hin)
+{
+    const uint32_t s = st0 < 4 ? st0 : 4, k = kind < 15 ? kind : 15;
+    spm_rec_ic[s][k] += ic;
+    spm_rec_n[s][k]++;
+    const uint32_t o = L32(R) * 131u + calls * 7u + L8(R + 4);
+    uint32_t i = (uint32_t)(R >> 6) & (SPM_TAB - 1);
+    for (int p = 0; p < 64; p++, i = (i + 1) & (SPM_TAB - 1)) {
+        SpmEnt *e = &spm_tab[i];
+        if (e->R == (uint32_t)R || !e->R) {
+            if (e->R == (uint32_t)R && e->gen + 1 == spm_gen) {
+                spm_seen[s]++;
+                if (e->h == hin) {
+                    spm_same_in[s]++;
+                    if (e->o == o)
+                        spm_same_all[s]++;
+                }
+            }
+            *e = (SpmEnt){ (uint32_t)R, hin, o, spm_gen };
+            return;
+        }
+    }
+    (void)SPt;
+}
+static void spm_log(void)
+{
+    if ((++spm_gen & 63) != 0)
+        return;
+    static const char *const sn[5] = { "state 0", "state 1", "state 2", "state 3", "other" };
+    uint64_t tot = 0, totc = 0;
+    for (int s = 0; s < 5; s++)
+        for (int k = 0; k < 16; k++)
+            tot += spm_rec_ic[s][k];
+    for (int k = 0; k < 16; k++)
+        totc += spm_call_ic[k];
+    rt_log("[spm-prof] 64 updates: records' own %.0f a update, calls %.0f a update\n", tot / 64.0, totc / 64.0);
+    for (int s = 0; s < 5; s++)
+        for (int k = 0; k < 16; k++)
+            if (spm_rec_n[s][k])
+                rt_log("[spm-prof]   %s kind %2d: %7.1f a update, %5.1f instructions each\n", sn[s], k,
+                       spm_rec_n[s][k] / 64.0, (double)spm_rec_ic[s][k] / spm_rec_n[s][k]);
+    static const char *const cn[10] = { "?", "IsEventReady", "Spawn", "Kill", "DisownParent", "PermKilled", "GetPropertyExists",
+                                        "SpawnPersistent", "UpdateMode", "vcall" };
+    for (int k = 0; k < 10; k++)
+        if (spm_call_n[k])
+            rt_log("[spm-prof]   call %-18s %7.1f a update, %8.0f instructions each (max %llu)\n", cn[k], spm_call_n[k] / 64.0,
+                   (double)spm_call_ic[k] / spm_call_n[k], (unsigned long long)spm_call_max[k]);
+    for (int s = 0; s < 5; s++)
+        if (spm_seen[s])
+            rt_log("[spm-prof]   %s: of %llu seen the update before, bytes the same %.1f%%, bytes and outcome the same %.1f%%\n",
+                   sn[s], (unsigned long long)spm_seen[s], 100.0 * spm_same_in[s] / spm_seen[s],
+                   100.0 * spm_same_all[s] / spm_seen[s]);
+    memset(spm_rec_ic, 0, sizeof spm_rec_ic);
+    memset(spm_rec_n, 0, sizeof spm_rec_n);
+    memset(spm_call_ic, 0, sizeof spm_call_ic);
+    memset(spm_call_n, 0, sizeof spm_call_n);
+    memset(spm_call_max, 0, sizeof spm_call_max);
+    memset(spm_seen, 0, sizeof spm_seen);
+    memset(spm_same_in, 0, sizeof spm_same_in);
+    memset(spm_same_all, 0, sizeof spm_same_all);
+}
 static void sp_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
 {
     if (sp_mode != 2) {
+        if (__builtin_expect(g_spm_prof > 0, 0)) {
+            const uint64_t ic0 = v3k_icount();
+            if (__builtin_expect(g_sp_stats != 0, 0) && (id == SPC_SPAWN || id == SPC_KILL) && spx_on())
+                spx_call(c, id, fn);
+            else
+                fn(c);
+            spm_call_note(id, v3k_icount() - ic0);
+            return;
+        }
         if (__builtin_expect(g_sp_stats != 0, 0) && (id == SPC_SPAWN || id == SPC_KILL) && spx_on()) {
             spx_call(c, id, fn);
             return;
@@ -11316,6 +11498,11 @@ static void sp_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
         (id == SPC_SPAWN || id == SPC_KILL || id == SPC_DISOWN || id == SPC_PERSIST || sp_trace[sp_pos].a1 == c->x[1])) {
         c->x[0] = sp_trace[sp_pos].r0;
         c->x[1] = sp_trace[sp_pos].r1;
+        if (sp_delta) {         /* MINA_VERIFY_SPAWN=2: the call's changes written again */
+            sp_delta_apply(&sp_trace[sp_pos]);
+            sp_pos++;
+            return;
+        }
         sp_pos++;
         /* what Spawn, Kill, DisownParent and the persistent spawns change is not replayed */
         if (id == SPC_SPAWN || id == SPC_KILL || id == SPC_DISOWN || id == SPC_PERSIST)
@@ -11467,6 +11654,7 @@ static void sp_after_spawn(Ctx *c, uint8_t *gm_, uint64_t SPt, uint64_t x25)
     c->x[1] = 0x9e39a155e35e877eull;
     if (sp_mode == 2) {
         sp_unverifiable = 1;
+        sp_vcall_unver++;
         return;
     }
     rt_call(c, L64(L64(o) + 0x18));
@@ -11685,9 +11873,46 @@ zero:
     rt_st32(GP(R), 0);
 }
 
+/* the records' fast path in update_spawn_manager's loop: on unless MINA_NO_NATIVES=SpawnFast;
+ * MINA_SPM_FAST_AB=1 decides it by a pseudo-random bit for each call of the function and logs
+ * both arms' guest instructions (v3k_icount) every 512 calls */
+static int spm_fast = 1;
+static void update_spawn_manager_(Ctx *c);
 static void update_spawn_manager(Ctx *c)
 {
+    static int ab = -1;
+    if (ab < 0) {
+        ab = getenv("MINA_SPM_FAST_AB") != NULL && v3k_icount_on();
+        if (ab && g_spm_prof <= 0)
+            g_spm_prof = 2; /* the calls timed (sp_call), apart from the records' own */
+        spm_fast = !rt_native_off("SpawnFast");
+    }
+    if (!ab) {
+        update_spawn_manager_(c);
+        return;
+    }
+    static uint32_t rnd = 12345, n;
+    static uint64_t ic[2], cn[2];
+    rnd = rnd * 1103515245u + 12345u;
+    const int arm = (rnd >> 16) & 1;
+    spm_fast = arm;
+    const uint64_t ct0 = spm_call_tot, t0 = v3k_icount();
+    update_spawn_manager_(c);
+    ic[arm] += v3k_icount() - t0 - (spm_call_tot - ct0);
+    cn[arm]++;
+    if ((++n & 511) == 0) {
+        rt_log("[spm-ab] UpdateSpawnManager: records' fast path %llu calls %.0f instructions a call (its calls apart) | without %llu calls %.0f\n",
+               (unsigned long long)cn[1], cn[1] ? (double)ic[1] / cn[1] : 0.0, (unsigned long long)cn[0],
+               cn[0] ? (double)ic[0] / cn[0] : 0.0);
+        memset(ic, 0, sizeof ic);
+        memset(cn, 0, sizeof cn);
+    }
+}
+static void update_spawn_manager_(Ctx *c)
+{
     GM_BEGIN;
+    if (__builtin_expect(g_spm_prof < 0, 0))
+        g_spm_prof = getenv("MINA_SPM_PROF") != NULL && v3k_icount_on();
     const uint64_t W = c->x[0], CTX = c->x[1];
     const uint64_t saved_sp = c->sp;
     c->sp = saved_sp - 0x930;
@@ -11770,7 +11995,66 @@ static void update_spawn_manager(Ctx *c)
                                 while (live) {
                                     const uint32_t j = __builtin_ctz(live) + 32 * hf;
                                     live &= live - 1;
-                                    sp_slot(c, gm_, (uint32_t)(R0 + j * 0x40), (uint32_t)(S0 + j * 0xd8), SM, mode, &g, dts);
+                                    if (__builtin_expect(g_spm_prof == 1, 0)) {
+                                        const uint64_t R = (uint32_t)(R0 + j * 0x40), SPt = (uint32_t)(S0 + j * 0xd8);
+                                        const uint32_t hin = spm_hash(GP(R), 0x40) ^ (spm_hash(GP(SPt), 0xd8) * 31u);
+                                        const uint32_t st0 = L32(R), kind = L8(R + 4), n0 = spm_ncalls;
+                                        const uint64_t ct0 = spm_call_tot, ic0 = v3k_icount();
+                                        sp_slot(c, gm_, R, SPt, SM, mode, &g, dts);
+                                        const uint64_t ic = v3k_icount() - ic0 - (spm_call_tot - ct0);
+                                        spm_rec(gm_, R, SPt, st0, kind, ic, spm_ncalls - n0, hin);
+                                    } else if (spm_fast) {
+                                        /* the records that end without a call or a write other than the
+                                         * kill path's +0x38 = 0, here (sp_slot's order and tests); anything
+                                         * else goes to sp_slot. Why each is sp_slot's own path:
+                                         * - state 1 or above 3: sp_slot tests st == 3, st == 2, then
+                                         *   "if (st != 0) return": no call, no guest write.
+                                         * - state 0, kind 12 or 13: sp_slot's mask test only reads, then
+                                         *   either returns (mask) or reaches "case 12: case 13: return":
+                                         *   no call, no write, whatever the mask says.
+                                         * - state 0, mask not passed: the same expression on the same
+                                         *   R+8 and mode, and sp_slot's "if (!(pass & 1)) return" comes
+                                         *   before its switch.
+                                         * - state 0 of the switch's default kinds (0, 4, 5, 6, 10, 11 and
+                                         *   above 14: the cases 1, 2, 3, 7, 8, 9, 12, 13, 14 are explicit;
+                                         *   0x0c71 is bits 0, 4, 5, 6, 10, 11), not visible: sp_slot's
+                                         *   "if (!sp_visible_bd0) goto kill" with the same inline function,
+                                         *   then sp_kill: +0x38 = 0, return if !(+0x2d & 8), return if
+                                         *   +0x30 is 0, else GameComponent::Kill. The same store and the
+                                         *   same two tests here; when Kill would be called, sp_slot runs
+                                         *   from the start on the record: its tests read +0, +4, +8 and
+                                         *   sp_visible_bd0 reads +0x10..+0x2c, none of them the +0x38 just
+                                         *   written, so it takes the same path, stores the same 0 again
+                                         *   and calls Kill.
+                                         * - sp_cur_R (host, MINA_SPAWN_STATS) is not set for the records
+                                         *   handled here: it is only read inside a Spawn or Kill of the
+                                         *   record sp_slot is on, and none is made on these paths. */
+                                        const uint32_t R = (uint32_t)(R0 + j * 0x40);
+                                        const uint32_t st = L32(R);
+                                        if (st == 1 || st > 3)
+                                            continue;
+                                        if (st == 0) {
+                                            const uint32_t kind = L8(R + 4);
+                                            if (kind == 12 || kind == 13)
+                                                continue;
+                                            const uint64_t m = L64(R + 8);
+                                            if (m) {
+                                                const uint64_t x10 = m & ~mode;
+                                                const uint32_t pass = (x10 & ~1ull) == 0 ? !(m & 1) : (uint32_t)m;
+                                                if (!(pass & 1))
+                                                    continue;
+                                            }
+                                            if (kind > 14 || ((1u << kind) & 0x0c71u)) {
+                                                if (!sp_visible_bd0(gm_, R, &g)) {
+                                                    rt_st32(GP(R + 0x38), 0);
+                                                    if (!(L8(R + 0x2d) & 8) || !L64(R + 0x30))
+                                                        continue;
+                                                }
+                                            }
+                                        }
+                                        sp_slot(c, gm_, R, (uint32_t)(S0 + j * 0xd8), SM, mode, &g, dts);
+                                    } else
+                                        sp_slot(c, gm_, (uint32_t)(R0 + j * 0x40), (uint32_t)(S0 + j * 0xd8), SM, mode, &g, dts);
                                 }
                             }
                         }
@@ -11788,10 +12072,11 @@ static void update_spawn_manager(Ctx *c)
         }
     }
     c->sp = saved_sp;
+    if (__builtin_expect(g_spm_prof == 1, 0))
+        spm_log();
 }
 
 /* MINA_VERIFY_SPAWN: the regions the function writes (managers' heads, pools) */
-typedef struct { uint64_t addr; uint32_t len; uint8_t *pre, *game; } SpSnap;
 static int sp_snap(uint8_t *gm_, uint64_t W, SpSnap *sn, int max)
 {
     int n = 0;
@@ -11807,6 +12092,21 @@ static int sp_snap(uint8_t *gm_, uint64_t W, SpSnap *sn, int max)
             const uint64_t cnt = L64(SM + 0x20), arr = L64(SM + 0x18);
             for (uint64_t k = 0; k < cnt && n < max; k++)
                 sn[n++] = (SpSnap){ L64(arr + 8 * k), 0x36080 + 0x10000, NULL, NULL };
+            /* what the function reads outside them and a call can change (SpawnPersistentEntities
+             * sets the camera up): the camera's +0x1bc..+0x1c4 and +0x6a18..+0x6ab8 (the active
+             * area, its flag, the position), the layers' offsets (+0x130 of each 0x1d8 entry) */
+            const uint64_t WR = L64(SM + 0x88);
+            const uint64_t CAM = L64(L64(WR + 0x10) + 0x16c0);
+            if (CAM && n + 2 <= max) {
+                sn[n++] = (SpSnap){ CAM + 0x1bc, 8, NULL, NULL };
+                sn[n++] = (SpSnap){ CAM + 0x6a18, 0xa0, NULL, NULL };
+            }
+            const uint64_t lt = L64(WR + 0x390);
+            if (lt && n < max) {
+                const uint64_t lc = L64(L64(lt + 0x10) + 0x38) >> 34;
+                if (lc && lc < 256)
+                    sn[n++] = (SpSnap){ L64(lt + 0x40) + 0x130, (uint32_t)(lc * 0x1d8 - 0x1d0), NULL, NULL };
+            }
         }
     }
     return n;
@@ -11814,8 +12114,10 @@ static int sp_snap(uint8_t *gm_, uint64_t W, SpSnap *sn, int max)
 void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
 {
     static int verify = -1;
-    if (verify < 0)
-        verify = getenv("MINA_VERIFY_SPAWN") != NULL;
+    if (verify < 0) {
+        const char *v = getenv("MINA_VERIFY_SPAWN");
+        verify = v ? (atoi(v) == 2 ? 2 : 1) : 0;
+    }
     if (!verify) {
         spx_in_spm++;
         update_spawn_manager(c);
@@ -11824,12 +12126,49 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     }
     GM_BEGIN;
     static uint32_t calls, bad, skipped;
-    SpSnap sn[16];
-    const int ns = sp_snap(gm_, c->x[0], sn, 16);
-    for (int i = 0; i < ns; i++) {
-        sn[i].pre = malloc(sn[i].len);
-        sn[i].game = malloc(sn[i].len);
+    SpSnap sn[64];
+    const int ns = sp_snap(gm_, c->x[0], sn, 64);
+    /* one buffer for all the copies, kept from call to call (a malloc and free of each region
+     * every call cut the heap up: a long tour ran out of it) */
+    static uint8_t *snbuf;
+    static size_t snbuf_len;
+    {
+        size_t need = 0;
+        for (int i = 0; i < ns; i++)
+            need += 2 * (size_t)sn[i].len;
+        if (need > snbuf_len) {
+            free(snbuf);
+            snbuf_len = need + need / 4;
+            snbuf = malloc(snbuf_len);
+            if (!snbuf)
+                rt_fatal("MINA_VERIFY_SPAWN: no room for %zu bytes of copies", snbuf_len);
+        }
+    }
+    for (int i = 0, o = 0; i < ns; i++) {
+        sn[i].pre = snbuf + o;
+        sn[i].game = snbuf + o + sn[i].len;
+        o += 2 * (int)sn[i].len;
         memcpy(sn[i].pre, GP(sn[i].addr), sn[i].len);
+    }
+    static uint32_t moved, unver_n, ncalls_n, delta_bytes;
+    if (verify == 2) {
+        uint32_t tot = 0;
+        for (int i = 0; i < ns; i++)
+            tot += sn[i].len;
+        static uint32_t tmp_len;
+        if (tot > tmp_len) {
+            free(sp_tmp);
+            sp_tmp = malloc(tot);
+            if (!sp_tmp)
+                rt_fatal("MINA_VERIFY_SPAWN: no room for %u bytes", tot);
+            tmp_len = tot;
+        }
+        if (!sp_dbuf && !(sp_dbuf = malloc(SP_DBUF)))
+            rt_fatal("MINA_VERIFY_SPAWN: no room for the changes' buffer");
+        sp_delta = 1;
+        sp_sn = sn;
+        sp_nsn = ns;
+        sp_dn = 0;
     }
     const Ctx save = *c;
     sp_n = 0;
@@ -11839,6 +12178,20 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     f_b66874_orig(c);
     sp_mode = 0;
     const Ctx after = *c;
+    if (verify == 2) {
+        /* the regions as the game's run left them: a manager or pool added or gone is counted */
+        SpSnap sn2[64];
+        const int ns2 = sp_snap(gm_, save.x[0], sn2, 64);
+        int same = ns2 == ns;
+        for (int i = 0; i < ns && same; i++)
+            same = sn2[i].addr == sn[i].addr && sn2[i].len == sn[i].len;
+        if (!same) {
+            moved++;
+            sp_unverifiable = 1;
+        }
+        ncalls_n += (uint32_t)sp_n;
+        delta_bytes += sp_dn;
+    }
     for (int i = 0; i < ns; i++) {
         memcpy(sn[i].game, GP(sn[i].addr), sn[i].len);
         memcpy(GP(sn[i].addr), sn[i].pre, sn[i].len);
@@ -11850,19 +12203,27 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     update_spawn_manager(c);
     sp_mode = 0;
     calls++;
+    if (verify == 2 && sp_unverifiable)
+        unver_n++;
     if (sp_unverifiable && !sp_bad) {
         skipped++;
     } else {
         int diff = sp_bad || sp_pos != sp_n;
         for (int i = 0; i < ns && !diff; i++) {
             const uint8_t *mine = GP(sn[i].addr);
+            if (!memcmp(mine, sn[i].game, sn[i].len))
+                continue;
             for (uint32_t o = 0; o < sn[i].len; o++) {
                 if (mine[o] == sn[i].game[o])
                     continue;
+                if ((o & 255) == 0 && o + 256 <= sn[i].len && !memcmp(mine + o, sn[i].game + o, 256)) {
+                    o += 255;
+                    continue;
+                }
                 /* a byte of a record or spawn point handed to a call: the call's effects are not replayed */
                 const uint64_t a = sn[i].addr + o;
                 int called = 0;
-                for (int k = 0; k < sp_n && !called; k++) {
+                for (int k = 0; k < sp_n && !called && verify != 2; k++) {
                     const uint64_t t = sp_trace[k].a0;
                     called = (a >= t && a < t + 0xd8) || (a >= (t & ~0x3full) && a < (t & ~0x3full) + 0x40);
                 }
@@ -11881,13 +12242,19 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     /* the game's outcome stays */
     for (int i = 0; i < ns; i++) {
         memcpy(GP(sn[i].addr), sn[i].game, sn[i].len);
-        free(sn[i].pre);
-        free(sn[i].game);
     }
     *c = after;
-    if ((calls & 0x3ff) == 0)
-        rt_log("[verify] UpdateSpawnManager: %u calls checked, %u differ, %u compared up to a call with effects\n", calls,
-               bad, skipped);
+    sp_delta = 0;
+    if ((calls & 0x3ff) == 0) {
+        if (verify == 2)
+            rt_log("[verify] UpdateSpawnManager (whole calls, the game's calls' changes replayed): %u calls checked, %u differ, "
+                   "%u unverifiable (%u with a manager or pool added or gone, %u changes over the buffer, %u vcalls after a spawn); "
+                   "%u calls replayed, %u bytes of their changes\n", calls, bad, unver_n, moved, sp_dover, sp_vcall_unver,
+                   ncalls_n, delta_bytes);
+        else
+            rt_log("[verify] UpdateSpawnManager: %u calls checked, %u differ, %u compared up to a call with effects\n", calls,
+                   bad, skipped);
+    }
 }
 
 /* ---- ycTexture::AllocStagingBuf ---------------------------------------------------------
