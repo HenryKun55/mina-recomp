@@ -206,10 +206,16 @@ void rt_profile_start(void)
  * the window's true cost, the difference the counting's own (the reads of the counter and the
  * bookkeeping, billed to the caller's self). Logged every 32 windows on. */
 Ctx *volatile g_cp_ctx;
+/* the turn a window takes, when its caller gives it (cp_cb_call: by fixed update, a callback called
+ * more than once in one being heavy in one call only); -1: by turns of windows */
+int g_cp_arm = -1;
 static uint64_t *cp_self, *cp_incl;
 static uint32_t *cp_n;
 static uint64_t cp_child;
 static uint64_t cp_win_ic[2], cp_win_n[2], cp_calls;
+/* the windows by their instructions (both turns; the counted ones less the counting): 2^k .. 2^(k+1) */
+static uint32_t cp_hist[32];
+static uint64_t cp_hist_ic[32];
 void cp_call(Ctx *c, uint32_t k, void (*fn)(Ctx *))
 {
     const uint64_t ch0 = cp_child;
@@ -257,6 +263,17 @@ static void cp_report(const char *what)
     memset(cp_self, 0, g_guest_func_count * sizeof *cp_self);
     memset(cp_incl, 0, g_guest_func_count * sizeof *cp_incl);
     memset(cp_n, 0, g_guest_func_count * sizeof *cp_n);
+    {
+        char b[600];
+        int n = 0;
+        for (int k = 0; k < 32; k++)
+            if (cp_hist[k])
+                n += snprintf(b + n, sizeof b - (size_t)n, " 2^%d: %u (mean %.0f);", k, cp_hist[k],
+                              (double)cp_hist_ic[k] / cp_hist[k]);
+        rt_log("[cp]   windows by instructions (uncounted ones):%s\n", b);
+        memset(cp_hist, 0, sizeof cp_hist);
+        memset(cp_hist_ic, 0, sizeof cp_hist_ic);
+    }
     cp_win_ic[0] = cp_win_ic[1] = cp_win_n[0] = cp_win_n[1] = cp_calls = 0;
 }
 /* fn(c) as a window when on (MINA_CP set and the icount Vita3K): returns 0 when off (not run) */
@@ -264,7 +281,7 @@ int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *))
 {
     static int on = -1, turn;
     if (on < 0) {
-        on = getenv("MINA_CP") && v3k_icount_on();
+        on = (getenv("MINA_CP") || getenv("MINA_CP_CB")) && v3k_icount_on();
         if (on) {
             cp_self = calloc(g_guest_func_count, sizeof *cp_self);
             cp_incl = calloc(g_guest_func_count, sizeof *cp_incl);
@@ -275,7 +292,7 @@ int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *))
     }
     if (!on)
         return 0;
-    const int arm = turn ^= 1;
+    const int arm = g_cp_arm >= 0 ? g_cp_arm : (turn ^= 1);
     if (arm)
         g_cp_ctx = c;
     const uint64_t i0 = v3k_icount();
@@ -283,6 +300,11 @@ int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *))
     const uint64_t d = v3k_icount() - i0;
     g_cp_ctx = NULL;
     cp_win_ic[arm] += d;
+    if (!arm) {
+        const int k = d ? 63 - __builtin_clzll(d) : 0;
+        cp_hist[k < 32 ? k : 31]++;
+        cp_hist_ic[k < 32 ? k : 31] += d;
+    }
     cp_win_n[arm]++;
     if (cp_win_n[1] >= 32)
         cp_report(what);
