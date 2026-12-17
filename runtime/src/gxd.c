@@ -63,6 +63,7 @@ static int vpm_mode = -1, vpm_ab;
  * MINA_NO_RINGB: in memory, copied by vitaGL; MINA_RINGB_AB: by turns; MINA_VERIFY_RINGB) */
 int mina_vbo_rel = 1, mina_vbo_verify, mina_ringb_on = 1, mina_ringb_verify;
 static int ringb_mode = -1, ringb_ab;
+static int dckey_ab = -1;   /* MINA_DCKEY_AB=1: DrawCall's pieces of g_dc_old 32 and up (metal_natives.c) as before on even turns */
 static uint64_t vbo_checked, vbo_bad;
 static uint64_t vpm_checked, vpm_bad;
 static uint64_t fv_left, fv_bad;
@@ -142,11 +143,22 @@ void gxd_turn_tag(void)
                mina_ringb_verify ? "; the ring checked (MINA_VERIFY_RINGB)" : "");
     }
     mina_ringb_on = ringb_mode && (!ringb_ab || turn_bit);
-    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab && !vpm_ab && !ringb_ab) || g_gxd_frame % gxd_turn)
+    if (dckey_ab < 0) {
+        const char *ab = getenv("MINA_DCKEY_AB");
+        dckey_ab = ab && *ab && *ab != '0';
+        if (dckey_ab)
+            rt_log("[dc] DrawCall's newest pieces by turns (MINA_DCKEY_AB): as before on even turns\n");
+    }
+    if (dckey_ab) {
+        extern int g_dc_old;
+        g_dc_old = turn_bit ? 0 : ~31;
+    }
+    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab && !vpm_ab && !ringb_ab && !dckey_ab) || g_gxd_frame % gxd_turn)
         return;
     char b[48];
     int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn),
-                     ringb_ab ? (mina_ringb_on ? "ring" : "memory")
+                     dckey_ab ? (turn_bit ? "dcnew" : "dcold")
+                     : ringb_ab ? (mina_ringb_on ? "ring" : "memory")
                      : vpm_ab ? (mina_vpm_on ? "leftout" : "made")
                      : fast_ab ? (turn_bit ? "leftout" : "made")
                      : g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");

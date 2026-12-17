@@ -106,6 +106,7 @@ static uint32_t tex_samples(uint64_t t)
 void *metal_renc_of(uint64_t obj);
 int renc_same_pipeline(void *re, uint64_t v);
 int renc_same_tex(void *re, int frag, int i, uint64_t t);
+void renc_tex_arrays(void *re, const uint64_t **v, const uint64_t **f);
 int renc_same_stencil_ref(void *re, uint32_t v);
 int renc_same_winding(void *re, uint32_t v);
 int renc_same_cull(void *re, uint32_t v);
@@ -119,21 +120,26 @@ void renc_draw_indexed(Ctx *c);
  * all pieces new, turn k (1 to 5) the piece of bit 1 << (k - 1) as before (g_dc_old), the guest
  * instructions of every DrawCall (all it calls included) summed per turn. Bits: 1 the fallback
  * loop, 2 every constant buffer slot looked at, 4 memcmp (mem_ne.h), 8 the NEON compare called
- * out of line, 16 samp_same word by word ---- */
+ * out of line, 16 samp_same word by word, 32 each texture asked of the encoder by a call (not its
+ * arrays read here), 64 the key's attributes read from the layout each draw (not the layout's
+ * address) ---- */
 int g_dc_old;
 /* dc_fallback: the twelve sampler descriptors' words (P+0x1c0, filter in byte 0, the compare and
  * the "own sampler" flag in byte 3) asked whether the game's own switch must make the draw's
  * sampler: (b3 & 0x80) && (filter > 5 || (b3 & 0x7f) >= 8), as a word's bits, all twelve, no
  * branch and no early way out (the old loop: two byte loads and four branches a slot). */
-static uint32_t dc_checked, dc_bad[3];
+static uint32_t dc_checked, dc_bad[5];
+static void vf_report(void);
 static void dc_check(int piece, int bad)
 {
-    static const char *name[] = { "fallback", "constant buffers", "samplers memo compare" };
+    static const char *name[] = { "fallback", "constant buffers", "samplers memo compare", "textures", "layout memo" };
     if (bad && dc_bad[piece]++ < 10)
         rt_log("[verify] DrawCall %s: differs\n", name[piece]);
-    if ((++dc_checked & 0xffff) == 0)
-        rt_log("[verify] DrawCall: %u checked; differ: fallback %u, constant buffers %u, samplers memo compare %u\n",
-               dc_checked, dc_bad[0], dc_bad[1], dc_bad[2]);
+    if ((++dc_checked & 0xffff) == 0) {
+        rt_log("[verify] DrawCall: %u checked; differ: fallback %u, constant buffers %u, samplers memo compare %u, "
+               "textures %u, layout memo %u\n", dc_checked, dc_bad[0], dc_bad[1], dc_bad[2], dc_bad[3], dc_bad[4]);
+        vf_report();
+    }
 }
 static inline __attribute__((always_inline)) uint32_t dc_fallback(uint8_t *gm_, uint64_t P)
 {
@@ -197,6 +203,192 @@ static struct Snap {
     uint64_t k[SNAP_MAX];
 } snaps[64];
 static struct Snap *snap_of(uint64_t desc) { return &snaps[(desc >> 4) & 63]; }
+/* ---- The key's attributes: the layout's address, its count and the formats' generation, not its
+ * 2 words an attribute (made and compared each draw). The layouts (P+0x28: count at +0x8, the
+ * buffers' step bits at +0xc, 12 bytes an attribute from +0x1c) are the game's ycVertexFormat,
+ * 0x98 bytes: ycVertexFormats::Get(mask) makes one per mask on its first ask (from
+ * s_vertexFormatPool, its words filled there and never written again: Upload is an empty
+ * function) and keeps it in the s_vertexFormats hash for the game's life; its callers are
+ * ycGpuCache::LoadResource (each mesh asks for its mask's) and ycGameThread::InitSystem. That one
+ * also makes 9 formats itself, Get's making inlined (from the same pool; the vtable is stored
+ * there and in Get only), kept in the s_vertexFormat_PC..._Sprite statics (0x603a520-0x603a560)
+ * and not in the hash. A mesh that dies leaves its format in the hash.
+ * ycVertexFormat::Destroy, the only code that gives one back to the pool, is called from nowhere
+ * in the binary (no call to it, its address taken nowhere: code nor data), and the hash's own
+ * destructor (at exit) frees only its tables.
+ * Counted all the same (natives of both, MINA_VERIFY_DC logs them): the formats Get made and the
+ * ones found in the hash or InitSystem's statics, a Destroy (0 expected), a format made at an
+ * address an earlier one had (0 expected: a static's own pointer taking another one's address, or
+ * Get returning it for another mask), and the layouts drawn that are none of them (0 expected). A Destroy or a format made again at a known
+ * address moves g_vf_gen, a word of every key: no key made before it is the same after it, so
+ * a pipeline is looked up again, never kept for other attributes. MINA_VERIFY_DC also keeps each
+ * layout's words (lay_check) and compares them at every use ("layout memo"). ---- */
+#define VF_MAX 512
+static uint64_t vf_addr[VF_MAX], vf_mask[VF_MAX];
+static uint32_t vf_n, vf_destroyed, vf_again, vf_full, vf_lock, vf_foreign, vf_hashed;
+static volatile uint32_t g_vf_gen;
+static void vf_report(void)
+{
+    rt_log("[verify] vertex formats: %u known (%u of them found in the game's hash or statics, not seen made by Get), "
+           "%u destroyed, %u made at an address an earlier one had, %u layouts drawn not known%s\n", vf_n,
+           vf_hashed, vf_destroyed, vf_again, vf_foreign, vf_full ? " (the list full: not all counted)" : "");
+}
+static void vf_take(void) { while (__atomic_exchange_n(&vf_lock, 1, __ATOMIC_ACQUIRE)) { } }
+static void vf_give(void) { __atomic_store_n(&vf_lock, 0, __ATOMIC_RELEASE); }
+/* (under vf_lock) a format and its mask in the list: 1 if it was not there */
+static int vf_add(uint64_t f, uint64_t mask)
+{
+    uint32_t i = 0;
+    while (i < vf_n && vf_addr[i] != f)
+        i++;
+    if (i < vf_n) {
+        if (vf_mask[i] != mask) {       /* another format where an earlier one was */
+            vf_mask[i] = mask;
+            vf_again++;
+            __atomic_add_fetch(&g_vf_gen, 1, __ATOMIC_RELEASE);
+            rt_log("[verify] vertex format of mask %llx made at %llx, an earlier format's address\n",
+                   (unsigned long long)mask, (unsigned long long)f);
+        }
+        return 0;
+    }
+    if (vf_n < VF_MAX) {
+        vf_addr[vf_n] = f;
+        vf_mask[vf_n] = mask;
+        vf_n++;
+    } else
+        vf_full = 1;
+    return 1;
+}
+void f_1e6bcc_orig(Ctx *c);
+void nat__ZN15ycVertexFormats3GetEy(Ctx *c)
+{
+    const uint64_t mask = c->x[0];
+    f_1e6bcc_orig(c);
+    vf_take();
+    vf_add(c->x[0], mask);
+    vf_give();
+}
+/* (under vf_lock) the formats of InitSystem's statics (each its own "mask", 1 << 32 | its index)
+ * and of the game's s_vertexFormats hash (0x603a310: its keys, the masks, at +0, its size at +8,
+ * its values at +0x30) */
+static void vf_scan(uint8_t *gm_)
+{
+    for (uint32_t i = 0; i < 9; i++) {
+        const uint64_t f = L64(0x603a520 + i * 8);
+        if (f)
+            vf_hashed += vf_add(f, 1ull << 32 | i);
+    }
+    const uint64_t keys = L64(0x603a310), n = L64(0x603a318), vals = L64(0x603a340);
+    if (!keys || !vals || n > 4096)
+        return;
+    for (uint64_t i = 0; i < n; i++) {
+        const uint64_t m = L64(keys + i * 8), f = m ? L64(vals + i * 8) : 0;
+        if (f)
+            vf_hashed += vf_add(f, m);
+    }
+}
+void f_1e6acc_orig(Ctx *c);
+void nat__ZN14ycVertexFormat7DestroyEv(Ctx *c)
+{
+    __atomic_add_fetch(&vf_destroyed, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_vf_gen, 1, __ATOMIC_RELEASE);
+    rt_log("[verify] vertex format %llx destroyed\n", (unsigned long long)c->x[0]);
+    f_1e6acc_orig(c);
+}
+static struct Lay {
+    uint64_t li;
+    uint32_t na;
+    uint64_t w[48];
+} lays[64];
+static __attribute__((noinline)) void lay_check(uint8_t *gm_, uint64_t li, uint32_t na_now)
+{
+    vf_take();
+    uint32_t i = 0;
+    while (i < vf_n && vf_addr[i] != li)
+        i++;
+    if (i == vf_n) {
+        vf_scan(gm_);
+        for (i = 0; i < vf_n && vf_addr[i] != li; i++) { }
+    }
+    if (i == vf_n && !vf_full && vf_foreign++ < 10)
+        rt_log("[verify] DrawCall: a layout not known (%llx)\n", (unsigned long long)li);
+    vf_give();
+    struct Lay *l = &lays[(li >> 5) & 63];
+    if (l->li != li || l->na != na_now) {      /* (another count: another key, nothing kept) */
+        const uint32_t na = na_now;
+        l->na = na;
+        for (uint32_t j = 0; j < na && j < 24; j++) {
+            const uint64_t e = li + 0x1c + j * 12u;
+            l->w[2 * j] = (uint64_t)L32(e) << 32 | L32(e + 4);
+            l->w[2 * j + 1] = L32(e + 8);
+        }
+        l->li = li;
+    } else {
+        int bad = 0;
+        for (uint32_t j = 0; !bad && j < l->na && j < 24; j++) {
+            const uint64_t e = li + 0x1c + j * 12u;
+            bad = l->w[2 * j] != ((uint64_t)L32(e) << 32 | L32(e + 4)) || l->w[2 * j + 1] != L32(e + 8);
+        }
+        dc_check(4, bad);
+    }
+}
+static int g_verify_dc;
+static int snap_key(uint8_t *gm_, uint64_t P, uint64_t R, uint64_t *k);
+/* MINA_DC_AB=piece (Vita3K-icount.app): each draw's key made and compared (an equal copy, the
+ * cost of a draw whose key is the same) both ways, and its textures compared both ways, in turns
+ * of order, on the same draw: the pieces' guest instructions without the turns' other draws */
+static int g_dc_piece;
+static void dc_piece_tex(uint8_t *gm_, uint64_t P, uint64_t R, void *re)
+{
+    static uint64_t ic[2][2], nd;
+    static uint32_t n;
+    uint64_t k[SNAP_MAX], k2[SNAP_MAX];
+    const int saved = g_dc_old;
+    for (int o = 0; o < 2; o++) {
+        const int way = (int)((n + o) & 1);     /* 0 new, 1 as before */
+        g_dc_old = way ? 64 : 0;
+        uint64_t a = v3k_icount();
+        const int nk = snap_key(gm_, P, R, k);
+        if (nk > 0)
+            memcpy(k2, k, (size_t)nk * 8);
+        const uint64_t b = v3k_icount();
+        const int ne = nk > 0 && dc_ne(k2, k, (uint32_t)nk * 8);
+        ic[0][way] += b - a + v3k_icount() - b;
+        __asm__ volatile("" : : "r"(ne));
+        /* (the copy's own instructions out: made again, untimed, the same length) */
+        a = v3k_icount();
+        if (nk > 0)
+            memcpy(k2, k, (size_t)nk * 8);
+        ic[0][way] -= v3k_icount() - a;
+    }
+    g_dc_old = saved;
+    const uint64_t tmask_v = L64(R + 0x8), tmask_f = L64(R + 0x18);
+    if (re) {
+        for (int o = 0; o < 2; o++) {
+            const int way = (int)((n + o) & 1);
+            const uint64_t a = v3k_icount();
+            int x = 0;
+            const uint64_t *etv = NULL, *etf = NULL;
+            if (!way)
+                renc_tex_arrays(re, &etv, &etf);
+            for (uint32_t bits = (uint32_t)((tmask_v | tmask_f) & 0xfff); bits; bits &= bits - 1) {
+                const int i = __builtin_ctz(bits);
+                const uint64_t tex = L64(P + 0x108 + i * 16);   /* (any word: the compares' cost) */
+                if (!way)
+                    x += (etv[i & 15] == tex) + (etf[i & 15] == tex);
+                else
+                    x += renc_same_tex(re, 0, i, tex) + renc_same_tex(re, 1, i, tex);
+            }
+            __asm__ volatile("" : : "r"(x));
+            ic[1][way] += v3k_icount() - a;
+        }
+    }
+    nd++;
+    if ((++n & 0x3ffff) == 0)
+        rt_log("[dcpiece] per draw (%llu draws, guest instructions): key made and compared: new %.1f, "
+               "as before %.1f; textures compared: new %.1f, as before %.1f\n", (unsigned long long)nd,
+               (double)ic[0][0] / nd, (double)ic[0][1] / nd, (double)ic[1][0] / nd, (double)ic[1][1] / nd);
+}
 static int snap_key(uint8_t *gm_, uint64_t P, uint64_t R, uint64_t *k)
 {
     int n = 0;
@@ -213,11 +405,18 @@ static int snap_key(uint8_t *gm_, uint64_t P, uint64_t R, uint64_t *k)
         const uint32_t na = L32(li + 0x8);
         if (na > 24)
             return -1;
-        k[n++] = na;
-        for (uint32_t i = 0; i < na; i++) {
-            const uint64_t e = li + 0x1c + i * 12u;
-            k[n++] = (uint64_t)L32(e) << 32 | L32(e + 4);
-            k[n++] = L32(e + 8);
+        if (__builtin_expect(!(g_dc_old & 64), 1)) {
+            k[n++] = (uint64_t)__atomic_load_n(&g_vf_gen, __ATOMIC_ACQUIRE) << 32 | na;
+            k[n++] = li;
+            if (__builtin_expect(g_verify_dc, 0))
+                lay_check(gm_, li, na);
+        } else {
+            k[n++] = na;
+            for (uint32_t i = 0; i < na; i++) {
+                const uint64_t e = li + 0x1c + i * 12u;
+                k[n++] = (uint64_t)L32(e) << 32 | L32(e + 4);
+                k[n++] = L32(e + 8);
+            }
         }
     }
     const uint32_t nc = L32(G_COLOR_TARGETS);
@@ -477,6 +676,8 @@ static void draw_call(Ctx *c)
     void *const re = metal_renc_of(pass);    /* our encoder: messages that change nothing are not sent */
     int changed = 0;
     uint64_t key[SNAP_MAX];
+    if (__builtin_expect(g_dc_piece, 0))
+        dc_piece_tex(gm_, P, R, re);
     const int nkey = snap_key(gm_, P, R, key);
     struct Snap *sn = snap_of(desc);
     const int same = nkey >= 0 && sn->desc == desc && sn->n == (uint32_t)nkey &&
@@ -672,6 +873,10 @@ pipeline_set:
         /* ---- textures ---- */
         /* (only the indices the shader reads: an entry is sent for no other) */
         const uint64_t tmask_v = L64(R + 0x8), tmask_f = L64(R + 0x18);
+        const uint64_t *etv = NULL, *etf = NULL;
+        const int tarr = re && !(g_dc_old & 32);
+        if (tarr)
+            renc_tex_arrays(re, &etv, &etf);
         for (uint32_t bits = (uint32_t)((tmask_v | tmask_f) & 0xfff); bits; bits &= bits - 1) {
             const int i = __builtin_ctz(bits);
             const uint32_t fl = L32(P + 0x100 + i * 16);
@@ -685,6 +890,16 @@ pipeline_set:
             case 2: tex = L32(o + 0x20) == 1 ? L64(o + 0x8) : L64(o + 0x10); break;
             case 3: tex = L64(o + 0x18); break;
             case 4: tex = L64(o + 0x8); break;
+            }
+            if (tarr) {
+                const int sv = etv[i & 15] == tex, sf = etf[i & 15] == tex;
+                if (__builtin_expect(g_verify_dc, 0))
+                    dc_check(3, sv != renc_same_tex(re, 0, i, tex) || sf != renc_same_tex(re, 1, i, tex));
+                if ((fl >> 8 & 1) && (tmask_v >> i & 1) && !sv)
+                    SEND("setVertexTexture:atIndex:", pass, tex, (uint64_t)i);
+                if ((fl >> 9 & 1) && (tmask_f >> i & 1) && !sf)
+                    SEND("setFragmentTexture:atIndex:", pass, tex, (uint64_t)i);
+                continue;
             }
             if ((fl >> 8 & 1) && (tmask_v >> i & 1) && !(re && renc_same_tex(re, 0, i, tex)))
                 SEND("setVertexTexture:atIndex:", pass, tex, (uint64_t)i);
@@ -834,6 +1049,10 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
         void objc_refsites_thread(void);   /* (MINA_REFSITES=*: this thread's) */
         objc_refsites_thread();
         mode = getenv("MINA_DC_AB") != NULL && v3k_icount_on();
+        if (mode && !strcmp(getenv("MINA_DC_AB"), "piece")) {
+            mode = 0;
+            g_dc_piece = 1;
+        }
         if (!mode && getenv("MINA_REF_AB") && v3k_icount_on())
             mode = 2;                    /* objc.c's turns: the count's atomics and ring as before */
         rt_log("[dc] DrawCall: verify %d, a/b %d\n", g_verify_dc, mode);
@@ -856,9 +1075,9 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
                    (double)ic[0] / nd[0], (unsigned long long)nd[0], (double)ic[1] / nd[1], (unsigned long long)nd[1]);
         return;
     }
-    static uint64_t ic[6], nd[6];
+    static uint64_t ic[8], nd[8];
     static uint32_t n;
-    const int t = (g_present_frames >> 5) % 6;
+    const int t = (g_present_frames >> 5) % 8;
     g_dc_old = t ? 1 << (t - 1) : 0;
     const uint64_t i0 = v3k_icount();
     draw_call(c);
@@ -866,10 +1085,10 @@ void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
     nd[t]++;
     g_dc_old = 0;
     if ((++n & 0xffff) == 0) {
-        char buf[256];
+        char buf[320];
         int k = snprintf(buf, sizeof buf, "[dcab] instructions per DrawCall: all new %.1f (%llu draws); as before:",
                          nd[0] ? (double)ic[0] / nd[0] : 0.0, (unsigned long long)nd[0]);
-        for (int b = 1; b < 6 && k < (int)sizeof buf; b++)
+        for (int b = 1; b < 8 && k < (int)sizeof buf; b++)
             k += snprintf(buf + k, sizeof buf - k, " bit %d %.1f (%llu)", 1 << (b - 1),
                           nd[b] ? (double)ic[b] / nd[b] : 0.0, (unsigned long long)nd[b]);
         rt_log("%s\n", buf);
