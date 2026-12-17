@@ -21,7 +21,8 @@ until [ -n "$pid" ] || [ $t -gt 180 ]; do
     pid=$("$ROOT/tools/vita/v3k_pid.sh" | head -1)
 done
 [ -n "$pid" ] || { echo "no Vita3K after 180 s"; "$ROOT/tools/vita/stop.sh"; exit 1; }
-"$ROOT/tools/vita/drive.py" 300 --until title | tail -1
+# (its every line kept in $BUILD/drive.txt: a boot that never reaches the title says why)
+"$ROOT/tools/vita/drive.py" 300 --until title 2>&1 | tee "$BUILD/drive.txt" | tail -1
 st=0; n=0
 for l in $LEVELS; do
     n=$((n + 1))
