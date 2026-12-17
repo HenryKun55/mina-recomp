@@ -14,6 +14,13 @@
 #        GPU_MEDIAN  a scene costs the median of its last n timings (default 31; 0 = each its own)
 #        PROFILE  guest profile output (default $BUILD/vita3k-profile.txt)
 #        BUILD    Vita build directory (default build-vita)
+#        MINA_RUNS  where each run is kept (default runs/ of the main checkout, shared by the worktrees)
+#        MINA_RUNS_KEEP  how many runs it keeps (default 50; the oldest go)
+# Every run, however it ends (time limit, the game's own end, Vita3K gone, this script killed
+# by TERM/INT/HUP), is kept in $MINA_RUNS/<date>-<time>-s<slot>-<end>/: mina.log, vita3k.log,
+# env.txt / warp.txt / input.txt of the run, and run.txt (BUILD, its eboot's size and md5, the
+# worktree's HEAD, Vita3K binary, seconds asked and run, how it ended). <end> is "limit" for the
+# time limit; anything else (exited, closed, killed) is a run that died early.
 set -u
 [ -n "${MINA_VITA3K:-}" ] || { echo "$0: no MINA_VITA3K: run it through tools/vita/v3k_lock.sh (a Vita3K slot of its own)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -56,21 +63,60 @@ SDL_MAC_BACKGROUND_APP=${VITA3K_BG:-1} VITA3K_PREF_PATH="$(dirname "$UX0")/" VIT
 vpid=$!
 echo "Vita3K started (log: $BUILD/vita3k.log, game log: ux0:data/mina/mina.log)"
 
+MAIN=$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2> /dev/null || echo "$ROOT/.git")")
+RUNS=${MINA_RUNS:-$MAIN/runs}
+KEEP=${MINA_RUNS_KEEP:-50}
+START=$(date +%Y%m%d-%H%M%S)
 waited=0
+how=running
+kept=0
+keep_run() {
+    [ $kept = 1 ] && return
+    kept=1
+    kill -9 "$vpid" 2> /dev/null
+    d="$RUNS/$START-s${MINA_V3K_SLOT:-1}-$how"
+    mkdir -p "$d" || return
+    for f in mina.log env.txt warp.txt input.txt; do
+        [ -f "$DATA/$f" ] && cp "$DATA/$f" "$d/"
+    done
+    cp "$BUILD/vita3k.log" "$d/" 2> /dev/null
+    {
+        echo "build: $BUILD"
+        echo "eboot: $(unzip -p "$BUILD/mina.vpk" eboot.bin 2> /dev/null | wc -c | tr -d ' ') bytes, md5 $(unzip -p "$BUILD/mina.vpk" eboot.bin 2> /dev/null | md5 -q)"
+        echo "head: $(git -C "$ROOT" rev-parse --short HEAD 2> /dev/null) ($ROOT)$(git -C "$ROOT" diff --quiet HEAD 2> /dev/null || echo ', uncommitted changes')"
+        echo "vita3k: $VITA3K (slot ${MINA_V3K_SLOT:-1}: $V3)"
+        echo "seconds: asked $SECS, ran $waited; end: $how"
+        echo "MHZ=${MHZ:-444} GPU_SCALE=${GPU_SCALE:-37}"
+    } > "$d/run.txt"
+    echo "run kept in $d"
+    # the oldest beyond KEEP go (names sort by date); only directories named like a run
+    if [ -n "$RUNS" ] && [ "$KEEP" -gt 0 ] 2> /dev/null; then
+        ls -1d "$RUNS"/20[0-9][0-9][01][0-9][0-3][0-9]-* 2> /dev/null | sort | awk -v k="$KEEP" '{ a[NR] = $0 } END { for (i = 1; i <= NR - k; i++) print a[i] }' |
+            while IFS= read -r old; do
+                case "$old" in "$RUNS"/20*-s*) rm -rf "$old";; esac
+            done
+    fi
+}
+trap 'how=killed; keep_run; exit 143' TERM INT HUP
 while [ $waited -lt "$SECS" ]; do
     sleep 5
     waited=$((waited + 5))
     if ! kill -0 "$vpid" 2> /dev/null; then
         wait "$vpid"
-        echo "Vita3K exited after ${waited}s (status $?)"
+        st=$?
+        how=exited$st
+        echo "Vita3K exited after ${waited}s (status $st)"
         break
     fi
     # the game ended (a fatal ends the process: rt_fatal) and Vita3K went back to its app list
     if grep -aq "Game closed:" "$BUILD/vita3k.log" 2> /dev/null; then
+        how=closed
         echo "the game ended after ${waited}s (Vita3K closed)"
         break
     fi
 done
+[ $how = running ] && how=limit
 kill -9 "$vpid" 2> /dev/null
+keep_run
 echo "---- mina.log (tail) ----"
 tail -40 "$DATA/mina.log" 2>/dev/null
