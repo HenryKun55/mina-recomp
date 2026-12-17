@@ -11734,14 +11734,25 @@ int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
 /* MINA_CPCB=<the Mac address of an update queue callback, e.g. 0x100a711fc> (a -DMINA_PROFILE=ON
  * build, the icount Vita3K; MINA_CP=-1 turns the call profile on): the call profile of that callback's
  * calls, by turns with and without. MINA_CPCB=any: of every callback the loop does not send to a
- * native, a window each (MINA_CP_WINDOWS: windows counted a report) */
+ * native, a window each (MINA_CP_WINDOWS: windows counted a report). A list (comma-separated
+ * addresses): one at a time, the next after each report (2 x MINA_CP_WINDOWS windows), round. */
 static uint64_t cpcb_fn = 1;
 static char cpcb_what[48];
 static uint64_t cpcb_cur;
+static uint64_t cpcb_list[16];
+static int cpcb_nlist, cpcb_at;
+static uint32_t cpcb_wins, cpcb_per;
 static void cpcb_call(Ctx *c) { rt_call(c, cpcb_cur); }
 static int cpcb_window(Ctx *c)
 {
-    return cp_window(c, cpcb_what, cpcb_call);
+    const int r = cp_window(c, cpcb_what, cpcb_call);
+    if (r && cpcb_nlist > 1 && ++cpcb_wins == 2 * cpcb_per) {
+        cpcb_wins = 0;
+        cpcb_at = (cpcb_at + 1) % cpcb_nlist;
+        cpcb_fn = cpcb_list[cpcb_at];
+        snprintf(cpcb_what, sizeof cpcb_what, "callback %#llx", (unsigned long long)(cpcb_fn + 0xff000000ull));
+    }
+    return r;
 }
 static int cpcb_match(uint64_t fn)
 {
@@ -11749,6 +11760,14 @@ static int cpcb_match(uint64_t fn)
         const char *e = getenv("MINA_CPCB");
         cpcb_fn = !e ? 0 : !strcmp(e, "any") ? ~0ull : strtoull(e, NULL, 0) - 0xff000000ull;
         snprintf(cpcb_what, sizeof cpcb_what, "callback %s", e ? e : "-");
+        if (e && strchr(e, ',')) {
+            for (const char *q = e; q && *q && cpcb_nlist < 16; q = strchr(q, ',') ? strchr(q, ',') + 1 : NULL)
+                cpcb_list[cpcb_nlist++] = strtoull(q, NULL, 0) - 0xff000000ull;
+            const char *w = getenv("MINA_CP_WINDOWS");
+            cpcb_per = w && strtoul(w, NULL, 0) ? (uint32_t)strtoul(w, NULL, 0) : 32;
+            cpcb_fn = cpcb_list[0];
+            snprintf(cpcb_what, sizeof cpcb_what, "callback %#llx", (unsigned long long)(cpcb_fn + 0xff000000ull));
+        }
     }
     cpcb_cur = fn;
     extern Ctx *volatile g_cp_ctx;
