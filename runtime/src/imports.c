@@ -26,7 +26,7 @@ static void imp_missing(Ctx *c)
     rt_log("unimplemented import %s (x0=%#llx x1=%#llx x2=%#llx)\n",
             g_import_names[c->cur_import], (unsigned long long)c->x[0],
             (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
-    abort();
+    rt_exit_process(1);
 }
 
 /* Imports that are data, by name, when no implementation says otherwise. */

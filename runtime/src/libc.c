@@ -1467,7 +1467,12 @@ static void imp_getenv(Ctx *c)
 }
 static void imp_getpagesize(Ctx *c) { RET(16384); }
 static void imp_abort(Ctx *c) { (void)c; rt_fatal("guest called abort()"); }
-static void imp_exit(Ctx *c) { exit((int)A0); }
+/* the game's exit: the process ends as on a fatal (rt_exit_process), not through newlib's exit */
+static void imp_exit(Ctx *c)
+{
+    rt_log("exit(%d)\n", (int)A0);
+    rt_exit_process((int)A0);
+}
 static void imp_stack_chk_fail(Ctx *c) { (void)c; rt_fatal("guest stack check failed"); }
 static void stack_guard_init(uint32_t a) { rt_st64(G(a), 0x2F8A6C3D9B1E4F70ull); }
 static void imp_nop(Ctx *c) { (void)c; }

@@ -4528,6 +4528,26 @@ void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
         f_1e13ac_orig(c);
         return;
     }
+    {   /* MINA_TEST_ABORT=s: abort() s seconds into the game (rt_exit_process through the wrap);
+         * MINA_TEST_ABORT_OLD=1: newlib's own abort (__real_abort), as before */
+        static int tab = -1, old;
+        static uint64_t t0;
+        if (tab < 0) {
+            const char *v = getenv("MINA_TEST_ABORT");
+            tab = v ? atoi(v) : 0;
+            old = getenv("MINA_TEST_ABORT_OLD") != NULL;
+            t0 = now_us();
+        }
+        if (tab > 0 && now_us() - t0 > (uint64_t)tab * 1000000u) {
+            rt_log("[test] abort() after %d s (MINA_TEST_ABORT%s)\n", tab, old ? ", newlib's" : "");
+#if defined(__vita__)
+            void __real_abort(void);
+            if (old)
+                __real_abort();
+#endif
+            abort();
+        }
+    }
     /* MINA_FPS: the time of Game::Update's 26 passes, from the first one's call to the last one's
      * return, per frame (every 120 frames) */
     static int timed = -1;

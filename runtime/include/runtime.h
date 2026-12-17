@@ -146,5 +146,6 @@ typedef struct HostTls {
 HostTls *host_tls(void);
 #endif   /* guest functions on the host stack */
 void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+void rt_exit_process(int code) __attribute__((noreturn));
 
 #endif
