@@ -197,3 +197,6 @@ __ZN15ShadowComponentC2EP13GameComponentP8GameAnimPKcS5_b
 # DrawCall's layouts: the vertex formats made and destroyed, counted (metal_natives.c)
 __ZN15ycVertexFormats3GetEy
 __ZN14ycVertexFormat7DestroyEv
+# RoomManager::UpdateState's culling (runtime/src/roomcull.c): its A/B and verify around the callback, the culls recorded
+__ZN11RoomManager6UpdateEP20ycUpdateQueueContext
+__ZN14SpawnComponent4CullEb

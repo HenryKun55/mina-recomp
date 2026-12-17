@@ -1,0 +1,4 @@
+# Natives called inside recompiled functions (tools/recomp/gen.py --hooks): ADDR NAME TARGET [ARG...]
+# RoomManager::UpdateState's last part, the spawn components outside the room's camera bounds culled
+# (runtime/src/roomcull.c): x19 the regions' list
+0x100a6b9d0 rm_cull_hook 0x100a6b984 x19
