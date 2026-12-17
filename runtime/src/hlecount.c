@@ -26,29 +26,48 @@ static const char *const hle_names[] = {
     "(c)__getreent",                           /* not an import: the C library's, which asks for the TLS */
     "(c)free",
     "(c)free(NULL)",
+    "(c)vitasdk_get_tls_data",                 /* (pthread-embedded's TLS: pthread_getspecific / setspecific) */
+    "(c)vitasdk_get_pthread_data",
+    "(c)pthread_getspecific",
+    "(c)pthread_self",
+    "(c)getenv",
+    "(c)snprintf",
 };
-enum { HLE_COUNT = sizeof hle_names / sizeof hle_names[0], HLE_GETREENT = HLE_COUNT - 3, HLE_FREE, HLE_FREE0 };
+enum {
+    HLE_COUNT = sizeof hle_names / sizeof hle_names[0],
+    HLE_GETREENT = HLE_COUNT - 9,
+    HLE_FREE,
+    HLE_FREE0,
+    HLE_TLSDATA,
+    HLE_PTHDATA,
+    HLE_GETSPEC,
+    HLE_SELF,
+    HLE_GETENV,
+    HLE_SNPRINTF
+};
 
-/* the renderer's calls by call site (the return address): an open-addressed table */
+/* the renderer's (and, for the C library's calls, the game thread's) calls by call site (the
+ * return address): an open-addressed table each */
 enum { SITES = 4096 };
-static uint32_t site_lr[SITES], site_i[SITES], site_n[SITES], site_prev[SITES];
-void hle_rec(uint32_t lr, uint32_t i)
+static uint32_t site_lr[2][SITES], site_i[2][SITES], site_n[2][SITES], site_prev[2][SITES];
+static void hle_rec_k(int w, uint32_t lr, uint32_t i)
 {
-    g_hle_n[0][i]++;
+    g_hle_n[w][i]++;
     uint32_t h = (lr * 2654435761u) >> 20;
     for (int k = 0; k < 64; k++, h = (h + 1) & (SITES - 1)) {
-        if (site_lr[h] == lr) {
-            site_n[h]++;
+        if (site_lr[w][h] == lr && site_i[w][h] == i) {
+            site_n[w][h]++;
             return;
         }
-        if (!site_lr[h]) {
-            site_lr[h] = lr;
-            site_i[h] = i;
-            site_n[h] = 1;
+        if (!site_lr[w][h]) {
+            site_lr[w][h] = lr;
+            site_i[w][h] = i;
+            site_n[w][h] = 1;
             return;
         }
     }
 }
+void hle_rec(uint32_t lr, uint32_t i) { hle_rec_k(0, lr, i); }
 #define S_(x) #x
 #define S(x) S_(x)
 #define HLE(i, n)                                                                                   \
@@ -155,16 +174,72 @@ struct _reent;
 struct _reent *__real___getreent(void);
 struct _reent *__wrap___getreent(void)
 {
-    if (tp() == g_hle_tp[0])
-        hle_rec((uint32_t)__builtin_return_address(0), HLE_GETREENT);
-    return __real___getreent();
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_GETREENT);
+    struct _reent *mina_getreent(void);
+    return mina_getreent();
 }
 void __real_free(void *);
 void __wrap_free(void *p)
 {
-    if (tp() == g_hle_tp[0])
-        hle_rec((uint32_t)__builtin_return_address(0), p ? HLE_FREE : HLE_FREE0);
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), p ? HLE_FREE : HLE_FREE0);
     __real_free(p);
+}
+void *__real_vitasdk_get_tls_data(void *);
+void *__wrap_vitasdk_get_tls_data(void *t)
+{
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_TLSDATA);
+    return __real_vitasdk_get_tls_data(t);
+}
+void *__real_vitasdk_get_pthread_data(void *);
+void *__wrap_vitasdk_get_pthread_data(void *t)
+{
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_PTHDATA);
+    return __real_vitasdk_get_pthread_data(t);
+}
+void *__real_pthread_getspecific(unsigned);
+void *__wrap_pthread_getspecific(unsigned k)
+{
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_GETSPEC);
+    return __real_pthread_getspecific(k);
+}
+char *__real_getenv(const char *);
+char *__wrap_getenv(const char *n)
+{
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_GETENV);
+    return __real_getenv(n);
+}
+#include <stdarg.h>
+int __wrap_snprintf(char *o, size_t n, const char *f, ...)
+{
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_SNPRINTF);
+    va_list ap;
+    va_start(ap, f);
+    const int r = vsnprintf(o, n, f, ap);
+    va_end(ap);
+    return r;
+}
+unsigned __real_pthread_self(void);
+unsigned __wrap_pthread_self(void)
+{
+    const int w = who();
+    if (w >= 0)
+        hle_rec_k(w, (uint32_t)__builtin_return_address(0), HLE_SELF);
+    unsigned mina_pthread_self(void);
+    return mina_pthread_self();
 }
 void hle_set_thread(int k)
 {
@@ -209,32 +284,34 @@ void hle_report(int frames)
         }
         rt_log("%s\n", line);
     }
-    /* the renderer's 40 busiest call sites */
-    static uint32_t d[SITES];
-    int top[40], m = 0;
-    for (int h = 0; h < SITES; h++) {
-        d[h] = site_n[h] - site_prev[h];
-        site_prev[h] = site_n[h];
-    }
-    for (int j = 0; j < 40; j++) {
-        int b = -1;
+    /* each thread's 60 busiest call sites (the game thread: the C library's calls only) */
+    for (int w = 0; w < 2; w++) {
+        static uint32_t d[SITES];
+        int top[60], m = 0;
         for (int h = 0; h < SITES; h++) {
-            int used = 0;
-            for (int q = 0; q < m; q++)
-                used |= top[q] == h;
-            if (!used && d[h] && (b < 0 || d[h] > d[b]))
-                b = h;
+            d[h] = site_n[w][h] - site_prev[w][h];
+            site_prev[w][h] = site_n[w][h];
         }
-        if (b < 0)
-            break;
-        top[m++] = b;
+        for (int j = 0; j < 60; j++) {
+            int b = -1;
+            for (int h = 0; h < SITES; h++) {
+                int used = 0;
+                for (int q = 0; q < m; q++)
+                    used |= top[q] == h;
+                if (!used && d[h] && (b < 0 || d[h] > d[b]))
+                    b = h;
+            }
+            if (b < 0)
+                break;
+            top[m++] = b;
+        }
+        char line[3072];
+        int o = snprintf(line, sizeof line, "[hle] %s's call sites per presented frame:", w ? "game thread" : "renderer");
+        for (int j = 0; j < m && o < (int)sizeof line - 80; j++)
+            o += snprintf(line + o, sizeof line - o, " %08x %s %.1f,", (unsigned)site_lr[w][top[j]],
+                          hle_names[site_i[w][top[j]]] + 3, d[top[j]] / (double)frames);
+        rt_log("%s\n", line);
     }
-    char line[2048];
-    int o = snprintf(line, sizeof line, "[hle] renderer's call sites per presented frame:");
-    for (int j = 0; j < m && o < (int)sizeof line - 80; j++)
-        o += snprintf(line + o, sizeof line - o, " %08x %s %.1f,", (unsigned)site_lr[top[j]], hle_names[site_i[top[j]]] + 3,
-                      d[top[j]] / (double)frames);
-    rt_log("%s\n", line);
 }
 #else
 void hle_set_thread(int k) { (void)k; }

@@ -75,6 +75,80 @@ HostTls *host_tls(void)
         return g_tslot_host[s];
     return host_tls_(s);
 }
+
+/* newlib's __getreent (every malloc, free, calloc, snprintf, getenv: an import of
+ * sceKernelGetTLSAddr through __getreent_for_thread) and pthread-embedded's pthread_self (every
+ * lock and unlock of a recursive mutex, gpu_mutex's trylock: pthread_getspecific, the same import
+ * and a walk of its key list) for the renderer and the game thread, kept by slot (tslot.h: only that
+ * thread reads or writes its slot). A thread's reent and its pthread_t are the same from their first
+ * call to the thread's end (newlib frees the reent, pthread-embedded the handle, when the thread
+ * exits, after ThreadMain has returned; rt_tslot_set(k, 0) clears the slot's copies first). Linked
+ * with --wrap (the C library's and pthread's own calls come here too); MINA_HLECOUNT's counting
+ * wrappers call these. MINA_LK_AB bit 128: the library's every time. */
+struct _reent;
+struct _reent *__real___getreent(void);
+pthread_t __real_pthread_self(void);
+struct _reent *g_tslot_reent[2];
+pthread_t g_tslot_self[2];
+static int g_tslot_self_ok[2];
+static struct _reent *mina_getreent_(void);
+struct _reent *mina_getreent(void)
+{
+    extern int g_lk_ab;
+    if (__builtin_expect(g_lk_ab, 0)) {      /* (MINA_LK_AB: its instructions) */
+        void lk_meas(int m, uint64_t i0);
+        const uint64_t i0 = v3k_icount();
+        struct _reent *r = mina_getreent_();
+        lk_meas(8, i0);
+        return r;
+    }
+    return mina_getreent_();
+}
+static struct _reent *mina_getreent_(void)
+{
+    extern int g_lk_old;
+    const int s = rt_tslot();
+    if (s >= 0 && g_tslot_reent[s] && !(g_lk_old & 128))
+        return g_tslot_reent[s];
+    struct _reent *r = __real___getreent();
+    if (s >= 0)
+        g_tslot_reent[s] = r;
+    return r;
+}
+static pthread_t mina_pthread_self_(void);
+pthread_t mina_pthread_self(void)
+{
+    extern int g_lk_ab;
+    if (__builtin_expect(g_lk_ab, 0)) {      /* (MINA_LK_AB: its instructions) */
+        void lk_meas(int m, uint64_t i0);
+        const uint64_t i0 = v3k_icount();
+        const pthread_t t = mina_pthread_self_();
+        lk_meas(9, i0);
+        return t;
+    }
+    return mina_pthread_self_();
+}
+static pthread_t mina_pthread_self_(void)
+{
+    extern int g_lk_old;
+    const int s = rt_tslot();
+    if (s >= 0 && g_tslot_self_ok[s] && !(g_lk_old & 128))
+        return g_tslot_self[s];
+    const pthread_t t = __real_pthread_self();
+    if (s >= 0) {
+        g_tslot_self[s] = t;
+        g_tslot_self_ok[s] = 1;
+    }
+    return t;
+}
+void tslot_tls_clear(int k)
+{
+    g_tslot_host[k] = NULL;
+    g_tslot_reent[k] = NULL;
+    g_tslot_self_ok[k] = 0;
+}
+__attribute__((weak)) struct _reent *__wrap___getreent(void) { return mina_getreent(); }
+__attribute__((weak)) pthread_t __wrap_pthread_self(void) { return mina_pthread_self(); }
 #else
 static __thread Ctx *tl_ctx;
 #endif
