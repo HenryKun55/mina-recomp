@@ -2,6 +2,8 @@
 """Reads the game thread's memory trace (runtime/src/memtrace.c, a MINA_MEMTRACE build).
 
 memtrace.py TRACE segs                 per traced fixed update: each site's segments, words read / written
+memtrace.py TRACE rmp [k]              the tower remap prepass's first parts (site 0xf0a001) against what the prepass
+                                       moves them ahead of or alongside: the words they would share (0: independent)
 memtrace.py TRACE block PATTERN [k]    the segments whose function's name contains PATTERN (e.g.
                                        ycRenderPass::Update) against every other segment of the same
                                        traced frames: words the block reads that another writes (RAW if
@@ -149,6 +151,50 @@ def main():
             for name, n in sorted(d.items(), key=lambda x: -x[1])[:k]:
                 if n:
                     print("%9d  %s" % (n, name[:110]))
+        return
+    if sys.argv[2] == "rmp":
+        # the tower remap's prepass (tower.c, rmp_prepass): each per-thing call's first part (site
+        # 0xf0a001: the new position and RefreshWorldTransform) moved before the set's loop and run on
+        # two cores. Against every other segment of the remap's stretch of the frame (from its first
+        # per-thing segment to its last: the other things' parts, the loop's code, the other first
+        # parts) that it is moved ahead of or alongside (the segments before it, the other first parts):
+        # words the first part writes that another reads or writes, words it reads that another
+        # writes. 0 of each: the first parts can run first, in any order, on any core.
+        k = int(sys.argv[3]) if len(sys.argv) > 3 else 20
+        thing = 0x721200     # ApplyPositionRemapping(float, float, GameComponent*, ...): the per-thing call
+        rm = set(range(0xf0a001, 0xf0a008))
+        nfr = nset = npart = nempty = 0
+        bad_w, bad_r = defaultdict(int), defaultdict(int)
+        for fr in frames:
+            fs = sorted((s for s in segs if s.frame == fr), key=lambda s: s.seq)
+            idx = [i for i, s in enumerate(fs) if s.site == thing or s.site in rm]
+            if not idx:
+                continue
+            nfr += 1
+            span = fs[idx[0]:idx[-1] + 1]
+            parts = [s for s in span if s.site == 0xf0a001]
+            npart += len(parts)
+            for p in parts:
+                if not any(v[1] for v in p.pages.values()):
+                    nempty += 1
+                for o in span:
+                    # what the prepass changes: p runs before the segments of the stretch that came
+                    # before it (the earlier things' other parts, the loop's code) and alongside the
+                    # other first parts; the segments after it stay after it
+                    if o is p or (o.seq > p.seq and o.site != 0xf0a001):
+                        continue
+                    a = overlap(p.pages, o.pages, 1, 0) + overlap(p.pages, o.pages, 1, 1)   # p writes, o reads/writes
+                    b = overlap(p.pages, o.pages, 0, 1)                                     # p reads, o writes
+                    if a:
+                        bad_w[label(o)] += a
+                    if b:
+                        bad_r[label(o)] += b
+        print("%d traced fixed updates with the remap, %d first parts (%d writing nothing)" % (nfr, npart, nempty))
+        for title, d in (("words a first part writes that a segment it is moved ahead of or alongside reads or writes", bad_w),
+                         ("words a first part reads that a segment it is moved ahead of or alongside writes", bad_r)):
+            print("\n== %s: %d" % (title, sum(d.values())))
+            for name, n in sorted(d.items(), key=lambda x: -x[1])[:k]:
+                print("%9d  %s" % (n, name[:110]))
         return
     raise SystemExit(__doc__)
 
