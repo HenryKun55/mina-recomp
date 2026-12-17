@@ -336,9 +336,39 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
         return;
     }
     /* both, from the same memory: the position (x, y), the angle, the int, the bool */
-    static uint32_t checked, bad;
+    static uint32_t checked_[2], bad_[2];
+    static __thread int inj;
     GM_BEGIN;
     const uint32_t P = (uint32_t)c->x[3], ANG = (uint32_t)c->x[4], OI = (uint32_t)c->x[5], OB = (uint32_t)c->x[6];
+    {
+        /* MINA_VERIFY_NANBOX=1: every 8th call first made (and compared) with a NaN or an
+         * infinity in the position's x, y or z or in s0, by turns; what it wrote put back after */
+        static int nb = -1;
+        static uint32_t nb_calls;
+        if (nb < 0)
+            nb = getenv("MINA_VERIFY_NANBOX") != NULL;
+        if (nb && !inj && (__atomic_fetch_add(&nb_calls, 1, __ATOMIC_RELAXED) & 7) == 0) {
+            static const uint32_t val[] = { 0xffc00000u, 0x7fc00000u, 0xffc12345u, 0x7fc00abcu, 0xff800001u,
+                                            0x7f800000u, 0xff800000u };
+            const uint32_t t = __atomic_load_n(&checked_[1], __ATOMIC_RELAXED);
+            uint8_t keep[4][12];
+            const uint32_t kat[4] = { P, ANG, OI, OB }, kn[4] = { 12, ANG ? 4u : 0u, 4, 1 };
+            for (int k = 0; k < 4; k++)
+                memcpy(keep[k], GP(kat[k]), kn[k]);
+            const Ctx save = *c;
+            if (t % 4 == 3)
+                c->v[0].s[0] = val[(t / 4) % 7];
+            else
+                rt_st32(GP(P + 4 * (t % 4)), val[(t / 4) % 7]);
+            inj = 1;
+            nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycVec3PfPiPbf(c);
+            inj = 0;
+            *c = save;
+            for (int k = 3; k >= 0; k--)
+                memcpy(GP(kat[k]), keep[k], kn[k]);
+        }
+    }
+    uint32_t *const checked = &checked_[inj], *const bad_p = &bad_[inj];
     uint8_t pre[4][8], mine[4][8], theirs[4][8];
     const uint32_t at[4] = { P, ANG, OI, OB };
     const uint32_t n[4] = { 8, ANG ? 4u : 0u, 4, 1 };
@@ -357,18 +387,19 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
         memcpy(theirs[k], GP(at[k]), n[k]);
         diff |= memcmp(mine[k], theirs[k], n[k]) != 0;
     }
-    const uint32_t ck = __atomic_add_fetch(&checked, 1, __ATOMIC_RELAXED);
+    const uint32_t ck = __atomic_add_fetch(checked, 1, __ATOMIC_RELAXED);
     if (diff) {
-        const uint32_t nb = __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+        const uint32_t nb = __atomic_add_fetch(bad_p, 1, __ATOMIC_RELAXED);
         if (nb <= 10)
-            rt_log("[verify] tower skew differs: tower %#x anim %#x b %u pos %#x: x %08x/%08x y %08x/%08x ang %08x/%08x int %d/%d bool %u/%u\n",
-                   (uint32_t)in.x[0], (uint32_t)in.x[1], (uint32_t)in.x[2] & 0xff, P,
+            rt_log("[verify] tower skew%s differs: tower %#x anim %#x b %u pos %#x: x %08x/%08x y %08x/%08x ang %08x/%08x int %d/%d bool %u/%u\n",
+                   inj ? " with a NaN put in" : "", (uint32_t)in.x[0], (uint32_t)in.x[1], (uint32_t)in.x[2] & 0xff, P,
                    *(uint32_t *)mine[0], *(uint32_t *)theirs[0], *(uint32_t *)(mine[0] + 4), *(uint32_t *)(theirs[0] + 4),
                    ANG ? *(uint32_t *)mine[1] : 0, ANG ? *(uint32_t *)theirs[1] : 0,
                    *(int32_t *)mine[2], *(int32_t *)theirs[2], mine[3][0], theirs[3][0]);
     }
-    if (ck % 4096 == 0)
-        rt_log("[verify] tower skew: %u checked, %u differ (memo: %u of %u hits)\n", ck, __atomic_load_n(&bad, __ATOMIC_RELAXED),
+    if (ck % (inj ? 512u : 4096u) == 0)
+        rt_log("[verify] tower skew%s: %u checked, %u differ (memo: %u of %u hits)\n", inj ? " with a NaN put in" : "", ck,
+               __atomic_load_n(bad_p, __ATOMIC_RELAXED),
                sk_hits[0] + sk_hits[1] + sk_hits[2], sk_calls[0] + sk_calls[1] + sk_calls[2]);
 }
 

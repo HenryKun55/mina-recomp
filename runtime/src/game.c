@@ -1062,6 +1062,83 @@ static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), cons
         rt_log("[verify] %s: %u calls checked, %u differ\n", name, checked, bad);
 }
 
+/* MINA_VERIFY_NANBOX=1 (with MINA_VERIFY_XFORM): every 4th call is made again, the native's and
+ * the game's code, on copies of its transforms (in scratch memory, aliasing kept) with one of
+ * their values, or two, a NaN or an infinity by turns (negative and positive quiet NaNs with
+ * payloads, a signaling one, +-inf), the outputs compared. regs: the transforms' registers, the
+ * output first (x0) */
+static int nanbox_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_VERIFY_NANBOX") != NULL;
+    return on;
+}
+typedef struct NbCount {
+    uint32_t calls, checked, bad;
+} NbCount;
+static void nanbox_call(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const char *name, NbCount *k,
+                        const int *regs, int nregs)
+{
+    static uint32_t scratch;
+    static int busy;
+    if (busy || (k->calls++ & 3) != 0)
+        return;
+    busy = 1;
+    if (!scratch)
+        scratch = gmalloc(4096);
+    static const uint32_t val[] = { 0xffc00000u, 0x7fc00000u, 0xffc12345u, 0x7fc00abcu, 0xff800001u, 0x7f800000u,
+                                    0xff800000u };
+    Ctx save = *c;
+    uint32_t at[8], src[8];
+    for (int i = 0; i < nregs; i++) {
+        src[i] = (uint32_t)c->x[regs[i]];
+        at[i] = scratch + 64 * (uint32_t)i;
+        for (int j = 0; j < i; j++)
+            if (src[j] == src[i])
+                at[i] = at[j];
+        if (at[i] == scratch + 64 * (uint32_t)i)
+            memcpy(G(at[i]), G(src[i]), sizeof(XForm));
+    }
+    /* one value of an input (regs 1..), or two */
+    const uint32_t t = k->checked;
+    const int in = 1 + (int)(t % (uint32_t)(nregs - 1));
+    uint32_t *w = (uint32_t *)G(at[in]);
+    w[(t / 2) % 10] = val[(t / 20) % 7];
+    if (t % 3 == 0) {
+        const int in2 = 1 + (int)((t / 3) % (uint32_t)(nregs - 1));
+        ((uint32_t *)G(at[in2]))[(t / 5 + 3) % 10] = val[(t / 20 + 3) % 7];
+    }
+    uint8_t before[64 * 8], mine[sizeof(XForm)];
+    memcpy(before, G(scratch), sizeof before);
+    for (int i = 0; i < nregs; i++)
+        c->x[regs[i]] = at[i];
+    const Ctx in_ = *c;
+    nat(c);
+    memcpy(mine, G(at[0]), sizeof mine);
+    memcpy(G(scratch), before, sizeof before);
+    *c = in_;
+    orig(c);
+    k->checked++;
+    if (memcmp(mine, G(at[0]), sizeof mine) != 0 && k->bad++ < 10) {
+        const uint32_t *m = (const uint32_t *)mine, *g = G(at[0]), *a = (const uint32_t *)before;
+        rt_log("[verify] %s with a NaN put in differs (%u of %u), mine/game:", name, k->bad, k->checked);
+        for (int i = 0; i < 10; i++)
+            rt_log(" %08x/%08x", m[i], g[i]);
+        rt_log("; the inputs:");
+        for (int r = 1; r < nregs; r++) {
+            rt_log(" |");
+            for (int i = 0; i < 10; i++)
+                rt_log(" %08x", a[(at[r] - scratch) / 4 + (uint32_t)i]);
+        }
+        rt_log(" flags %#llx\n", (unsigned long long)save.x[regs[1] == 1 ? 3 : 4]);
+    }
+    if ((k->checked & 0x3fff) == 0)
+        rt_log("[verify] %s with a NaN put in: %u calls checked, %u differ\n", name, k->checked, k->bad);
+    *c = save;
+    busy = 0;
+}
+
 static int g_bs_on;
 static void composite_stats(Ctx *c, const void *ra);
 void nat__ZNK11ycTransform9CompositeERKS_y(Ctx *c)
@@ -1073,6 +1150,11 @@ void nat__ZNK11ycTransform9CompositeERKS_y(Ctx *c)
         return;
     }
     if (verify_xform()) {
+        if (nanbox_on()) {
+            static NbCount k;
+            static const int regs[] = { 0, 1, 2 };
+            nanbox_call(c, composite, f_1e4cdc_orig, "ycTransform::Composite", &k, regs, 3);
+        }
         verify_against(c, composite, f_1e4cdc_orig, "ycTransform::Composite", sizeof(XForm));
         return;
     }
@@ -1080,9 +1162,71 @@ void nat__ZNK11ycTransform9CompositeERKS_y(Ctx *c)
 }
 
 static void compose(XForm *o, const XForm *a, const XForm *bp, uint64_t f);
+/* A NaN in a transform: with two NaN operands an operation gives the first one (sign and
+ * payload, FPSCR.DN=0), and which one is first is up to the compiler, in the native's C as in the
+ * recompiled game's (GCC may swap a commutative operation's operands): MINA_VERIFY_XFORM found 1 of
+ * 61225 Composite calls with t -nan where the game had nan, and MINA_VERIFY_NANBOX (NaNs put into
+ * the inputs) two thirds of such calls differing in sign or payload. So with a NaN in an input
+ * the game's code itself is run (xf_game: on copies of the transforms in the guest stack, aliasing
+ * kept), the same bits by construction. Infinities too: a NaN made of them (inf - inf, 0 * inf) is
+ * the default NaN 7fc00000, but one side's GCC may negate it (vmls: d - n * m as d + -(n * m)),
+ * the other's not (MINA_VERIFY_NANBOX: ffc00000 / 7fc00000 with an inf put in). Finite inputs
+ * make neither (but for an overflow). The check: 10 words a transform (exponent all ones), NEON */
+static inline int xf_special(const XForm *x)
+{
+    const uint32_t *w = (const uint32_t *)x;
+    const uint32x4_t m = vdupq_n_u32(0x7fffffffu), inf = vdupq_n_u32(0x7f800000u);
+    const uint32x4_t a = vcgeq_u32(vandq_u32(vld1q_u32(w), m), inf);
+    const uint32x4_t b = vcgeq_u32(vandq_u32(vld1q_u32(w + 4), m), inf);
+    const uint32x2_t c = vcge_u32(vand_u32(vld1_u32(w + 8), vget_low_u32(m)), vget_low_u32(inf));
+    const uint32x4_t ab = vorrq_u32(a, b);
+    const uint32x2_t r = vorr_u32(vorr_u32(vget_low_u32(ab), vget_high_u32(ab)), c);
+    return (vget_lane_u32(r, 0) | vget_lane_u32(r, 1)) != 0;
+}
+uint64_t g_xf_game_calls;
+/* the game's function fn on copies of the transforms (n of them: the output first, then the
+ * inputs, each with its register; the same pointer, the same copy) below c's sp, the other
+ * registers as given; the output copied back */
+static void xf_game(Ctx *c, void (*fn)(Ctx *), XForm *o, const XForm *const *in, const int *reg, int n,
+                    const int *oreg, const uint64_t *oval, int no)
+{
+    Ctx save = *c;
+    const uint64_t base = (c->sp - 64 * 8 - 64) & ~15ull;
+    uint64_t at[8];
+    const void *ptr[8];
+    for (int i = 0; i < n; i++) {
+        ptr[i] = i ? (const void *)in[i - 1] : (const void *)o;
+        at[i] = base + 64 * (uint64_t)i;
+        int fresh = 1;
+        for (int j = 0; j < i && fresh; j++)
+            if (ptr[j] == ptr[i])
+                at[i] = at[j], fresh = 0;
+        if (fresh)
+            memcpy(G(at[i]), ptr[i], sizeof(XForm));
+    }
+    for (int i = 0; i < n; i++)
+        c->x[reg[i]] = at[i];
+    for (int i = 0; i < no; i++)
+        c->x[oreg[i]] = oval[i];
+    c->sp = base;
+    fn(c);
+    memcpy(o, G(at[0]), sizeof(XForm));
+    *c = save;
+    g_xf_game_calls++;
+}
+static void compose_x(Ctx *c, XForm *o, const XForm *a, const XForm *bp, uint64_t f)
+{
+    if (__builtin_expect(xf_special(a) | xf_special(bp), 0)) {
+        static const int reg[] = { 0, 1, 2 }, oreg[] = { 3 };
+        const XForm *in[] = { a, bp };
+        xf_game(c, f_1e4cdc_orig, o, in, reg, 3, oreg, &f, 1);
+        return;
+    }
+    compose(o, a, bp, f);
+}
 static void composite(Ctx *c)
 {
-    compose(G(c->x[0]), G(c->x[1]), G(c->x[2]), c->x[3]);
+    compose_x(c, G(c->x[0]), G(c->x[1]), G(c->x[2]), c->x[3]);
 }
 
 /* o may be a: b is copied into o first, a is read after (as the game does) */
@@ -1436,21 +1580,29 @@ void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
  * composite. */
 static float iso_depth(uint64_t comp, uint32_t mode, float a, float b, float cc);
 void f_87363c_orig(Ctx *c);
-static void calc_transform_p(Ctx *c, XForm *o, uint64_t pa, const XForm *ap, const XForm *bp, uint64_t flags,
-                             uint32_t w5, uint32_t w6)
+/* 1 when done; 0 (o not written) with a NaN or an infinity in A, B, P's floats or the iso depth: then the
+ * game's code (calc_transform_x) */
+static int calc_transform_p(Ctx *c, XForm *o, uint64_t pa, const XForm *ap, const XForm *bp, uint64_t flags,
+                            uint32_t w5, uint32_t w6)
 {
     GM_BEGIN;
     const uint32_t mode = w5 ? rt_ld32(GP(pa + 0xc)) : 0;
     if (!mode) {
+        if (xf_special(ap) | xf_special(bp))
+            return 0;
         compose(o, ap, bp, flags);
-        return;
+        return 1;
     }
     const float *p = GP(pa);
+    if (xf_special(ap) | xf_special(bp) | !isfinite(p[0]) | !isfinite(p[1]) | !isfinite(p[2]) | !isfinite(p[4]))
+        return 0;
     XForm b = *bp;
     const float bz = b.t[2];
     const float ty = w6 ? b.t[1] : -0.0f;
     /* GetIsoDepth(x0 = P+0x18, x1 = mode, s0 = A.t[1] + P[0] + (B.t[1] or -0), s1 = P[4], s2 = P[2]) */
     const float depth = iso_depth(lp(pa + 0x18), mode, (ap->t[1] + p[0]) + ty, p[4], p[2]);
+    if (__builtin_expect(!isfinite(depth), 0))
+        return 0;
     b.t[2] = depth - p[1];
     XForm a = *ap;
     const uint32_t pflags = rt_ld32(GP(pa + 0x14));
@@ -1459,20 +1611,36 @@ static void calc_transform_p(Ctx *c, XForm *o, uint64_t pa, const XForm *ap, con
     if (mode == 1) {
         b.t[2] = bz;
         compose(o, &a, &b, flags);
-        return;
+        return 1;
     }
     a.t[2] = 0.0f;
     compose(o, &a, &b, flags);
     if (mode != 8 && !(pflags >> 10 & 1))
         o->t[1] = bz + (az + o->t[1]);
+    return 1;
+}
+static void calc_transform_x(Ctx *c, XForm *o, uint64_t pa, const XForm *ap, const XForm *bp, uint64_t flags,
+                             uint32_t w5, uint32_t w6)
+{
+    if (calc_transform_p(c, o, pa, ap, bp, flags, w5, w6))
+        return;
+    static const int reg[] = { 0, 2, 3 }, oreg[] = { 1, 4, 5, 6 };
+    const XForm *in[] = { ap, bp };
+    const uint64_t oval[] = { pa, flags, w5, w6 };
+    xf_game(c, f_87363c_orig, o, in, reg, 3, oreg, oval, 4);
 }
 static void calc_transform(Ctx *c)
 {
-    calc_transform_p(c, G(c->x[0]), c->x[1], G(c->x[2]), G(c->x[3]), c->x[4], (uint32_t)c->x[5], (uint32_t)c->x[6]);
+    calc_transform_x(c, G(c->x[0]), c->x[1], G(c->x[2]), G(c->x[3]), c->x[4], (uint32_t)c->x[5], (uint32_t)c->x[6]);
 }
 void nat__ZN7IsoAnim13CalcTransformERK11ycTransformS2_ybb(Ctx *c)
 {
     if (verify_xform()) {
+        if (nanbox_on()) {
+            static NbCount k;
+            static const int regs[] = { 0, 2, 3 };
+            nanbox_call(c, calc_transform, f_87363c_orig, "IsoAnim::CalcTransform", &k, regs, 3);
+        }
         verify_against(c, calc_transform, f_87363c_orig, "IsoAnim::CalcTransform", sizeof(XForm));
         return;
     }
@@ -1630,6 +1798,22 @@ static void rwt_run(Ctx *c)
             AHEAD(GP(O + at[k]));
     }
     const XForm *W = GP(c->x[1]);
+    {
+        /* a NaN or an infinity in what the matrix is made of (the world W, the local transform, the
+         * parent's world, the depths): the game's code (compose_x's reason; MINA_VERIFY_NANBOX found
+         * the matrix's NaNs of the other sign) */
+        const uint64_t pr = lp(O + 0x200);
+        const float d0 = ldfp(O + 0x1d0), d1 = ldfp(O + 0x1d4), d2 = ldfp(O + 0x1d8), d4 = ldfp(O + 0x1e0);
+        int sp_ = xf_special(W) | xf_special(GP(O + 0x180)) | !isfinite(d0) | !isfinite(d1) | !isfinite(d2) |
+                  !isfinite(d4);
+        if (pr)
+            sp_ |= xf_special(GP(pr + 0x78)) | !isfinite(ldfp(pr + 0xc0)) | !isfinite(ldfp(pr + 0xc4));
+        if (__builtin_expect(sp_, 0)) {
+            g_xf_game_calls++;
+            f_9a65c4_orig(c);
+            return;
+        }
+    }
     const uint64_t saved_sp = c->sp;
     const uint64_t sp = saved_sp - 0xf0;
     c->sp = sp;
@@ -1664,7 +1848,7 @@ static void rwt_run(Ctx *c)
     int layer = 0;            /* 0: keep, 1: from x8 below, 2: 1.0 */
     uint64_t x8 = 0;
     if (par) {
-        compose(R, GP(par + 0x78), GP(O + 0x180), lp(O + 0x18));
+        compose_x(c, R, GP(par + 0x78), GP(O + 0x180), lp(O + 0x18));
         const uint32_t f = rt_ld32(GP(O + 0x1f8));
         if (!(f & 1))
             stfp(O + 0x1d0, ldfp(par + 0xc0) + s9);
@@ -1716,7 +1900,7 @@ static void rwt_run(Ctx *c)
         }
     }
     memcpy(GP(O + 0x274), R->t, 12);
-    calc_transform_p(c, L, O + 0x1d0, Wc, R, lp(O + 0x18), w22 >> 4 & 1, w22 >> 2 & 1);
+    calc_transform_x(c, L, O + 0x1d0, Wc, R, lp(O + 0x18), w22 >> 4 & 1, w22 >> 2 & 1);
     memcpy(GP(O + 0x25c), L->t, 12);
     stfp(sp + 4, 0.0f);
     float hook = 0.0f;
@@ -2287,40 +2471,73 @@ static void nat_recalc_entry(Ctx *c)
     }
     nat_recalc(c);
 }
+/* MINA_VERIFY_XFORM: the native and the game's code on the object (its snapshot put back between);
+ * restore: the snapshot from before put back after (the injected NaNs' runs) */
+static void rwt_cmp(Ctx *c, uint32_t *checked, uint32_t *bad, const char *what, int restore)
+{
+    static RwtSnap before, mine, theirs;
+    const uint64_t O = c->x[0];
+    /* (no matrix, hook or box: not the last object's) */
+    memset(&mine, 0, sizeof mine);
+    memset(&theirs, 0, sizeof theirs);
+    rwt_take(O, &before);
+    Ctx save = *c;
+    recalc_world_transform(c);
+    rwt_take(O, &mine);
+    rwt_put(O, &before);
+    *c = save;
+    f_9a65c4_orig(c);
+    rwt_take(O, &theirs);
+    (*checked)++;
+    if (memcmp(&mine, &theirs, sizeof mine) != 0 && (*bad)++ < 10) {
+        const uint8_t *a = (const uint8_t *)&mine, *b = (const uint8_t *)&theirs;
+        size_t i = 0;
+        while (a[i] == b[i]) i++;
+        uint32_t wa, wb;
+        memcpy(&wa, a + (i & ~3u), 4);
+        memcpy(&wb, b + (i & ~3u), 4);
+        rt_log("[verify] RecalcWorldTransform%s differs at snapshot byte %#x of %#x (mat at %#x, hooks %#x, boxes %#x): %08x, the game's %08x; its class %#x\n",
+               what, (unsigned)i, (unsigned)sizeof mine, (unsigned)offsetof(RwtSnap, m), (unsigned)offsetof(RwtSnap, h),
+               (unsigned)offsetof(RwtSnap, b), wa, wb, rt_ld32(G(O)));
+    }
+    if ((*checked & (restore ? 0x3ffu : 0xffffu)) == 0)
+        rt_log("[verify] RecalcWorldTransform%s: %u calls checked, %u differ\n", what, *checked, *bad);
+    if (restore)
+        rwt_put(O, &before);
+}
 static void nat_recalc(Ctx *c)
 {
     recalcs_total++;
     if (arm_defer(c))
         return;
     if (verify_xform()) {
-        static RwtSnap before, mine, theirs;
         static uint32_t checked, bad;
-        const uint64_t O = c->x[0];
-        /* (no matrix, hook or box: not the last object's) */
-        memset(&mine, 0, sizeof mine);
-        memset(&theirs, 0, sizeof theirs);
-        rwt_take(O, &before);
-        Ctx save = *c;
-        recalc_world_transform(c);
-        rwt_take(O, &mine);
-        rwt_put(O, &before);
-        *c = save;
-        f_9a65c4_orig(c);
-        rwt_take(O, &theirs);
-        checked++;
-        if (memcmp(&mine, &theirs, sizeof mine) != 0 && bad++ < 10) {
-            const uint8_t *a = (const uint8_t *)&mine, *b = (const uint8_t *)&theirs;
-            size_t i = 0;
-            while (a[i] == b[i]) i++;
-            uint32_t wa, wb;
-            memcpy(&wa, a + (i & ~3u), 4);
-            memcpy(&wb, b + (i & ~3u), 4);
-            rt_log("[verify] RecalcWorldTransform differs at snapshot byte %#x of %#x (mat at %#x, hooks %#x, boxes %#x): %08x, the game's %08x; its class %#x\n",
-                   (unsigned)i, (unsigned)sizeof mine, (unsigned)offsetof(RwtSnap, m), (unsigned)offsetof(RwtSnap, h),
-                   (unsigned)offsetof(RwtSnap, b), wa, wb, rt_ld32(G(O)));
+        if (nanbox_on()) {
+            /* MINA_VERIFY_NANBOX: every 8th call made again first on copies of its two transforms
+             * (x1, x2: in the guest stack) with a NaN or an infinity in one value, or two, the
+             * object put back after */
+            static uint32_t nb_calls, nb_checked, nb_bad;
+            if ((nb_calls++ & 7) == 0) {
+                static const uint32_t val[] = { 0xffc00000u, 0x7fc00000u, 0xffc12345u, 0x7fc00abcu, 0xff800001u,
+                                                0x7f800000u, 0xff800000u };
+                const uint64_t x1 = c->x[1], x2 = c->x[2], sp = c->sp;
+                const uint64_t base = (sp - 256) & ~15ull;
+                memcpy(G(base), G(x1), sizeof(XForm));
+                memcpy(G(base + 64), x2 == x1 ? G(x1) : G(x2), sizeof(XForm));
+                const uint32_t t = nb_checked;
+                ((uint32_t *)G(base + 64 * (t & 1)))[(t / 2) % 10] = val[(t / 20) % 7];
+                if (t % 3 == 0)
+                    ((uint32_t *)G(base + 64 * ((t / 3) & 1)))[(t / 5 + 3) % 10] = val[(t / 20 + 3) % 7];
+                c->x[1] = base;
+                c->x[2] = x2 == x1 ? base : base + 64;
+                c->sp = base;
+                rwt_cmp(c, &nb_checked, &nb_bad, " with a NaN put in", 1);
+                c->x[1] = x1;
+                c->x[2] = x2;
+                c->sp = sp;
+            }
         }
-        if ((checked & 0xffff) == 0)
-            rt_log("[verify] RecalcWorldTransform: %u calls checked, %u differ\n", checked, bad);
+        rwt_cmp(c, &checked, &bad, "", 0);
         return;
     }
     recalc_world_transform(c);
@@ -2423,7 +2640,7 @@ static void refresh_world_transform(Ctx *c)
             }
         }
         XForm r;
-        compose(&r, P, GP(E + 0x80), flags);
+        compose_x(c, &r, P, GP(E + 0x80), flags);
         *world = r;
     }
     {   /* MINA_CALLERS: how the world transform changed */
