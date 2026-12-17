@@ -3909,10 +3909,10 @@ void metal_buffer_describe(void *host, uint32_t *len, const char **fn)
 int g_lk_ab;
 static uint64_t lk_ic[2][2], lk_n[2][2];
 /* the pieces' own calls and instructions (any thread), and the locks they took, by turn */
-#define LK_M 10
+#define LK_M 11
 static const char *const lk_mname[LK_M] = {"rt_log", "objc_sel", "ycSysAllocator::Free", "gmalloc", "gfree",
                                            "objc_new_object", "dealloc", "host_tls", "__getreent",
-                                           "pthread_self"};
+                                           "pthread_self", "data_extent"};
 static const char *const lk_cname[5] = {"small blocks' size locks", "pool_lock", "objc_sel's objc_lock",
                                         "scratch_lock", "objc_lock for a new object"};
 static uint64_t lk_mn[2][LK_M], lk_mi[2][LK_M], lk_c[2][5];

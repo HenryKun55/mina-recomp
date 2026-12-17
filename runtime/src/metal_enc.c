@@ -186,6 +186,8 @@ typedef struct REnc {
     uint64_t resolve_obj[MAX_COLOR];
     uint32_t tw, th;
     uint64_t pipeline;
+    struct MPipeline *pipe_p;            /* metal_pipeline_of(pipeline), found when it was set (the
+                                          * encoder holds a reference: it lives as long) */
     Binding vb[MAX_VBUF], fb[MAX_VBUF];
     uint64_t vtex[16], ftex[16], vsamp[16], fsamp[16];
     uint64_t ds;
@@ -1196,6 +1198,25 @@ static void re_setPipeline(Ctx *c)
 {
     REnc *e = objc_host(SELF);
     set_obj(e, &e->pipeline, MARG(0));
+    e->pipe_p = e->pipeline ? metal_pipeline_of(e->pipeline, NULL) : NULL;
+}
+/* The bound pipeline's host state: kept by setRenderPipelineState: (MINA_LK_AB bit 0x400: looked up
+ * at each draw, as before; MINA_VERIFY_PIPE=1: both, compared) */
+extern int g_lk_old;
+static int g_verify_pipe;
+static inline MPipeline *enc_pipeline(REnc *e)
+{
+    if (__builtin_expect((g_lk_old & 0x400) != 0, 0))
+        return metal_pipeline_of(e->pipeline, NULL);
+    if (__builtin_expect(g_verify_pipe, 0)) {
+        static uint32_t n, bad;
+        if (metal_pipeline_of(e->pipeline, NULL) != e->pipe_p && bad++ < 10)
+            rt_log("[verify] pipeline: %#llx kept %p, looked up %p\n", (unsigned long long)e->pipeline,
+                   (void *)e->pipe_p, (void *)metal_pipeline_of(e->pipeline, NULL));
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] pipeline: %u draws checked, %u differ\n", n, bad);
+    }
+    return e->pipe_p;
 }
 static void re_setDepthStencil(Ctx *c)
 {
@@ -1565,14 +1586,30 @@ static int bound_wrong(uint64_t a, const char *want, const char *what)
     return 1;
 }
 
+/* A bound object's host state when it is of the class it is bound as (else bound_wrong's log and
+ * NULL): its class compared with the one last found of that name (the same class, the same name),
+ * bound_wrong only for another (MINA_LK_AB bit 0x200: bound_wrong and objc_host each time, as before) */
+static Class *g_bound_cls[2];
+static inline void *bound_host(uint64_t a, int k, const char *want, const char *what)
+{
+    if (__builtin_expect((g_lk_old & 0x200) != 0, 0))
+        return bound_wrong(a, want, what) ? NULL : objc_host(a);
+    Obj *o = objc_obj_tagged(a);
+    if (o && o->cls == g_bound_cls[k])
+        return o->host;
+    if (bound_wrong(a, want, what))
+        return NULL;
+    o = objc_obj(a);                     /* (live, of that name: bound_wrong said so) */
+    g_bound_cls[k] = o->cls;
+    return o->host;
+}
 /* a sampler state's GL sampler (0, the texture's own state, for none) */
 static GLuint sampler_gl(uint64_t samp)
 {
     if (!samp)
         return 0;
-    if (bound_wrong(samp, "MTLSamplerState_GL", "sampler"))
-        return 0;
-    return ((MSampler *)objc_host(samp))->gl;
+    const MSampler *s = bound_host(samp, 0, "MTLSamplerState_GL", "sampler");
+    return s ? s->gl : 0;
 }
 
 /* a texture and sampler to a unit (only what differs from the unit's last) */
@@ -1595,11 +1632,11 @@ static void bind_tex(int unit, uint64_t tex, uint64_t samp)
         bind_unit(unit, GL_TEXTURE_2D, 0, 0, 0);
         return;
     }
-    if (bound_wrong(tex, "MTLTexture_GL", "texture")) {
+    MTexture *t = bound_host(tex, 1, "MTLTexture_GL", "texture");
+    if (!t) {
         bind_unit(unit, GL_TEXTURE_2D, 0, 0, 0);
         return;
     }
-    MTexture *t = objc_host(tex);
 #if defined(__vita__)
     if (t->read_alias)       /* a folded copy read for its colour: the source (fold_draw_reads) */
         t = t->read_alias;
@@ -1965,7 +2002,7 @@ static MPipeline *draw_setup_p(REnc *e, MPipeline *force)
     if (!e->pipeline)
         return NULL;
     const char *is = NULL;
-    MPipeline *p = force ? force : metal_pipeline_of(e->pipeline, &is);
+    MPipeline *p = force ? force : enc_pipeline(e);
     if (!p) {                            /* not a live pipeline: what it is or was, and the draw is not made */
         (void)is;
         bound_wrong(e->pipeline, "MTLRenderPipelineState_GL", "pipeline");
@@ -2939,6 +2976,7 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
         }
         g_ub_ab = getenv("MINA_UB_AB") != NULL;
         g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
+        g_verify_pipe = getenv("MINA_VERIFY_PIPE") != NULL;
         metal_dc_ne_init();
     }
     if (!batch_on || g_framelog || !e->pipeline
@@ -2952,7 +2990,7 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
     const uint32_t prim = (uint32_t)MARG(0), count = (uint32_t)MARG(1), type = (uint32_t)MARG(2);
     const uint32_t off = (uint32_t)MARG(4);
     MBuffer *ib = MARG(3) ? objc_host(MARG(3)) : NULL;
-    MPipeline *p = metal_pipeline_of(e->pipeline, NULL);
+    MPipeline *p = enc_pipeline(e);
     if (!p) {                            /* (draw_setup says what it is) */
         batch_flush();
         return 0;
@@ -3416,7 +3454,7 @@ static void be_copyTexture(Ctx *c)
 }
 /* copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size: */
 /* bytes of p[0..n) up to the last nonzero one */
-static uint32_t data_extent(const uint8_t *p, uint32_t n)
+static uint32_t data_extent_old(const uint8_t *p, uint32_t n)
 {
     while (n >= 8) {
         uint64_t w;
@@ -3427,6 +3465,52 @@ static uint32_t data_extent(const uint8_t *p, uint32_t n)
     }
     while (n && p[n - 1] == 0)
         n--;
+    return n;
+}
+/* 64 bytes a step while they are all zero, then as before inside the last 64 (the same answer:
+ * MINA_VERIFY_EXTENT=1 compares; MINA_LK_AB bit 0x800: the old one) */
+static uint32_t data_extent(const uint8_t *p, uint32_t n)
+{
+    void lk_meas(int m, uint64_t i0);
+    extern int g_lk_ab;
+    const uint64_t i0 = g_lk_ab ? v3k_icount() : 0;
+    const uint32_t n0 = n;
+    if (__builtin_expect((g_lk_old & 0x800) != 0, 0)) {
+        n = data_extent_old(p, n);
+        if (g_lk_ab)
+            lk_meas(10, i0);
+        return n;
+    }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    while (n >= 64) {
+        const uint8_t *q = p + n - 64;
+        const uint8x16_t o = vorrq_u8(vorrq_u8(vld1q_u8(q), vld1q_u8(q + 16)), vorrq_u8(vld1q_u8(q + 32), vld1q_u8(q + 48)));
+        const uint64x2_t w = vreinterpretq_u64_u8(o);
+        if (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1))
+            break;
+        n -= 64;
+    }
+#endif
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p + n - 8, 8);
+        if (w)
+            break;
+        n -= 8;
+    }
+    while (n && p[n - 1] == 0)
+        n--;
+    if (g_lk_ab)
+        lk_meas(10, i0);
+    static int verify = -1;
+    if (verify < 0)
+        verify = getenv("MINA_VERIFY_EXTENT") != NULL;
+    if (verify) {
+        static uint32_t k, bad;
+        if (data_extent_old(p, n0) != n)
+            bad++;
+        rt_log("[verify] data extent: %u checked, %u differ (%u of %u bytes)\n", ++k, bad, n, n0);
+    }
     return n;
 }
 
