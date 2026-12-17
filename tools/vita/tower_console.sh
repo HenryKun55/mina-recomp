@@ -19,13 +19,15 @@
 #               own: a run of its own, not the one whose fps is quoted)
 #        TOWER_TEST=1 MINA_TOWER_TEST too (the climb starts by itself at the tower's device and
 #               the log marks it, "[tower] device state 6": the summary's climb stretch)
+#        ENV    more KEY=VALUE lines for env.txt, space-separated (a key given here: its other
+#               lines left out, the console's own included), e.g. ENV=MINA_AFFINITY=dec=4
 # prepare stops if the console's eboot is not this build's (its size against $BUILD/eboot.bin:
 # tools/vita/deploy_ftp.sh IP eboot first). finish puts back exactly the saves the console had (a
 # test file it did not have is deleted), deletes a warp.txt left untaken, and prints
 # tools/vita/console_summary.py of the log (the steady and the climb stretches).
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-[ $# -eq 2 ] || { sed -n 2,26p "$0" >&2; exit 1; }
+[ $# -eq 2 ] || { sed -n 2,28p "$0" >&2; exit 1; }
 IP=$1
 URL="ftp://$IP:1337"
 SAVES=${SAVES:-$(dirname "$ROOT")/mina-saves}
@@ -78,6 +80,12 @@ prepare)
     echo MINA_WARP=play > "$TMP/env.txt"
     for kv in $TIMERS; do echo "$kv=1" >> "$TMP/env.txt"; done
     grep -v -F -f "$TMP/env.txt" "$TMP/env.old" | grep -v -e '^MINA_WARP=' >> "$TMP/env.txt" || true
+    for kv in ${ENV:-}; do      # (the key's other lines out: its value is this one)
+        grep -v -e "^${kv%%=*}=" "$TMP/env.txt" > "$TMP/env.new" || true
+        echo "$kv" >> "$TMP/env.new"
+        mv "$TMP/env.new" "$TMP/env.txt"
+    done
+    echo "env.txt: $(tr '\n' ' ' < "$TMP/env.txt")"
     put "$TMP/env.txt" "ux0:/data/mina/env.txt"
     echo "$LEVEL" > "$TMP/warp.txt"
     put "$TMP/warp.txt" "ux0:/data/mina/warp.txt"
@@ -103,7 +111,7 @@ finish)
     echo "the console's saves put back from $keep"
     ;;
 *)
-    sed -n 2,26p "$0" >&2
+    sed -n 2,28p "$0" >&2
     exit 1
     ;;
 esac

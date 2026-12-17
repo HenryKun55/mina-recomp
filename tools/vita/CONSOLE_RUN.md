@@ -10,6 +10,19 @@ has `RC.txt` with its commit, sizes and sha256).
 
 - The build: `BUILD=<dir>` with `eboot.bin`, `mina.vpk`, `mina` (the ELF), built from a known
   commit. Check `cat $BUILD/RC.txt` (commit, sizes, hashes) when it is an RC dir.
+- The release candidate of 2026-12-17: `build-vita-rc/` of the worktree agent-a04dde74bc79073bd
+  (`.claude/worktrees/agent-a04dde74bc79073bd/build-vita-rc`), master 75e7966:
+
+  | file | bytes | sha256 |
+  |---|---|---|
+  | eboot.bin | 22234829 | 0f0ae6d2d467519ce269bd300fa687da599e220f591c0654babe35013eda633b |
+  | mina.vpk | 22420898 | c5ed925bd460622bcb926a9851e1ae8f35a8340b2e07fd39ef701a68b9550857 |
+  | mina | 50546756 | cda8e9c83fe59760a7a1d0074312798bde6064dad9fa337a377c8ac4ed5b1c55 |
+
+  In Vita3K, default env (par on): the climb (tools/vita/climb.sh, 300 s) 16 attempts, 0 invalid,
+  0 fatal; the 5-level warp tour (overworld/hub, core/mansion, core/astralOrrery,
+  overworld/bayou_overworld, extra/tower_septemburg) 0 invalid, 0 fatal, the same tour with
+  MINA_AFFINITY=dec=4 (decoders at cores 0x40000) 0 invalid, 0 fatal; every run ended "stopped" in runs/.
 - The test save: `../mina-saves/tower-test/saveData.yc` (+ `saveData.bak.yc`), a save that loads
   into play. The console's own save is past the tower: it is never used for the test, and
   `prepare`/`finish` keep it safe.
@@ -77,7 +90,31 @@ BUILD=<dir> tools/vita/tower_console.sh $IP finish
 After a crash: run `finish` all the same (the log of the crashed run is mina.log). The run
 before it is in mina-prev.log: `BUILD=<dir> tools/vita/deploy_ftp.sh $IP log` fetches both.
 
-## 6. A breakdown run (optional, a second run)
+## 6. An A/B run with the decoders on core 2 (optional, a second run)
+
+`MINA_AFFINITY` moves the background threads between the game's three cores (a mask: 1 core 0,
+2 core 1, 4 core 2; unset: as built). `dec=4` puts the two Ogg decoders on core 2 alone (default
+5, cores 0 and 2). Run 3-5 twice, the same way, the second time with it:
+
+```sh
+BUILD=<dir> TOWER_TEST=1 tools/vita/tower_console.sh $IP prepare                           # A
+...play, then finish...
+BUILD=<dir> TOWER_TEST=1 ENV=MINA_AFFINITY=dec=4 tools/vita/tower_console.sh $IP prepare  # B
+...play, then finish...
+```
+
+`ENV` adds KEY=VALUE lines to env.txt (space-separated, several at once; a key given there has
+its other lines left out, so a MINA_AFFINITY the console's own env.txt had does not mix in).
+prepare prints the env.txt it sent ("env.txt: ... MINA_AFFINITY=dec=4"), and finish puts the
+console's own env.txt back as before. In the log, `[thread] audio decoder: ... cores 0x40000`
+(twice, one line a decoder) is core 2 alone; without it `cores 0x50000`. By hand instead: in
+VitaShell edit `ux0:data/mina/env.txt` and add a line `MINA_AFFINITY=dec=4` (one KEY=VALUE a
+line; the game reads them in order, the last line of a key wins); take it out after.
+
+Compare the two summaries' climb stretch (fps median, worst 3 in a row, fixed updates a frame
+and their ms). One run each is noisy: if they are close, repeat both in the order A, B.
+
+## 7. A breakdown run (optional, another run)
 
 MINA_BREAKDOWN times the game thread by part with timers of its own: it costs time, so its fps
 is not the one to quote. Repeat 3-5 with `BREAKDOWN=1 TOWER_TEST=1`; the summary then shows the
