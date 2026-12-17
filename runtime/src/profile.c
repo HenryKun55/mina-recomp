@@ -198,6 +198,97 @@ void rt_profile_start(void)
     rt_log("[prof] sampling every %d us, reports every %d s\n", PERIOD_US, REPORT_US / 1000000);
 }
 
+/* ---- the call profile of one native's window (MINA_CP=<spawn type>, the icount Vita3K) ----------
+ * While g_cp_ctx is a thread's Ctx, every recompiled function that thread runs goes through
+ * cp_call (gen.py --profile): its guest instructions with its callees (incl) and without them
+ * (self: its own code, and the natives and imports it calls). A window (cp_window: here, the spawn
+ * manager's SpawnPoint::Spawn of one spawn type) runs with it on or off by turns: the off turns give
+ * the window's true cost, the difference the counting's own (the reads of the counter and the
+ * bookkeeping, billed to the caller's self). Logged every 32 windows on. */
+Ctx *volatile g_cp_ctx;
+static uint64_t *cp_self, *cp_incl;
+static uint32_t *cp_n;
+static uint64_t cp_child;
+static uint64_t cp_win_ic[2], cp_win_n[2], cp_calls;
+void cp_call(Ctx *c, uint32_t k, void (*fn)(Ctx *))
+{
+    const uint64_t ch0 = cp_child;
+    cp_child = 0;
+    const uint64_t i0 = v3k_icount();
+    fn(c);
+    const uint64_t d = v3k_icount() - i0;
+    cp_incl[k] += d;
+    cp_self[k] += d - cp_child;
+    cp_n[k]++;
+    cp_calls++;
+    cp_child = ch0 + d;
+}
+static void cp_report(const char *what)
+{
+    const double w = (double)cp_win_n[1];
+    rt_log("[cp] %s: %llu windows counted, %.0f instructions each; %llu not counted, %.0f each "
+           "(the counting: %.1f instructions a call, %.1f calls a window)\n", what,
+           (unsigned long long)cp_win_n[1], cp_win_ic[1] / w, (unsigned long long)cp_win_n[0],
+           cp_win_n[0] ? (double)cp_win_ic[0] / cp_win_n[0] : 0.0,
+           cp_win_n[0] && cp_calls ? (cp_win_ic[1] / w - (double)cp_win_ic[0] / cp_win_n[0]) / (cp_calls / w) : 0.0,
+           cp_calls / w);
+    for (int r = 0; r < 40; r++) {
+        uint32_t best = 0;
+        for (uint32_t f = 1; f < g_guest_func_count; f++)
+            if (cp_self[f] > cp_self[best])
+                best = f;
+        if (!cp_self[best])
+            break;
+        rt_log("[cp]   self %8.0f  incl %8.0f  calls %6.2f  %s\n", cp_self[best] / w, cp_incl[best] / w,
+               cp_n[best] / w, g_guest_func_names[best]);
+        cp_self[best] = 0;
+    }
+    /* the biggest by incl too (the subtrees) */
+    for (int r = 0; r < 25; r++) {
+        uint32_t best = 0;
+        for (uint32_t f = 1; f < g_guest_func_count; f++)
+            if (cp_incl[f] > cp_incl[best])
+                best = f;
+        if (!cp_incl[best])
+            break;
+        rt_log("[cp]   incl %8.0f  calls %6.2f  %s\n", cp_incl[best] / w, cp_n[best] / w, g_guest_func_names[best]);
+        cp_incl[best] = 0;
+    }
+    memset(cp_self, 0, g_guest_func_count * sizeof *cp_self);
+    memset(cp_incl, 0, g_guest_func_count * sizeof *cp_incl);
+    memset(cp_n, 0, g_guest_func_count * sizeof *cp_n);
+    cp_win_ic[0] = cp_win_ic[1] = cp_win_n[0] = cp_win_n[1] = cp_calls = 0;
+}
+/* fn(c) as a window when on (MINA_CP set and the icount Vita3K): returns 0 when off (not run) */
+int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *))
+{
+    static int on = -1, turn;
+    if (on < 0) {
+        on = getenv("MINA_CP") && v3k_icount_on();
+        if (on) {
+            cp_self = calloc(g_guest_func_count, sizeof *cp_self);
+            cp_incl = calloc(g_guest_func_count, sizeof *cp_incl);
+            cp_n = calloc(g_guest_func_count, sizeof *cp_n);
+            on = cp_self && cp_incl && cp_n;
+            rt_log("[cp] call profile %s\n", on ? "on" : "off (no memory)");
+        }
+    }
+    if (!on)
+        return 0;
+    const int arm = turn ^= 1;
+    if (arm)
+        g_cp_ctx = c;
+    const uint64_t i0 = v3k_icount();
+    fn(c);
+    const uint64_t d = v3k_icount() - i0;
+    g_cp_ctx = NULL;
+    cp_win_ic[arm] += d;
+    cp_win_n[arm]++;
+    if (cp_win_n[1] >= 32)
+        cp_report(what);
+    return 1;
+}
+
 #else
 void rt_profile_start(void) {}
 uint32_t g_game_tid;
