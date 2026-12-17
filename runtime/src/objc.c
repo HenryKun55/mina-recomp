@@ -1154,6 +1154,24 @@ void objc_frame_end(void)
 
 /* MINA_NO_DEALLOC_GUARD=1: the registers as -dealloc leaves them (the bug's own test) */
 int g_no_dealloc_guard = -1;
+/* objc_send(c, a, "dealloc", 0) with the selector looked up once (the table only grows: a
+ * selector's address never changes). MINA_LK_AB bit 0x1000: objc_send, as before */
+static void send_dealloc(Ctx *c, uint64_t a)
+{
+    if (__builtin_expect((g_lk_old & 0x1000) != 0, 0)) {
+        objc_send(c, a, "dealloc", 0);
+        return;
+    }
+    static uint32_t sel;
+    if (!sel)
+        sel = objc_sel("dealloc");
+    c->x[0] = a;
+    c->x[1] = sel;
+    const uint64_t sp = c->sp;
+    c->sp = (sp - 256) & ~15ull;
+    imp_objc_msgSend(c);
+    c->sp = sp;
+}
 static void destroy(Ctx *c, uint64_t a)
 {
     /* -dealloc may be a guest method (which ends in [super dealloc]); it runs on this thread's
@@ -1165,7 +1183,7 @@ static void destroy(Ctx *c, uint64_t a)
         if (g_no_dealloc_guard < 0)
             g_no_dealloc_guard = getenv("MINA_NO_DEALLOC_GUARD") != NULL;
         if (g_no_dealloc_guard) {
-            objc_send(c, a, "dealloc", 0);
+            send_dealloc(c, a);
             return;
         }
     }
@@ -1175,7 +1193,7 @@ static void destroy(Ctx *c, uint64_t a)
         const uint64_t i0 = v3k_icount();
         uint64_t x[31];
         memcpy(x, c->x, sizeof x);
-        objc_send(c, a, "dealloc", 0);
+        send_dealloc(c, a);
         memcpy(c->x, x, sizeof x);
         if (k)
             ns_cost(k, 1, v3k_icount() - i0);
@@ -1183,7 +1201,7 @@ static void destroy(Ctx *c, uint64_t a)
     }
     uint64_t x[31];
     memcpy(x, c->x, sizeof x);
-    objc_send(c, a, "dealloc", 0);
+    send_dealloc(c, a);
     memcpy(c->x, x, sizeof x);
 }
 
@@ -1270,8 +1288,11 @@ static void m_dealloc_(Ctx *c)
         freed_log[i].addr = (uint32_t)a;
         freed_log[i].frame = frame_no;
         freed_log[i].cls = o->cls->name;
-        for (uint32_t k = 0; k < 12; k++)           /* the newest first */
-            freed_log[i].rel[k] = k < o->nrel ? o->rel[(o->nrel - 1 - k) % 12] : 0;
+        if (o->nrel || (g_lk_old & 0x1000))      /* (none kept, without MINA_REFHIST: all zero) */
+            for (uint32_t k = 0; k < 12; k++)       /* the newest first */
+                freed_log[i].rel[k] = k < o->nrel ? o->rel[(o->nrel - 1 - k) % 12] : 0;
+        else
+            memset(freed_log[i].rel, 0, sizeof freed_log[i].rel);
     }
     if (o->traced)
         objc_trace_ref(o, "dealloc");
