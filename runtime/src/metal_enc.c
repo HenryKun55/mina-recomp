@@ -1586,14 +1586,30 @@ static int bound_wrong(uint64_t a, const char *want, const char *what)
     return 1;
 }
 
+/* A bound object's host state when it is of the class it is bound as (else bound_wrong's log and
+ * NULL): its class compared with the one last found of that name (the same class, the same name),
+ * bound_wrong only for another (MINA_LK_AB bit 0x200: bound_wrong and objc_host each time, as before) */
+static Class *g_bound_cls[2];
+static inline void *bound_host(uint64_t a, int k, const char *want, const char *what)
+{
+    if (__builtin_expect((g_lk_old & 0x200) != 0, 0))
+        return bound_wrong(a, want, what) ? NULL : objc_host(a);
+    Obj *o = objc_obj_tagged(a);
+    if (o && o->cls == g_bound_cls[k])
+        return o->host;
+    if (bound_wrong(a, want, what))
+        return NULL;
+    o = objc_obj(a);                     /* (live, of that name: bound_wrong said so) */
+    g_bound_cls[k] = o->cls;
+    return o->host;
+}
 /* a sampler state's GL sampler (0, the texture's own state, for none) */
 static GLuint sampler_gl(uint64_t samp)
 {
     if (!samp)
         return 0;
-    if (bound_wrong(samp, "MTLSamplerState_GL", "sampler"))
-        return 0;
-    return ((MSampler *)objc_host(samp))->gl;
+    const MSampler *s = bound_host(samp, 0, "MTLSamplerState_GL", "sampler");
+    return s ? s->gl : 0;
 }
 
 /* a texture and sampler to a unit (only what differs from the unit's last) */
@@ -1616,11 +1632,11 @@ static void bind_tex(int unit, uint64_t tex, uint64_t samp)
         bind_unit(unit, GL_TEXTURE_2D, 0, 0, 0);
         return;
     }
-    if (bound_wrong(tex, "MTLTexture_GL", "texture")) {
+    MTexture *t = bound_host(tex, 1, "MTLTexture_GL", "texture");
+    if (!t) {
         bind_unit(unit, GL_TEXTURE_2D, 0, 0, 0);
         return;
     }
-    MTexture *t = objc_host(tex);
 #if defined(__vita__)
     if (t->read_alias)       /* a folded copy read for its colour: the source (fold_draw_reads) */
         t = t->read_alias;
