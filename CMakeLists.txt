@@ -38,6 +38,7 @@ set(GEN_INPUTS
   ${CMAKE_SOURCE_DIR}/runtime/timed.txt
   ${CMAKE_SOURCE_DIR}/runtime/hot.txt
   ${CMAKE_SOURCE_DIR}/runtime/memtrace.txt
+  ${CMAKE_SOURCE_DIR}/runtime/hooks.txt
   ${MINA_EXE})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GEN_INPUTS})
 # MINA_PROFILE: every recompiled function records its index while it runs, for
@@ -82,6 +83,7 @@ endif()
 execute_process(
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/recomp/gen.py ${MINA_EXE} ${GEN_DIR}
           --natives ${CMAKE_SOURCE_DIR}/runtime/natives.txt --timed ${CMAKE_SOURCE_DIR}/runtime/timed.txt
+          --hooks ${CMAKE_SOURCE_DIR}/runtime/hooks.txt
           ${MINA_GEN_PROFILE} ${MINA_GEN_HOT} ${MINA_GEN_MEMTRACE} ${MINA_GEN_JTAB} ${MINA_GEN_PROBE}
   RESULT_VARIABLE GEN_RESULT)
 if(NOT GEN_RESULT EQUAL 0)

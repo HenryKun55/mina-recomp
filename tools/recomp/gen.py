@@ -1063,6 +1063,13 @@ class Lower:
         for ins in fn.insns:
             if ins.addr in fn.labels:
                 self.out.append("%s:" % label(ins.addr))
+            if ins.addr in HOOKS:
+                name, target, hargs = HOOKS[ins.addr]
+                if target not in fn.labels:
+                    raise SystemExit("hook %s at %#x: %#x is not a label of its function" % (name, ins.addr, target))
+                self.out.append("    { extern int %s(Ctx *c%s, uint64_t sp); if (%s(c%s, sp)) goto %s; }"
+                                % (name, "".join(", uint64_t a%d" % i for i in range(len(hargs))), name,
+                                   "".join(", " + a for a in hargs), label(target)))
             self.cur = ins
             first = len(self.out)
             getattr(self, "i_" + ins.op, self.i_unknown)(ins)
@@ -2181,6 +2188,12 @@ def temperature(prog, start, natives, hot):
 
 
 MEMTRACE = []   # (substring of a mangled name, kind)
+# --hooks (runtime/hooks.txt): a native called inside a recompiled function, before the instruction
+# at an address: "ADDR NAME TARGET [ARG...]" emits there
+#     if (NAME(c, ARG..., sp)) goto <TARGET's label>;
+# (ARGs: the function's own registers, e.g. x19). NAME returns 0 to let the game's code go on from
+# ADDR, else it has done the work up to TARGET (a label of the same function) itself.
+HOOKS = {}
 
 
 def memtrace_kind(name):
@@ -2399,6 +2412,7 @@ def main():
     ap.add_argument("--profile", action="store_true", help="functions record their index for the sampling profiler")
     ap.add_argument("--jtab", action="store_true", help="jump tables switched on the target's index (a table, not compares)")
     ap.add_argument("--memtrace", help="file of 'kind substring' lines: calls traced as segments (runtime/src/memtrace.c)")
+    ap.add_argument("--hooks", help="file of 'ADDR NAME TARGET [ARG...]' lines: natives called inside functions")
     ap.add_argument("--hot", help="file listing the functions that run (tools/vita/hot_list.py); the others are compiled for size")
     args = ap.parse_args()
     global JTAB_INDEX
@@ -2425,6 +2439,12 @@ def main():
                 line = line.split("#")[0].split()
                 if len(line) == 2:
                     MEMTRACE.append((line[1], int(line[0])))
+    if args.hooks and os.path.exists(args.hooks):
+        with open(args.hooks) as f:
+            for line in f:
+                line = line.split("#", 1)[0].split()
+                if len(line) >= 3:
+                    HOOKS[int(line[0], 16)] = (line[1], int(line[2], 16), line[3:])
     natives = set()
     for path in args.natives:
         with open(path) as f:
