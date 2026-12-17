@@ -1788,10 +1788,20 @@ static void rwt_hook(Ctx *c, uint64_t h)
     if ((checks[thr] & 0xffff) == 0)
         rt_log("[verify] tower render position hook (thread %d): %u checked, %u differ\n", thr, checks[thr], bads[thr]);
 }
+/* MINA_TOWER_STATS: GameAnim::RecalcWorldTransform's parts inside the tower's RefreshWorldTransform
+ * (calls, then instructions: the start and the parent's compose, calc_transform_x, the render position
+ * hook, the matrix and its stores, update_bounds), printed by tower.c */
+uint64_t g_rwtseg[6];
+extern int g_ts_rwt;
+#define RSEG(k) do { if (seg_) { const uint64_t t_ = v3k_icount(); g_rwtseg[k] += t_ - seg0_; seg0_ = t_; } } while (0)
 static void rwt_run(Ctx *c)
 {
     GM_BEGIN;
     const uint64_t O = c->x[0];
+    const int seg_ = g_ts_rwt == 2;
+    uint64_t seg0_ = seg_ ? v3k_icount() : 0;
+    if (seg_)
+        g_rwtseg[0]++;
     if (g_ahead) {
         static const uint16_t at[] = { 0x60, 0x80, 0xa0, 0x180, 0x1a0, 0x1c0, 0x1e0, 0x200, 0x248, 0x268, 0x2b8 };
         for (unsigned k = 0; k < sizeof at / sizeof *at; k++)
@@ -1900,7 +1910,9 @@ static void rwt_run(Ctx *c)
         }
     }
     memcpy(GP(O + 0x274), R->t, 12);
+    RSEG(1);
     calc_transform_x(c, L, O + 0x1d0, Wc, R, lp(O + 0x18), w22 >> 4 & 1, w22 >> 2 & 1);
+    RSEG(2);
     memcpy(GP(O + 0x25c), L->t, 12);
     stfp(sp + 4, 0.0f);
     float hook = 0.0f;
@@ -1927,6 +1939,7 @@ static void rwt_run(Ctx *c)
         }
         hook = ldfp(sp + 4);
     }
+    RSEG(3);
     memcpy(GP(O + 0x268), L->t, 12);
 
     /* rotation (L.q) x scale (L.s), translation (L.t) */
@@ -1970,12 +1983,15 @@ static void rwt_run(Ctx *c)
         put_mat(GP(p), m);
     }
     c->x[0] = O;
+    RSEG(4);
     update_bounds(c);
+    RSEG(5);
     stfp(O + 0x1e0, s10);
     stfp(O + 0x1d0, s9);
     stfp(O + 0x1d8, s8);
     c->sp = saved_sp;
 }
+#undef RSEG
 /* what it writes: the object, its 4 matrices, the 4 hook floats, the 4 boxes */
 typedef struct RwtSnap {
     uint8_t obj[0x300];
@@ -2642,6 +2658,10 @@ static void refresh_world_transform(Ctx *c)
         XForm r;
         compose_x(c, &r, P, GP(E + 0x80), flags);
         *world = r;
+    }
+    if (ts) {   /* (MINA_TOWER_STATS) the world transform: unchanged, only its translation, more */
+        extern uint64_t g_ts_wt[3];
+        g_ts_wt[!memcmp(world, prev, sizeof *world) ? 0 : !memcmp(world, prev, 28) ? 1 : 2]++;
     }
     {   /* MINA_CALLERS: how the world transform changed */
         static uint32_t n, same, tonly, other;

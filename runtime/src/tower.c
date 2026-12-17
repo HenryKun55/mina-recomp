@@ -527,6 +527,7 @@ void ts_comp_note(uint32_t fn, uint64_t ins)
     ts_k(ts_comp, fn, ins);
 }
 extern int g_ts_rwt;
+uint64_t g_ts_wt[3];
 static void ts_report(void)
 {
     extern uint32_t g_fixed_updates;
@@ -550,6 +551,15 @@ static void ts_report(void)
     if (g_ts[27] + g_ts[28])
         rt_log("[tower]   Update's calls where something moved: the game's %.2f (%.0f instructions of its own a call), native %.2f (%.0f)\n",
                g_ts[27] / n, g_ts[27] ? (double)g_ts[29] / g_ts[27] : 0.0, g_ts[28] / n, g_ts[28] ? (double)g_ts[30] / g_ts[28] : 0.0);
+    {
+        extern uint64_t g_rwtseg[6];
+        rt_log("[tower]   its things' world transforms: %.1f unchanged, %.1f only moved, %.1f more; GameAnim::RecalcWorldTransform "
+               "under them %.1f calls: start %.0f, calc_transform_x %.0f, render position hook %.0f, matrix %.0f, update_bounds %.0f "
+               "instructions\n", g_ts_wt[0] / n, g_ts_wt[1] / n, g_ts_wt[2] / n, g_rwtseg[0] / n, g_rwtseg[1] / n, g_rwtseg[2] / n,
+               g_rwtseg[3] / n, g_rwtseg[4] / n, g_rwtseg[5] / n);
+        memset(g_rwtseg, 0, sizeof g_rwtseg);
+        memset(g_ts_wt, 0, sizeof g_ts_wt);
+    }
     { extern uint32_t tf_double; rt_log("[tower]   anims given a new frame twice in a row in one Update (the frame search, then the quarter): %.1f\n", tf_double / n); tf_double = 0; }
     rt_log("[tower]   skew memo (all calls since the start): remap %u of %u hits, anims %u of %u, worker %u of %u\n", sk_hits[0], sk_calls[0],
            sk_hits[1], sk_calls[1], sk_hits[2], sk_calls[2]);
