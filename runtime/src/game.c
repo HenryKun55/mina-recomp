@@ -11118,7 +11118,15 @@ static void sp_delta_post(int k)
     for (int i = 0; i < sp_nsn; i++) {
         const uint8_t *now = GP(sp_sn[i].addr), *was = sp_tmp + o;
         const uint32_t len = sp_sn[i].len;
+        if (!memcmp(now, was, len)) {
+            o += len;
+            continue;
+        }
         for (uint32_t b = 0; b < len;) {
+            if ((b & 255) == 0 && b + 256 <= len && !memcmp(now + b, was + b, 256)) {
+                b += 256;
+                continue;
+            }
             if (now[b] == was[b]) {
                 b++;
                 continue;
@@ -12084,6 +12092,21 @@ static int sp_snap(uint8_t *gm_, uint64_t W, SpSnap *sn, int max)
             const uint64_t cnt = L64(SM + 0x20), arr = L64(SM + 0x18);
             for (uint64_t k = 0; k < cnt && n < max; k++)
                 sn[n++] = (SpSnap){ L64(arr + 8 * k), 0x36080 + 0x10000, NULL, NULL };
+            /* what the function reads outside them and a call can change (SpawnPersistentEntities
+             * sets the camera up): the camera's +0x1bc..+0x1c4 and +0x6a18..+0x6ab8 (the active
+             * area, its flag, the position), the layers' offsets (+0x130 of each 0x1d8 entry) */
+            const uint64_t WR = L64(SM + 0x88);
+            const uint64_t CAM = L64(L64(WR + 0x10) + 0x16c0);
+            if (CAM && n + 2 <= max) {
+                sn[n++] = (SpSnap){ CAM + 0x1bc, 8, NULL, NULL };
+                sn[n++] = (SpSnap){ CAM + 0x6a18, 0xa0, NULL, NULL };
+            }
+            const uint64_t lt = L64(WR + 0x390);
+            if (lt && n < max) {
+                const uint64_t lc = L64(L64(lt + 0x10) + 0x38) >> 34;
+                if (lc && lc < 256)
+                    sn[n++] = (SpSnap){ L64(lt + 0x40) + 0x130, (uint32_t)(lc * 0x1d8 - 0x1d0), NULL, NULL };
+            }
         }
     }
     return n;
@@ -12103,11 +12126,28 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     }
     GM_BEGIN;
     static uint32_t calls, bad, skipped;
-    SpSnap sn[16];
-    const int ns = sp_snap(gm_, c->x[0], sn, 16);
-    for (int i = 0; i < ns; i++) {
-        sn[i].pre = malloc(sn[i].len);
-        sn[i].game = malloc(sn[i].len);
+    SpSnap sn[64];
+    const int ns = sp_snap(gm_, c->x[0], sn, 64);
+    /* one buffer for all the copies, kept from call to call (a malloc and free of each region
+     * every call cut the heap up: a long tour ran out of it) */
+    static uint8_t *snbuf;
+    static size_t snbuf_len;
+    {
+        size_t need = 0;
+        for (int i = 0; i < ns; i++)
+            need += 2 * (size_t)sn[i].len;
+        if (need > snbuf_len) {
+            free(snbuf);
+            snbuf_len = need + need / 4;
+            snbuf = malloc(snbuf_len);
+            if (!snbuf)
+                rt_fatal("MINA_VERIFY_SPAWN: no room for %zu bytes of copies", snbuf_len);
+        }
+    }
+    for (int i = 0, o = 0; i < ns; i++) {
+        sn[i].pre = snbuf + o;
+        sn[i].game = snbuf + o + sn[i].len;
+        o += 2 * (int)sn[i].len;
         memcpy(sn[i].pre, GP(sn[i].addr), sn[i].len);
     }
     static uint32_t moved, unver_n, ncalls_n, delta_bytes;
@@ -12119,10 +12159,12 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
         if (tot > tmp_len) {
             free(sp_tmp);
             sp_tmp = malloc(tot);
+            if (!sp_tmp)
+                rt_fatal("MINA_VERIFY_SPAWN: no room for %u bytes", tot);
             tmp_len = tot;
         }
-        if (!sp_dbuf)
-            sp_dbuf = malloc(SP_DBUF);
+        if (!sp_dbuf && !(sp_dbuf = malloc(SP_DBUF)))
+            rt_fatal("MINA_VERIFY_SPAWN: no room for the changes' buffer");
         sp_delta = 1;
         sp_sn = sn;
         sp_nsn = ns;
@@ -12138,8 +12180,8 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     const Ctx after = *c;
     if (verify == 2) {
         /* the regions as the game's run left them: a manager or pool added or gone is counted */
-        SpSnap sn2[16];
-        const int ns2 = sp_snap(gm_, save.x[0], sn2, 16);
+        SpSnap sn2[64];
+        const int ns2 = sp_snap(gm_, save.x[0], sn2, 64);
         int same = ns2 == ns;
         for (int i = 0; i < ns && same; i++)
             same = sn2[i].addr == sn[i].addr && sn2[i].len == sn[i].len;
@@ -12169,9 +12211,15 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
         int diff = sp_bad || sp_pos != sp_n;
         for (int i = 0; i < ns && !diff; i++) {
             const uint8_t *mine = GP(sn[i].addr);
+            if (!memcmp(mine, sn[i].game, sn[i].len))
+                continue;
             for (uint32_t o = 0; o < sn[i].len; o++) {
                 if (mine[o] == sn[i].game[o])
                     continue;
+                if ((o & 255) == 0 && o + 256 <= sn[i].len && !memcmp(mine + o, sn[i].game + o, 256)) {
+                    o += 255;
+                    continue;
+                }
                 /* a byte of a record or spawn point handed to a call: the call's effects are not replayed */
                 const uint64_t a = sn[i].addr + o;
                 int called = 0;
@@ -12194,8 +12242,6 @@ void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
     /* the game's outcome stays */
     for (int i = 0; i < ns; i++) {
         memcpy(GP(sn[i].addr), sn[i].game, sn[i].len);
-        free(sn[i].pre);
-        free(sn[i].game);
     }
     *c = after;
     sp_delta = 0;
