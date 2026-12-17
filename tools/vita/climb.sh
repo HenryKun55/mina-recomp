@@ -16,7 +16,12 @@
 #
 # usage: tools/vita/v3k_lock.sh tools/vita/climb.sh OUT [ENV=VALUE ...]
 # env:   BUILD (default build-vita-hot), MEASURE (s of attempts after the first, default 240),
-#        START_WAIT (s to wait for the first attempt, default 400)
+#        START_WAIT (s to wait for the first attempt, default 400),
+#        IVY_PROFILE=1: a guest profile of the ascents only: Vita3K's profile copied
+#        (tools/vita/profile_snap.sh) when an attempt starts (device state 6, after its keys) and when
+#        the player is up at the ivy's top (y >= -294) or the attempt ends; OUT/ivy/a<N>.txt and
+#        b<N>.txt each attempt, OUT/ivy-profile.txt their differences summed
+#        (tools/vita/profile_sum.py), for tools/vita/profile.py OUT/ivy-profile.txt (no -b)
 # out:   OUT/mina.log (all), OUT/climb.log (from the first attempt on), OUT/vita3k.log,
 #        OUT/summary.txt (also printed: attempts, fps, the last [lkab] and [hle] reports, invalid)
 set -u
@@ -42,11 +47,22 @@ until [ "$(attempts)" -ge 1 ]; do
 done
 t0=$(date +%s)
 seen=0
+P=$BUILD/vita3k-profile.txt
+[ -n "${IVY_PROFILE:-}" ] && mkdir -p "$OUT/ivy"
 while [ $(($(date +%s) - t0)) -lt "${MEASURE:-240}" ]; do
     a=$(attempts)
     if [ "$a" -gt "$seen" ]; then
         seen=$a
         "$ROOT/tools/vita/vkey.sh" "" $KEYS
+        if [ -n "${IVY_PROFILE:-}" ]; then
+            n=$(grep -an "device state 6" "$D/mina.log" | tail -1 | cut -d: -f1)
+            "$ROOT/tools/vita/profile_snap.sh" "$P" "$OUT/ivy/a$a.txt"
+            k=0
+            until tail -n +"$n" "$D/mina.log" | awk '/player state/ && $7 + 0 >= -294 { f = 1 } /device state [0-57]/ { f = 1 } END { exit !f }'; do
+                sleep 0.5; k=$((k + 1)); [ $k -gt 120 ] && break
+            done
+            "$ROOT/tools/vita/profile_snap.sh" "$P" "$OUT/ivy/b$a.txt"
+        fi
     fi
     sleep 1
 done
@@ -54,6 +70,7 @@ cp "$D/mina.log" "$OUT/mina.log"
 "$ROOT/tools/vita/stop.sh" > /dev/null 2>&1
 sleep 2
 cp "$BUILD/vita3k.log" "$OUT/vita3k.log" 2> /dev/null
+[ -n "${IVY_PROFILE:-}" ] && python3 "$ROOT/tools/vita/profile_sum.py" "$OUT/ivy" > "$OUT/ivy-profile.txt"
 L=$OUT/mina.log
 n6=$(grep -an "device state 6" "$L" | head -1 | cut -d: -f1)
 sed -n "${n6},\$p" "$L" > "$OUT/climb.log"
