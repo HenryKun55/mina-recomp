@@ -198,6 +198,8 @@ if(VITA)
       COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch
       COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/vglcount-marks.patch
       COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/vprog-memo.patch
+      COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/vbo-offset.patch
+      COMMAND patch -s -p1 -d ${PACK_DIR} -i ${CMAKE_SOURCE_DIR}/runtime/vitagl/uniform-marks.patch
       COMMAND ${CMAKE_C_COMPILER} -g -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types
               -Wno-stringop-overflow -mfp16-format=ieee "-DVGL_GIT_HASH=\"464876a\"" -I${VGL_DIR}/source
               -DSKIP_SPLASHSCREEN -DDISABLE_CLIB -DHAVE_SHARK_LOG -DLOG_ERRORS -DSTORE_DEPTH_STENCIL -DHAVE_SHADER_CACHE
@@ -206,7 +208,9 @@ if(VITA)
       COMMAND ${CMAKE_AR} r ${PACK_LIB} ${PACK_DIR}/custom_shaders.o
       DEPENDS ${MINA_VITAGL_LIB} ${VGL_DIR}/source/custom_shaders.c ${CMAKE_SOURCE_DIR}/runtime/vitagl/packed-stream.patch
               ${CMAKE_SOURCE_DIR}/runtime/vitagl/vglcount-marks.patch
-              ${CMAKE_SOURCE_DIR}/runtime/vitagl/vprog-memo.patch)
+              ${CMAKE_SOURCE_DIR}/runtime/vitagl/vprog-memo.patch
+              ${CMAKE_SOURCE_DIR}/runtime/vitagl/vbo-offset.patch
+              ${CMAKE_SOURCE_DIR}/runtime/vitagl/uniform-marks.patch)
     set(GXD_IN ${PACK_LIB})
   else()
     set(GXD_IN ${MINA_VITAGL_LIB})
