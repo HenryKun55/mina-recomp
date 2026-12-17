@@ -102,6 +102,7 @@ static void ains_report(void)
            nf, no, o / 1e6, o / 1e6 / nf, nd, d / 1e6, d / 1e6 / nf, out / 1e6, out / 1e6 / nf);
 }
 
+static int atrace_on(void);
 void nat_ov_open_callbacks(Ctx *c)
 {
     const uint64_t ains0 = ains_on() ? v3k_icount() : 0;
@@ -116,13 +117,13 @@ void nat_ov_open_callbacks(Ctx *c)
     if (st < 0)
         st = getenv("MINA_AUDIOSTAT") != NULL;
     uint64_t a_now(void);
-    const uint64_t t0 = st ? a_now() : 0;
+    const uint64_t t0 = st || atrace_on() ? a_now() : 0;
     const int lz = initial && ibytes && lazy_contains((uint32_t)initial);
     uint64_t t1 = t0;
     if (lz) {
         uint32_t tmp = gmalloc(ibytes);
         lazy_read((uint32_t)initial, G(tmp), (uint32_t)ibytes);
-        if (st)
+        if (st || atrace_on())
             t1 = a_now();
         c->x[2] = tmp;
         f_9b3a8_orig(c);
@@ -134,6 +135,13 @@ void nat_ov_open_callbacks(Ctx *c)
         ains_open_th[ains_slot(c->thread_id)] += di;
         __atomic_add_fetch(&ains_open, di, __ATOMIC_RELAXED);
         __atomic_add_fetch(&ains_nopen, 1, __ATOMIC_RELAXED);
+    }
+    if (atrace_on() && a_now() - t0 > 15000) {
+        static uint32_t told;
+        if (told++ < 300)
+            rt_log("[atrace] ov_open %.1f ms (reading %.1f) on thread %u: the Ogg at %#llx, %llu bytes%s\n",
+                   (a_now() - t0) / 1000.0, (t1 - t0) / 1000.0, c->thread_id, (unsigned long long)initial,
+                   (unsigned long long)ibytes, lz ? " (on the card)" : "");
     }
     if (st && a_now() - t0 > 10000)
         rt_log("[audiostat] ov_open of %llu bytes%s: %.1f ms (reading %.1f)\n", (unsigned long long)ibytes,

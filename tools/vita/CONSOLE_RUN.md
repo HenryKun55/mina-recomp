@@ -114,7 +114,18 @@ line; the game reads them in order, the last line of a key wins); take it out af
 Compare the two summaries' climb stretch (fps median, worst 3 in a row, fixed updates a frame
 and their ms). One run each is noisy: if they are close, repeat both in the order A, B.
 
-## 7. A breakdown run (optional, another run)
+## 7. An audio-trace run (optional: sounds missing, stutters)
+
+`ENV=MINA_AUDIOTRACE=1` on prepare (with the usual timers, MINA_LOG_TIME among them): the log
+gets an `[atrace]` line a second while the decoders work (decodes by thread, Oggs opened and
+their time, calls over 8 ms, the decoder queues' depth, the mixer's sources in use, the sound
+banks' card reads and their waits), each Ogg open over 15 ms (`[atrace] ov_open ...`) and the
+banks' loading at boot (LoadEvents / CacheEvents, lazy_fixup). Play a stretch where a sound was
+missing or the game stuttered and note the time on the clock (the log's times count from the
+game's start). In Vita3K's climb (2026-12-17): queues at most 9, sources at most 12 of 64, the
+slow opens only the music's (~50 ms, on a decoder thread): nothing dropped there.
+
+## 8. A breakdown run (optional, another run)
 
 MINA_BREAKDOWN times the game thread by part with timers of its own: it costs time, so its fps
 is not the one to quote. Repeat 3-5 with `BREAKDOWN=1 TOWER_TEST=1`; the summary then shows the
