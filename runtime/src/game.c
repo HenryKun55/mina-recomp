@@ -4174,6 +4174,22 @@ static int par_worker_main(SceSize args, void *argp)
     return 0;
 }
 #endif
+/* MINA_AFFINITY=key=val,...: the background threads' cores, for tests on the console (unset:
+ * as before). Cores as a mask of the game's three (1 core 0, 2 core 1, 4 core 2): dec (the two
+ * Ogg decoders, default 5), mix (the mixer, default 4), par (the game thread's worker, default
+ * 4); decprio: the decoders' priority below their own (default 8). -1: not given. */
+int rt_affinity(const char *key)
+{
+    const char *v = getenv("MINA_AFFINITY");
+    const size_t n = strlen(key);
+    for (const char *q = v; q && *q;) {
+        if (!strncmp(q, key, n) && q[n] == '=')
+            return atoi(q + n + 1);
+        q = strchr(q, ',');
+        q = q ? q + 1 : NULL;
+    }
+    return -1;
+}
 static void par_start(Ctx *c)
 {
     if (par_worker_on >= 0)
@@ -4186,7 +4202,8 @@ static void par_start(Ctx *c)
     par_wtid = c->thread_id;
     par_sem = sceKernelCreateSema("mina_par", 0, 0, 255, NULL);
     int rt_background_cores(void);
-    const int cores = rt_background_cores() ? rt_background_cores() : SCE_KERNEL_CPU_MASK_USER_2;
+    const int am = rt_affinity("par");
+    const int cores = am > 0 ? (am & 7) << 16 : rt_background_cores() ? rt_background_cores() : SCE_KERNEL_CPU_MASK_USER_2;
     const int prio = sceKernelGetThreadCurrentPriority();
     const SceUID t = par_sem >= 0 ? sceKernelCreateThread("mina_par", par_worker_main, prio, 0x10000, 0, cores, NULL) : -1;
     par_worker_on = t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0;
@@ -8241,6 +8258,7 @@ void nat__ZNK9SpawnBase17GetPropertyEqualsEPKcPS1_yi(Ctx *c)
 #endif
 static void pin_to_core(int core, const char *what)
 {
+    int rt_affinity(const char *key);
     {
         Ctx *thread_ctx(void);
         Ctx *tc = thread_ctx();
@@ -8252,7 +8270,8 @@ static void pin_to_core(int core, const char *what)
         off = getenv("MINA_NO_PIN") != NULL;
     if (off)
         return;
-    const int r = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0 << core);
+    const int am = !strcmp(what, "audio mixer") ? rt_affinity("mix") : -1;
+    const int r = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), am > 0 ? (am & 7) << 16 : SCE_KERNEL_CPU_MASK_USER_0 << core);
     rt_log("[thread] %s on core %d (%#x)\n", what, core, r);
 #else
     (void)core;
@@ -8327,12 +8346,14 @@ void nat__ZN7ycAudio7Decoder10ThreadMainEPv(Ctx *c)
      * either core: they take only the time those leave. MINA_DEC_CORE2: the sound core only. */
     if (!getenv("MINA_DEC_CORE2")) {
         const int p = sceKernelGetThreadCurrentPriority();
-        const int r1 = sceKernelChangeThreadPriority(0, p + 8);
+        int rt_affinity(const char *key);
+        const int dp = rt_affinity("decprio"), dm = rt_affinity("dec");
+        const int r1 = sceKernelChangeThreadPriority(0, p + (dp >= 0 ? dp : 8));
         int rt_background_cores(void);
         const int bg = rt_background_cores();      /* the fourth core, when a plugin opens it: off the game's */
-        const int cores = bg ? bg : SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_2;
+        const int cores = dm > 0 ? (dm & 7) << 16 : bg ? bg : SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_2;
         const int r2 = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), cores);
-        rt_log("[thread] audio decoder: priority %d -> %d (%#x), cores %#x (%#x)\n", p, p + 8, r1, cores, r2);
+        rt_log("[thread] audio decoder: priority %d -> %d (%#x), cores %#x (%#x)\n", p, p + (dp >= 0 ? dp : 8), r1, cores, r2);
     }
 #endif
     f_cb1ac_orig(c);
