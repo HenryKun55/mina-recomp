@@ -204,7 +204,7 @@ void rt_profile_start(void)
  * (self: its own code, and the natives and imports it calls). A window (cp_window: here, the spawn
  * manager's SpawnPoint::Spawn of one spawn type) runs with it on or off by turns: the off turns give
  * the window's true cost, the difference the counting's own (the reads of the counter and the
- * bookkeeping, billed to the caller's self). Logged every 32 windows on. */
+ * bookkeeping, billed to the caller's self). Logged every 32 windows on (MINA_CP_WINDOWS). */
 Ctx *volatile g_cp_ctx;
 static uint64_t *cp_self, *cp_incl;
 static uint32_t *cp_n;
@@ -232,7 +232,12 @@ static void cp_report(const char *what)
            cp_win_n[0] ? (double)cp_win_ic[0] / cp_win_n[0] : 0.0,
            cp_win_n[0] && cp_calls ? (cp_win_ic[1] / w - (double)cp_win_ic[0] / cp_win_n[0]) / (cp_calls / w) : 0.0,
            cp_calls / w);
-    for (int r = 0; r < 40; r++) {
+    static int rows = 0;
+    if (!rows) {
+        const char *e = getenv("MINA_CP_ROWS");     /* (rows of each list: 40 by self, 25 by incl) */
+        rows = e && atoi(e) > 0 ? atoi(e) : 40;
+    }
+    for (int r = 0; r < rows; r++) {
         uint32_t best = 0;
         for (uint32_t f = 1; f < g_guest_func_count; f++)
             if (cp_self[f] > cp_self[best])
@@ -244,7 +249,7 @@ static void cp_report(const char *what)
         cp_self[best] = 0;
     }
     /* the biggest by incl too (the subtrees) */
-    for (int r = 0; r < 25; r++) {
+    for (int r = 0; r < (rows == 40 ? 25 : rows); r++) {
         uint32_t best = 0;
         for (uint32_t f = 1; f < g_guest_func_count; f++)
             if (cp_incl[f] > cp_incl[best])
@@ -284,7 +289,14 @@ int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *))
     g_cp_ctx = NULL;
     cp_win_ic[arm] += d;
     cp_win_n[arm]++;
-    if (cp_win_n[1] >= 32)
+    static uint64_t per = 0;
+    if (!per) {
+        const char *e = getenv("MINA_CP_WINDOWS");
+        per = e ? strtoull(e, NULL, 0) : 32;
+        if (!per)
+            per = 32;
+    }
+    if (cp_win_n[1] >= per)
         cp_report(what);
     return 1;
 }

@@ -11731,6 +11731,32 @@ static void spm_log(void)
 }
 #if defined(MINA_PROFILE)
 int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
+/* MINA_CPCB=<the Mac address of an update queue callback, e.g. 0x100a711fc> (a -DMINA_PROFILE=ON
+ * build, the icount Vita3K; MINA_CP=-1 turns the call profile on): the call profile of that callback's
+ * calls, by turns with and without. MINA_CPCB=any: of every callback the loop does not send to a
+ * native, a window each (MINA_CP_WINDOWS: windows counted a report) */
+static uint64_t cpcb_fn = 1;
+static char cpcb_what[48];
+static uint64_t cpcb_cur;
+static void cpcb_call(Ctx *c) { rt_call(c, cpcb_cur); }
+static int cpcb_window(Ctx *c)
+{
+    return cp_window(c, cpcb_what, cpcb_call);
+}
+static int cpcb_match(uint64_t fn)
+{
+    if (cpcb_fn == 1) {     /* (the first call: the environment is read by then) */
+        const char *e = getenv("MINA_CPCB");
+        cpcb_fn = !e ? 0 : !strcmp(e, "any") ? ~0ull : strtoull(e, NULL, 0) - 0xff000000ull;
+        snprintf(cpcb_what, sizeof cpcb_what, "callback %s", e ? e : "-");
+    }
+    cpcb_cur = fn;
+    extern Ctx *volatile g_cp_ctx;
+    if (g_cp_ctx)       /* (inside a window: counted with it) */
+        return 0;
+    /* any: not World::Update, whose queue's callbacks have windows of their own */
+    return fn == cpcb_fn || (cpcb_fn == ~0ull && fn != 0x1b5d3a8u);     /* (any: every callback not sent to a native) */
+}
 #endif
 static void sp_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
 {
@@ -13352,6 +13378,11 @@ static inline __attribute__((always_inline)) void uq_loop(Ctx *c, uint8_t *gm_, 
                 UQI_MARK(icat);
                 if (iq && (!uq_ic[fnl >> 2 & 255] || uq_ic[fnl >> 2 & 255]->addr != fn))
                     uqi_icmiss++;
+#if defined(MINA_PROFILE)
+                if (__builtin_expect(cpcb_fn != 0, 0) && cpcb_match(fn) && cpcb_window(c))
+                    ;
+                else
+#endif
                 UQ_IC_(fn, uq_ic[fnl >> 2 & 255]);
                 UQI_CB(icat);
             }
@@ -13602,6 +13633,11 @@ static void uq_update(Ctx *c)
                 } else {
                     UQI_SET(UQI_IC);
                     UQI_MARK(icat);
+#if defined(MINA_PROFILE)
+                    if (__builtin_expect(cpcb_fn != 0, 0) && cpcb_match(fn) && cpcb_window(c))
+                        ;
+                    else
+#endif
                     CBX(RT_CALL_IC(c, fn, ic[(uint32_t)fn >> 2 & 255]));
                     UQI_CB(icat);
                 }
