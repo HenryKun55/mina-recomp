@@ -151,6 +151,7 @@ void f_ce080_orig(Ctx *c);
  * straight from its Ogg (only what is playing is decoded). Items: bank+0x148
  * -> {u64 count << 34, item **}; item +8 length, +0x10 data, +0x18 channels,
  * +0x1c frames, +0x24 predecode. MINA_SFX_PREDECODE=1 keeps the original. */
+static int atrace_on(void);
 static void bank_no_predecode(uint64_t bank)
 {
     static int keep = -1;
@@ -210,12 +211,20 @@ static void bank_no_predecode(uint64_t bank)
 void nat__ZN7ycAudio11FileManager10LoadEventsEPNS_10BankHandleEP15ycAudioItemBaseb(Ctx *c)
 {
     uint64_t bank = A0;
+    if (atrace_on())
+        rt_log("[atrace] LoadEvents bank %#llx items %#llx on thread %u\n", (unsigned long long)bank,
+               (unsigned long long)A1, c->thread_id);
     lazy_fixup();
     f_cdeb4_orig(c);
     bank_no_predecode(bank);
+    if (atrace_on())
+        rt_log("[atrace] LoadEvents bank %#llx done\n", (unsigned long long)bank);
 }
 void nat__ZN7ycAudio11FileManager11CacheEventsEPKNS_10BankHandleEP15ycAudioItemBaseb(Ctx *c)
 {
+    if (atrace_on())
+        rt_log("[atrace] CacheEvents bank %#llx items %#llx on thread %u\n", (unsigned long long)A0,
+               (unsigned long long)A1, c->thread_id);
     lazy_fixup();
     f_ce080_orig(c);
 }
@@ -235,6 +244,78 @@ uint64_t a_now(void)
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 #endif
+/* MINA_AUDIOTRACE=1: the decoders' work as the sounds see it, once a second: DecodeCtx calls (on
+ * which thread), the sounds opened (ov_open and the first fill: ready 0 at the call) and their
+ * time, the calls over 8 ms, the decoder queues' depth (ycAudio::Decoder::s_queue and
+ * s_lowPrioQueue, 1024 entries each: the banks' predecoding goes to the second), the mixer's
+ * sources in use (s_sources' flags) and the card's reads for the banks. Each open over 15 ms
+ * logged on its own (the first 200); the banks' LoadEvents / CacheEvents and lazy_fixup too. */
+static int atrace_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_AUDIOTRACE") != NULL;
+    return on;
+}
+static void atrace_decode(Ctx *c)
+{
+    static uint64_t last, open_us, open_max, call_max;
+    static uint32_t calls, opens, slow, qmax, lqmax, smax, told;
+    static uint32_t by_thread[2], tid0;
+    const uint64_t ctx = A0;
+    const int32_t ready = (int32_t)rt_ld32(G(ctx + 0xa0));
+    const uint32_t hdr = 0x1e89e68u + rt_ld32(G(ctx + 0x10)) * 0x40020u + 0xc00u;
+    const uint32_t w0 = rt_ld32(G(hdr + 4)), r0 = rt_ld32(G(hdr + 0xc));
+    const uint32_t q = (uint32_t)rt_ld64(G(0x1e6d698u)), lq = (uint32_t)rt_ld64(G(0x1e776a8u));
+    const uint32_t tid = c->thread_id;
+    const uint64_t t0 = a_now();
+    f_cb964_orig(c);
+    const uint64_t dt = a_now() - t0;
+    __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    if (!tid0)
+        tid0 = tid;
+    __atomic_add_fetch(&by_thread[tid != tid0], 1, __ATOMIC_RELAXED);
+    if (dt > call_max)
+        call_max = dt;
+    if (dt > 8000)
+        __atomic_add_fetch(&slow, 1, __ATOMIC_RELAXED);
+    if (q > qmax)
+        qmax = q;
+    if (lq > lqmax)
+        lqmax = lq;
+    if (ready == 0) {
+        __atomic_add_fetch(&opens, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&open_us, dt, __ATOMIC_RELAXED);
+        if (dt > open_max)
+            open_max = dt;
+        if (dt > 15000 && told < 200) {
+            told++;
+            rt_log("[atrace] open %.1f ms on thread %u: ctx %#llx, queue %u, low %u\n", dt / 1000.0, tid,
+                   (unsigned long long)ctx, q, lq);
+        }
+    }
+    (void)w0, (void)r0;
+    if (t0 - last > 1000000) {
+        last = t0;
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < 768; i++)
+            used += rt_ld32(G(0x1e89e68u + 4 * i)) != 0;
+        if (used > smax)
+            smax = used;
+        rt_log("[atrace] 1 s: %u decodes (threads %u/%u), %u opens (%.1f ms, longest %.1f), %u over 8 ms "
+               "(longest %.1f); queues up to %u and %u; sources in use %u\n",
+               calls, by_thread[0], by_thread[1], opens, open_us / 1000.0, open_max / 1000.0, slow,
+               call_max / 1000.0, qmax, lqmax, used);
+        extern uint64_t g_lz_reads, g_lz_us, g_lz_max, g_lz_wait_us, g_lz_hits;
+        rt_log("[atrace]   the card: %llu reads %.1f ms (longest %.1f), %llu from the kept blocks, %.1f ms waiting "
+               "for another thread's read\n", (unsigned long long)g_lz_reads, g_lz_us / 1000.0, g_lz_max / 1000.0,
+               (unsigned long long)g_lz_hits, g_lz_wait_us / 1000.0);
+        g_lz_reads = g_lz_us = g_lz_max = g_lz_wait_us = g_lz_hits = 0;
+        calls = opens = slow = qmax = lqmax = 0;
+        by_thread[0] = by_thread[1] = 0;
+        open_us = open_max = call_max = 0;
+    }
+}
 void nat__ZN7ycAudio7Decoder9DecodeCtxEPNS0_3CtxE(Ctx *c)
 {
     /* The console crashed here once, in a long play: the sound's OggVorbis_File (ctx+0x20)
@@ -263,6 +344,10 @@ void nat__ZN7ycAudio7Decoder9DecodeCtxEPNS0_3CtxE(Ctx *c)
     static int on = -1;
     if (on < 0)
         on = getenv("MINA_AUDIOSTAT") != NULL;
+    if (atrace_on()) {
+        atrace_decode(c);
+        return;
+    }
     if (ains_on()) {
         const int sl = ains_slot(c->thread_id);
         const uint64_t o0 = ains_open_th[sl], i0 = v3k_icount();
