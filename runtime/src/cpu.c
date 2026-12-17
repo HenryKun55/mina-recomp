@@ -174,18 +174,47 @@ static void report(Ctx *c, uint32_t pc)
 #endif
 }
 
+/* The process ended on a guest error. On the Vita through sceKernelExitProcess, never newlib's
+ * abort() or exit(): their _exit frees the heap's block (_free_vita_newlib) while the other
+ * threads still run, and the first to touch it dies on the unmapped memory: in Vita3K the main
+ * thread's sceKernelLockLwMutex on a mutex in the heap, or the audio thread's buffer, a second
+ * crash whose report (Vita3K-*.ips, EXC_BAD_ACCESS in call_import) hid the first. abort() itself
+ * is wrapped (-Wl,--wrap=abort) for the libraries' own. */
+#if defined(__vita__)
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#endif
+__attribute__((noreturn)) void rt_exit_process(int code)
+{
+#if defined(__vita__)
+    sceKernelExitProcess(code);
+    for (;;)   /* (Vita3K returns from it and ends the process from its own thread) */
+        sceKernelDelayThread(1000000);
+#else
+    (void)code;
+    abort();
+#endif
+}
+#if defined(__vita__)
+__attribute__((noreturn)) void __wrap_abort(void)
+{
+    rt_log("abort()\n");
+    rt_exit_process(134);
+}
+#endif
+
 void rt_unimpl(Ctx *c, uint32_t pc, const char *what)
 {
     rt_log("unimplemented: %s\n", what);
     report(c, pc);
-    abort();
+    rt_exit_process(1);
 }
 
 void rt_trap(Ctx *c, uint32_t pc, uint32_t imm)
 {
     rt_log("guest trap (brk #%u)\n", imm);
     report(c, pc);
-    abort();
+    rt_exit_process(1);
 }
 
 void rt_promo_bad(Ctx *c, uint32_t pc, int slot)
@@ -207,7 +236,7 @@ void rt_bad_jump(Ctx *c, uint32_t pc, uint64_t target)
 {
     rt_log("bad jump to %#llx\n", (unsigned long long)target);
     report(c, pc);
-    abort();
+    rt_exit_process(1);
 }
 
 #if defined(__vita__)
@@ -424,13 +453,8 @@ void rt_fatal(const char *fmt, ...)
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     rt_log("fatal: %s\n", msg);
-    /* The process ends here, the other threads with it. Not abort(): newlib's _exit frees the
-     * heap's block first (_free_vita_newlib) while the other threads still run, and in Vita3K
-     * the first of them to touch the heap (a mutex in it, the audio's buffer) died on the
-     * unmapped memory: a second crash, its report taken for the cause. */
-    sceKernelExitProcess(1);
-    for (;;)   /* (Vita3K returns from it and ends the process from its own thread) */
-        sceKernelDelayThread(1000000);
+    /* The process ends here, the other threads with it (rt_exit_process) */
+    rt_exit_process(1);
 #endif
     abort();
 }

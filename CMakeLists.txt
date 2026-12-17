@@ -242,7 +242,8 @@ if(VITA)
   # scripted pad input (MINA_INPUT "vita:<button>") joins the real pad's (runtime/src/sdl.c)
   # room after the code for vita-elf-create's SCE data (4 KiB+): without it the link fails when
   # the code happens to end just short of a 64 KiB boundary ("segment 1 overlaps")
-  target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000)
+  target_link_options(mina PRIVATE -Wl,--wrap=sceCtrlPeekBufferPositive2 -Wl,--defsym=__sce_headroom=0x2000
+    -Wl,--wrap=abort)
   # the renderer's and the game thread's reent and pthread_t kept (runtime/src/threads.c)
   target_link_options(mina PRIVATE -Wl,--wrap=__getreent -Wl,--wrap=pthread_self)
   # MINA_FASTMEM_AB (runtime/src/fastmem.c): the copies before and now by turns of 32 frames
