@@ -3454,7 +3454,7 @@ static void be_copyTexture(Ctx *c)
 }
 /* copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size: */
 /* bytes of p[0..n) up to the last nonzero one */
-static uint32_t data_extent(const uint8_t *p, uint32_t n)
+static uint32_t data_extent_old(const uint8_t *p, uint32_t n)
 {
     while (n >= 8) {
         uint64_t w;
@@ -3465,6 +3465,52 @@ static uint32_t data_extent(const uint8_t *p, uint32_t n)
     }
     while (n && p[n - 1] == 0)
         n--;
+    return n;
+}
+/* 64 bytes a step while they are all zero, then as before inside the last 64 (the same answer:
+ * MINA_VERIFY_EXTENT=1 compares; MINA_LK_AB bit 0x800: the old one) */
+static uint32_t data_extent(const uint8_t *p, uint32_t n)
+{
+    void lk_meas(int m, uint64_t i0);
+    extern int g_lk_ab;
+    const uint64_t i0 = g_lk_ab ? v3k_icount() : 0;
+    const uint32_t n0 = n;
+    if (__builtin_expect((g_lk_old & 0x800) != 0, 0)) {
+        n = data_extent_old(p, n);
+        if (g_lk_ab)
+            lk_meas(10, i0);
+        return n;
+    }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    while (n >= 64) {
+        const uint8_t *q = p + n - 64;
+        const uint8x16_t o = vorrq_u8(vorrq_u8(vld1q_u8(q), vld1q_u8(q + 16)), vorrq_u8(vld1q_u8(q + 32), vld1q_u8(q + 48)));
+        const uint64x2_t w = vreinterpretq_u64_u8(o);
+        if (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1))
+            break;
+        n -= 64;
+    }
+#endif
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p + n - 8, 8);
+        if (w)
+            break;
+        n -= 8;
+    }
+    while (n && p[n - 1] == 0)
+        n--;
+    if (g_lk_ab)
+        lk_meas(10, i0);
+    static int verify = -1;
+    if (verify < 0)
+        verify = getenv("MINA_VERIFY_EXTENT") != NULL;
+    if (verify) {
+        static uint32_t k, bad;
+        if (data_extent_old(p, n0) != n)
+            bad++;
+        rt_log("[verify] data extent: %u checked, %u differ (%u of %u bytes)\n", ++k, bad, n, n0);
+    }
     return n;
 }
 
