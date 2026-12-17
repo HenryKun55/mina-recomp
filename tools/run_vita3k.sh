@@ -19,8 +19,10 @@
 # Every run, however it ends (time limit, the game's own end, Vita3K gone, this script killed
 # by TERM/INT/HUP), is kept in $MINA_RUNS/<date>-<time>-s<slot>-<end>/: mina.log, vita3k.log,
 # env.txt / warp.txt / input.txt of the run, and run.txt (BUILD, its eboot's size and md5, the
-# worktree's HEAD, Vita3K binary, seconds asked and run, how it ended). <end> is "limit" for the
-# time limit; anything else (exited, closed, killed) is a run that died early.
+# worktree's HEAD, Vita3K binary, seconds asked and run, how it ended, mina.log's last line).
+# <end>: limit (the time limit), stopped (Vita3K SIGKILLed from outside: stop.sh, a tool's end),
+# closed (the game ended, Vita3K back at its app list), crash-trap/abort/bus/segv (Vita3K died of
+# that signal; its Vita3K-*.ips copied in), exited<status>, killed (this script TERM/INT/HUP).
 set -u
 [ -n "${MINA_VITA3K:-}" ] || { echo "$0: no MINA_VITA3K: run it through tools/vita/v3k_lock.sh (a Vita3K slot of its own)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -80,12 +82,22 @@ keep_run() {
         [ -f "$DATA/$f" ] && cp "$DATA/$f" "$d/"
     done
     cp "$BUILD/vita3k.log" "$d/" 2> /dev/null
+    # a crash: its report (Vita3K-*.ips with this pid; macOS writes it some seconds after)
+    case $how in crash-*)
+        i=0
+        while [ $i -lt 20 ]; do
+            ips=$(grep -l "\"pid\" : $vpid," "$HOME"/Library/Logs/DiagnosticReports/Vita3K-*.ips 2> /dev/null | tail -1)
+            [ -n "$ips" ] && { cp "$ips" "$d/"; break; }
+            sleep 1; i=$((i + 1))
+        done;;
+    esac
     {
         echo "build: $BUILD"
         echo "eboot: $(unzip -p "$BUILD/mina.vpk" eboot.bin 2> /dev/null | wc -c | tr -d ' ') bytes, md5 $(unzip -p "$BUILD/mina.vpk" eboot.bin 2> /dev/null | md5 -q)"
         echo "head: $(git -C "$ROOT" rev-parse --short HEAD 2> /dev/null) ($ROOT)$(git -C "$ROOT" diff --quiet HEAD 2> /dev/null || echo ', uncommitted changes')"
         echo "vita3k: $VITA3K (slot ${MINA_V3K_SLOT:-1}: $V3)"
         echo "seconds: asked $SECS, ran $waited; end: $how"
+        echo "mina.log's last line: $(tail -1 "$DATA/mina.log" 2> /dev/null)"
         echo "MHZ=${MHZ:-444} GPU_SCALE=${GPU_SCALE:-37}"
     } > "$d/run.txt"
     echo "run kept in $d"
@@ -104,7 +116,16 @@ while [ $waited -lt "$SECS" ]; do
     if ! kill -0 "$vpid" 2> /dev/null; then
         wait "$vpid"
         st=$?
-        how=exited$st
+        # 137: SIGKILL from outside (tools/vita/stop.sh, a tool's end); another signal: Vita3K crashed
+        case $st in
+            0) how=exited0;;
+            137) how=stopped;;
+            133) how=crash-trap;;
+            134) how=crash-abort;;
+            138) how=crash-bus;;
+            139) how=crash-segv;;
+            *) how=exited$st;;
+        esac
         echo "Vita3K exited after ${waited}s (status $st)"
         break
     fi
