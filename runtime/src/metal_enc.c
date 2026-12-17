@@ -247,9 +247,16 @@ static void bind_release(Binding *b)
 }
 
 static void enc_drop(REnc *e, uint64_t o);
+static int B_held_by(REnc *e);
 static void renc_dealloc(void *h)
 {
     REnc *e = h;
+    {   /* MINA_VERIFY_POOL: a held batch of this encoder (its address made again would join it) */
+        extern int g_verify_pool;
+        static uint32_t held;
+        if (__builtin_expect(g_verify_pool, 0) && B_held_by(e) && held++ < 10)
+            rt_log("[verify] pool: an encoder freed with a batch of its own held\n");
+    }
     for (int i = 0; i < MAX_VBUF; i++) {
         bind_release(&e->vb[i]);
         bind_release(&e->fb[i]);
@@ -2949,6 +2956,7 @@ static void batch_flush(void)
 }
 
 static int batch_pending(void) { return B.n; }
+static int B_held_by(REnc *e) { return B.n && B.key.e == e; }
 void metal_batch_forget(MPipeline *bp)
 {
     if (B.n && B.bp == bp)
@@ -3096,6 +3104,7 @@ static void enc_drop(REnc *e, uint64_t o)
 }
 static void batch_flush(void) {}
 static int batch_pending(void) { return 0; }
+static int B_held_by(REnc *e) { (void)e; return 0; }
 #endif
 
 /* drawPrimitives:vertexStart:vertexCount:[instanceCount:] */
@@ -3291,7 +3300,8 @@ static const Method renc_m[] = {
     { "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", re_drawIndexedInstanced },
     { NULL, NULL },
 };
-Class cls_RenderEnc = { "MTLRenderCommandEncoder_GL", "NSObject", renc_m, NULL, sizeof(REnc), renc_dealloc };
+/* (.poolable 2: made again from the class's pool, MINA_LK_AB bit 0x2000 as before) */
+Class cls_RenderEnc = { "MTLRenderCommandEncoder_GL", "NSObject", renc_m, NULL, sizeof(REnc), renc_dealloc, .poolable = 2 };
 
 /* ---- blit encoder ------------------------------------------------------------------------------------ */
 
@@ -3662,7 +3672,7 @@ static const Method benc_m[] = {
     { "setLabel:", be_nop }, { "pushDebugGroup:", be_nop }, { "popDebugGroup", be_nop },
     { NULL, NULL },
 };
-Class cls_BlitEnc = { "MTLBlitCommandEncoder_GL", "NSObject", benc_m, NULL, sizeof(BEnc), NULL };
+Class cls_BlitEnc = { "MTLBlitCommandEncoder_GL", "NSObject", benc_m, NULL, sizeof(BEnc), NULL, .poolable = 2 };
 
 /* ---- for ycRenderDevice::DrawCall's native: the render encoder's state ------------------
  * A message that would change nothing (the value the encoder already holds:

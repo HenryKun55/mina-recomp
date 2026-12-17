@@ -300,6 +300,8 @@ static void collect_selectors(void)
 
 void objc_init(void)
 {
+    extern int g_verify_pool;
+    g_verify_pool = getenv("MINA_VERIFY_POOL") != NULL;
     g_ref_slow = (getenv("MINA_REFHIST") ? 1 : 0) | (getenv("MINA_REF_AB") ? 4 : 0);
     for (Class *const *p = g_classes_foundation; *p; p++)
         objc_register(*p);
@@ -770,6 +772,37 @@ static void new_stats(Class *k)
 extern int g_lk_old;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* MINA_VERIFY_POOL=1: an object made again from a pool compared, at each, with one made new: its
+ * Obj's fields, its guest bytes (isa, Obj pointer, tag), its entry in the object table, its host
+ * state (zero, all of it a new one's memset zeroes), byte by byte */
+int g_verify_pool;
+static void pool_verify(Class *k, Obj *o, uint32_t a)
+{
+    static uint32_t n, bad;
+    int ok = o->cls == k && o->addr == a && o->refs == 1 && !o->traced && !o->weak && !o->held && !o->nrel &&
+             !o->next && rt_ld64(G(a)) == k->obj && rt_ld32(G(a + 16)) == obj_tag(a, o);
+    uint64_t p;
+    memcpy(&p, G(a + 8), 8);
+    ok &= p == (uint64_t)(uintptr_t)o;
+    for (int i = 0; i < 12; i++)
+        ok &= o->rel[i] == 0;
+    uint32_t hs = 0, hz = 0;
+    for (Class *c = k; c; c = c->super)
+        if (!c->guest && c->host_size > hs) {
+            hs = c->host_size;
+            hz = c->host_zero;
+        }
+    const uint32_t z = hz && hz < hs ? hz : hs;
+    for (uint32_t i = 0; i < z; i++)
+        ok &= ((const uint8_t *)o->host)[i] == 0;
+    pthread_mutex_lock(&objc_lock);
+    ok &= map_get(&objects, a) == o;
+    pthread_mutex_unlock(&objc_lock);
+    if (!ok && bad++ < 10)
+        rt_log("[verify] pool: a %s made again at %#x differs from a new one\n", k->name, a);
+    if ((++n & 0xfff) == 0)
+        rt_log("[verify] pool: %u objects made again checked, %u differ\n", n, bad);
+}
 static uint32_t objc_new_object_(Class *k);
 uint32_t objc_new_object(Class *k)
 {
@@ -832,6 +865,8 @@ static uint32_t objc_new_object_(Class *k)
         uint64_t p = (uint64_t)(uintptr_t)o;
         memcpy(G(a + 8), &p, 8);
         rt_st32(G(a + 16), obj_tag(a, o));
+        if (__builtin_expect(g_verify_pool, 0))
+            pool_verify(k, o, a);
         return a;
     }
     uint32_t a = gcalloc(1, size);
@@ -1312,6 +1347,8 @@ static void m_dealloc_(Ctx *c)
     int poolable = 0;
     for (Class *k = o->cls; k && !poolable && !no_pool; k = k->super)
         poolable = k->poolable;
+    if (poolable == 2 && (g_lk_old & 0x2000))      /* (MINA_LK_AB bit 0x2000: these freed, as before) */
+        poolable = 0;
     const int ts = tagged && poolable && !o->cls->guest && !(g_lk_old & 16) ? rt_tslot() : -1;
     if (ts >= 0 && o->cls->tpooled[ts] < TPOOL_MAX) {
         o->refs = POOL_DEAD;
