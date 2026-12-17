@@ -11491,8 +11491,24 @@ static void spm_log(void)
     memset(spm_same_in, 0, sizeof spm_same_in);
     memset(spm_same_all, 0, sizeof spm_same_all);
 }
+#if defined(MINA_PROFILE)
+int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
+#endif
 static void sp_call(Ctx *c, uint32_t id, void (*fn)(Ctx *))
 {
+#if defined(MINA_PROFILE)
+    {   /* MINA_CP=<type> (a -DMINA_PROFILE=ON build, the icount Vita3K): the call profile of the
+         * spawn manager's SpawnPoint::Spawn of that spawn type (+0xa4), by turns with and without */
+        static int cpt = -2;
+        if (cpt == -2) {
+            const char *e = getenv("MINA_CP");
+            cpt = e ? (int)strtol(e, NULL, 0) : -1;
+        }
+        if (__builtin_expect(cpt >= 0, 0) && id == SPC_SPAWN && sp_mode != 2 &&
+            (int)rt_ld32(g_mem + (uint32_t)(c->x[0] + 0xa4)) == cpt && cp_window(c, "SpawnPoint::Spawn", fn))
+            return;
+    }
+#endif
     if (sp_mode != 2) {
         if (__builtin_expect(g_spm_prof > 0, 0)) {
             const uint64_t ic0 = v3k_icount();

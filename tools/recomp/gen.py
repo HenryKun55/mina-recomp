@@ -2231,8 +2231,11 @@ def gen_function(prog, start, end, natives=(), timed=None, timed_calls=(), profi
         k = profile_index[start]
         code = code.replace("void %s(Ctx *c)" % cname(start), "static void %s_pf(Ctx *c)%s;\nstatic void %s_pf(Ctx *c)"
                             % (cname(start), temperature(prog, start, natives, hot), cname(start)))
-        code += ("void %s(Ctx *c) { const uint32_t pf_ = c->cur_fn; c->cur_fn = %du; %s_pf(c); c->cur_fn = pf_; }\n"
-                 % (cname(start), k, cname(start)))
+        # (and, on the thread whose Ctx is g_cp_ctx, its instructions with and without its callees:
+        # cp_call, runtime/src/profile.c, the call profile of a native's window)
+        code += ("void %s(Ctx *c) { const uint32_t pf_ = c->cur_fn; c->cur_fn = %du; "
+                 "if (__builtin_expect(c == g_cp_ctx, 0)) cp_call(c, %du, %s_pf); else %s_pf(c); c->cur_fn = pf_; }\n"
+                 % (cname(start), k, k, cname(start), cname(start)))
     if timed and name in timed:
         # --timed: its time (with what it calls) and calls, counted in g_timed (MINA_FPS logs them)
         k = timed.index(name)
@@ -2457,6 +2460,9 @@ def main():
     import io
     with io.StringIO() as f:
         f.write("/* generated */\n#ifndef MINA_FUNCS_H\n#define MINA_FUNCS_H\n#include \"recomp.h\"\n")
+        if args.profile:
+            # the call profile (runtime/src/profile.c): the functions run on g_cp_ctx's thread
+            f.write("extern Ctx *volatile g_cp_ctx;\nvoid cp_call(Ctx *c, uint32_t k, void (*fn)(Ctx *));\n")
         for a, _ in sorted(prog.funcs):
             f.write("void %s(Ctx *c)%s;\n" % (cname(a), temperature(prog, a, natives, hot)))
         f.write("#endif\n")
