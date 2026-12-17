@@ -3590,6 +3590,12 @@ void *metal_renc_of(uint64_t obj)
     return o && o->cls == &cls_RenderEnc ? o->host : NULL;
 }
 int renc_same_pipeline(void *re, uint64_t v) { return ((REnc *)re)->pipeline == v; }
+/* DrawCall's texture loop reads them itself (one call a draw, not one a texture and stage) */
+void renc_tex_arrays(void *re, const uint64_t **v, const uint64_t **f)
+{
+    *v = ((REnc *)re)->vtex;
+    *f = ((REnc *)re)->ftex;
+}
 int renc_same_tex(void *re, int frag, int i, uint64_t t)
 {
     return (frag ? ((REnc *)re)->ftex : ((REnc *)re)->vtex)[i & 15] == t;
