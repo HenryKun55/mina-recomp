@@ -9557,7 +9557,10 @@ static void phys_sweep_v0(Ctx *c, int dry);
 /* v = 1: the slot filters in the order that rejects soonest (the climb: of ~1080 live slots a
  * query, ~400 pass the mask, ~380 the owner and z, ~350 x, ~3 y): mask, y, x, then owner and z.
  * They only read memory, so the order changes which reads are made, not what is found or called.
- * v = 0: the previous order (mask, owner, z, x, y), kept for MINA_PHYS_IC's comparison */
+ * v = 0: the previous order (mask, owner, z, x, y), kept for MINA_PHYS_IC's comparison.
+ * v & 2 (MINA_OV_PLD=1): the slots' lines prefetched ahead in the scan (pld of the 2nd and 3rd live
+ * slots after the current one, and of a half's first slots when it starts): hints only, no value
+ * read or written differs */
 static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry, const int v)
 {
     GM_BEGIN;
@@ -9671,9 +9674,23 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                     uint32_t live = ~(uint32_t)(bits >> (hf * 32));
                     const uint32_t ob = (uint32_t)(O0 + hf * 0x800);
                     const uint8_t *mb = gm_ + (uint32_t)(ob + moff);
+                    if ((v & 2) && live) {
+                        const uint32_t l1 = live & (live - 1);
+                        __builtin_prefetch(mb + (__builtin_ctz(live) << 6));
+                        if (l1)
+                            __builtin_prefetch(mb + (__builtin_ctz(l1) << 6));
+                    }
                     while (live) {
                         const uint32_t j = __builtin_ctz(live);
                         live &= live - 1;
+                        if (v & 2) {
+                            const uint32_t l1 = live & (live - 1);
+                            if (l1) {
+                                const uint32_t l2 = l1 & (l1 - 1);
+                                if (l2)
+                                    __builtin_prefetch(mb + (__builtin_ctz(l2) << 6));
+                            }
+                        }
                         const uint8_t *mp = mb + (j << 6);
                         if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
                             continue;
@@ -9873,6 +9890,8 @@ done:
 }
 static void phys_overlap(Ctx *c, int dry) { phys_overlap_v(c, dry, 1); }
 static void phys_overlap_v0(Ctx *c, int dry) { phys_overlap_v(c, dry, 0); }
+static void phys_overlap_pld(Ctx *c, int dry) { phys_overlap_v(c, dry, 3); }
+static int ov_pld = -1;     /* MINA_OV_PLD=1: phys_overlap_pld */
 
 #ifdef MINA_PROBE
 static void phys_overlap0(Ctx *c) { phys_overlap(c, 0); }
@@ -9880,10 +9899,15 @@ void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));    /* (MINA_P
 #endif
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
+    if (__builtin_expect(ov_pld < 0, 0)) {
+        const char *e = getenv("MINA_OV_PLD");
+        ov_pld = e && atoi(e) > 0;
+        rt_log("[phys] Overlap's scan: %s\n", ov_pld ? "slots prefetched (MINA_OV_PLD)" : "no prefetch");
+    }
     if (phys_rec_on < 0)
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0) {
-        phys_verify(c, phys_overlap, f_9748c0_orig, "Overlap", 5);
+        phys_verify(c, ov_pld ? phys_overlap_pld : phys_overlap, f_9748c0_orig, "Overlap", 5);
         return;
     }
     if (phys_ic_on < 0)
@@ -9895,7 +9919,10 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
 #ifdef MINA_PROBE
     pr_probe(c, 40, "PhysicsManager::Overlap", phys_overlap0);
 #else
-    phys_overlap(c, 0);
+    if (ov_pld)
+        phys_overlap_pld(c, 0);
+    else
+        phys_overlap(c, 0);
 #endif
 }
 
