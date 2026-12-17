@@ -11,7 +11,8 @@ the game log.
 usage: tools/vita/drive.py [timeout seconds] [--until state]
        (--until title: stops at the title screen, e.g. to warp from there)
 """
-import os, subprocess, sys, time
+import os
+import shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 V3 = os.environ.get("MINA_VITA3K", os.path.expanduser("~/Documents/workspace/games/vita3k-mina"))
@@ -54,6 +55,8 @@ def main():
         if os.path.exists(p):
             refs[name] = subprocess.run(["magick", p, "-depth", "8", "gray:-"], capture_output=True).stdout
     start = time.time()
+    nopic = 0
+    near = 0
     while time.time() - start < limit:
         if not subprocess.run([V3PID], capture_output=True).stdout.strip():
             print("no Vita3K running", file=sys.stderr)
@@ -69,6 +72,15 @@ def main():
             pass
         subprocess.run([VKEY, TMP])
         if not os.path.exists(TMP):
+            # (said every 20 s: a run that never reaches the title shows why - in 3 climbs of
+            # 2026-12-17 01:46-01:59 no picture came for 240 s, the game running, and nothing said so)
+            nopic += 1
+            if nopic % 10 == 1:
+                ids = subprocess.run([os.path.join(ROOT, "build", "winid")], capture_output=True, text=True).stdout
+                pid = subprocess.run([V3PID], capture_output=True, text=True).stdout.split()
+                mine = [l for l in ids.splitlines() if pid and l.split()[1:2] == pid[:1]]
+                print("[drive] %4ds no picture of the window (Vita3K %s; its windows: %s)" %
+                      (time.time() - start, pid[0] if pid else "?", "; ".join(mine) or "none"), flush=True)
             time.sleep(2)
             continue
         g = gray(TMP)
@@ -79,13 +91,23 @@ def main():
                 if d < dist:
                     best, dist = name, d
         state = best if dist < 15 else None
-        print("[drive] %4ds %s (%.1f)" % (time.time() - start, state or "other", dist), flush=True)
+        print("[drive] %4ds %s (%.1f)" % (time.time() - start, state or "other, nearest " + str(best), dist), flush=True)
         if until and state == until:
             print("%s after %d s" % (until, time.time() - start))
             return 0
         if state:
             subprocess.run([VKEY, ""] + ACTIONS[state])
+        elif until and best == until and dist < 25 and near < 15:
+            # The screen asked for, not settled yet (the title fades in: 20-23 from its reference
+            # at 9-22 s). The blind "x, start" of an unknown screen pressed there started a new
+            # game (name, profile, its intro): no title, and on 2026-12-17 three climbs of four
+            # stood 240 s on the intro (25.3 from every reference) with no [play] and no warp.
+            near += 1
+            time.sleep(2)
+            continue
         else:
+            # (the last screen known as none of the references, kept: a boot stuck on one shows it)
+            shutil.copyfile(TMP, TMP[:-4] + "-other.png")
             subprocess.run([VKEY, "", "x", "wait:0.5", "enter:3", "wait:2"])
     print("no gameplay after %d s" % limit, file=sys.stderr)
     return 1

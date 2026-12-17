@@ -30,7 +30,7 @@ sleep 20
 i=0
 until grep -aq "device state 6" "$D/mina.log" 2> /dev/null; do
     sleep 1; i=$((i + 1))
-    [ $i -gt ${START_WAIT:-240} ] && { echo "the climb did not start" >&2; "$ROOT/tools/vita/stop.sh"; exit 1; }
+    [ $i -gt ${START_WAIT:-240} ] && { echo "the climb did not start ($(grep -c '^\[warp\]' "$D/mina.log" 2> /dev/null) warps; the drive's last: $(tail -1 "$BUILD/drive.txt" 2> /dev/null))" >&2; "$ROOT/tools/vita/stop.sh"; exit 1; }
 done
 "$ROOT/tools/vita/vkey.sh" "" up:2 left:1.2 left:0.6
 "$ROOT/tools/vita/profile_snap.sh" "$P" "$OUT/p0.txt"
