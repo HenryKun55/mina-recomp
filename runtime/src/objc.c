@@ -300,6 +300,8 @@ static void collect_selectors(void)
 
 void objc_init(void)
 {
+    extern int g_verify_pool;
+    g_verify_pool = getenv("MINA_VERIFY_POOL") != NULL;
     g_ref_slow = (getenv("MINA_REFHIST") ? 1 : 0) | (getenv("MINA_REF_AB") ? 4 : 0);
     for (Class *const *p = g_classes_foundation; *p; p++)
         objc_register(*p);
@@ -684,6 +686,27 @@ static Class *host_ancestor(Class *k)
 static Class *ns_ks[128];
 static uint32_t ns_n[128], ns_nk;
 static int32_t ns_live[128];
+/* and, in Vita3K-icount.app, the guest instructions of objc_new_object and of a dealloc (all of
+ * it: the guest's -dealloc too), by class */
+static int ns_on = -1, ns_ic;
+static uint64_t ns_newi[128], ns_deli[128], ns_hosti[128];
+static uint32_t ns_newn[128], ns_deln[128];
+static void ns_cost(Class *k, int dealloc, uint64_t i)
+{
+    for (uint32_t j = 0; j < ns_nk; j++)
+        if (ns_ks[j] == k) {
+            if (dealloc == 2)
+                __atomic_add_fetch(&ns_hosti[j], i, __ATOMIC_RELAXED);
+            else if (dealloc) {
+                __atomic_add_fetch(&ns_deli[j], i, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&ns_deln[j], 1, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&ns_newi[j], i, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&ns_newn[j], 1, __ATOMIC_RELAXED);
+            }
+            return;
+        }
+}
 static void live_stats(Class *k, int d)
 {
     for (uint32_t i = 0; i < ns_nk; i++)
@@ -694,13 +717,14 @@ static void live_stats(Class *k, int d)
 }
 static void new_stats(Class *k)
 {
-    static int on = -1;
     Class **ks = ns_ks;
     uint32_t *n = ns_n;
     static time_t t0;
-    if (on < 0)
-        on = getenv("MINA_NEWSTATS") != NULL;
-    if (!on)
+    if (ns_on < 0) {
+        ns_on = getenv("MINA_NEWSTATS") != NULL;
+        ns_ic = ns_on && v3k_icount_on();
+    }
+    if (!ns_on)
         return;
     uint32_t i = 0;
     while (i < ns_nk && ks[i] != k)
@@ -718,9 +742,17 @@ static void new_stats(Class *k)
     if (t - t0 >= 4) {
         for (uint32_t j = 0; j < nk; j++)
             if (n[j])
-                rt_log("[new] %s: %u per s (host %u bytes), %d alive\n", ks[j]->name, n[j] / (uint32_t)(t - t0),
-                       ks[j]->host_size, ns_live[j]);
+                rt_log("[new] %s: %u per s (host %u bytes), %d alive; instructions: new %.0f, dealloc %.0f (its host "
+                       "state's %.0f) (%u)\n",
+                       ks[j]->name, n[j] / (uint32_t)(t - t0), ks[j]->host_size, ns_live[j],
+                       ns_newn[j] ? (double)ns_newi[j] / ns_newn[j] : 0.0, ns_deln[j] ? (double)ns_deli[j] / ns_deln[j] : 0.0,
+                       ns_deln[j] ? (double)ns_hosti[j] / ns_deln[j] : 0.0, ns_deln[j]);
         memset(ns_n, 0, sizeof ns_n);
+        memset(ns_newi, 0, sizeof ns_newi);
+        memset(ns_newn, 0, sizeof ns_newn);
+        memset(ns_deli, 0, sizeof ns_deli);
+        memset(ns_hosti, 0, sizeof ns_hosti);
+        memset(ns_deln, 0, sizeof ns_deln);
         t0 = t;
     }
 }
@@ -740,9 +772,46 @@ static void new_stats(Class *k)
 extern int g_lk_old;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* MINA_VERIFY_POOL=1: an object made again from a pool compared, at each, with one made new: its
+ * Obj's fields, its guest bytes (isa, Obj pointer, tag), its entry in the object table, its host
+ * state (zero, all of it a new one's memset zeroes), byte by byte */
+int g_verify_pool;
+static void pool_verify(Class *k, Obj *o, uint32_t a)
+{
+    static uint32_t n, bad;
+    int ok = o->cls == k && o->addr == a && o->refs == 1 && !o->traced && !o->weak && !o->held && !o->nrel &&
+             !o->next && rt_ld64(G(a)) == k->obj && rt_ld32(G(a + 16)) == obj_tag(a, o);
+    uint64_t p;
+    memcpy(&p, G(a + 8), 8);
+    ok &= p == (uint64_t)(uintptr_t)o;
+    for (int i = 0; i < 12; i++)
+        ok &= o->rel[i] == 0;
+    uint32_t hs = 0, hz = 0;
+    for (Class *c = k; c; c = c->super)
+        if (!c->guest && c->host_size > hs) {
+            hs = c->host_size;
+            hz = c->host_zero;
+        }
+    const uint32_t z = hz && hz < hs ? hz : hs;
+    for (uint32_t i = 0; i < z; i++)
+        ok &= ((const uint8_t *)o->host)[i] == 0;
+    pthread_mutex_lock(&objc_lock);
+    ok &= map_get(&objects, a) == o;
+    pthread_mutex_unlock(&objc_lock);
+    if (!ok && bad++ < 10)
+        rt_log("[verify] pool: a %s made again at %#x differs from a new one\n", k->name, a);
+    if ((++n & 0xfff) == 0)
+        rt_log("[verify] pool: %u objects made again checked, %u differ\n", n, bad);
+}
 static uint32_t objc_new_object_(Class *k);
 uint32_t objc_new_object(Class *k)
 {
+    if (__builtin_expect(ns_ic, 0)) {
+        const uint64_t i0 = v3k_icount();
+        const uint32_t a = objc_new_object_(k);
+        ns_cost(k, 0, v3k_icount() - i0);
+        return a;
+    }
     if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
         const uint64_t i0 = v3k_icount();
         const uint32_t a = objc_new_object_(k);
@@ -796,6 +865,8 @@ static uint32_t objc_new_object_(Class *k)
         uint64_t p = (uint64_t)(uintptr_t)o;
         memcpy(G(a + 8), &p, 8);
         rt_st32(G(a + 16), obj_tag(a, o));
+        if (__builtin_expect(g_verify_pool, 0))
+            pool_verify(k, o, a);
         return a;
     }
     uint32_t a = gcalloc(1, size);
@@ -1118,6 +1189,24 @@ void objc_frame_end(void)
 
 /* MINA_NO_DEALLOC_GUARD=1: the registers as -dealloc leaves them (the bug's own test) */
 int g_no_dealloc_guard = -1;
+/* objc_send(c, a, "dealloc", 0) with the selector looked up once (the table only grows: a
+ * selector's address never changes). MINA_LK_AB bit 0x1000: objc_send, as before */
+static void send_dealloc(Ctx *c, uint64_t a)
+{
+    if (__builtin_expect((g_lk_old & 0x1000) != 0, 0)) {
+        objc_send(c, a, "dealloc", 0);
+        return;
+    }
+    static uint32_t sel;
+    if (!sel)
+        sel = objc_sel("dealloc");
+    c->x[0] = a;
+    c->x[1] = sel;
+    const uint64_t sp = c->sp;
+    c->sp = (sp - 256) & ~15ull;
+    imp_objc_msgSend(c);
+    c->sp = sp;
+}
 static void destroy(Ctx *c, uint64_t a)
 {
     /* -dealloc may be a guest method (which ends in [super dealloc]); it runs on this thread's
@@ -1129,13 +1218,25 @@ static void destroy(Ctx *c, uint64_t a)
         if (g_no_dealloc_guard < 0)
             g_no_dealloc_guard = getenv("MINA_NO_DEALLOC_GUARD") != NULL;
         if (g_no_dealloc_guard) {
-            objc_send(c, a, "dealloc", 0);
+            send_dealloc(c, a);
             return;
         }
     }
+    if (__builtin_expect(ns_ic, 0)) {
+        Obj *o = objc_obj(a);
+        Class *k = o ? o->cls : NULL;
+        const uint64_t i0 = v3k_icount();
+        uint64_t x[31];
+        memcpy(x, c->x, sizeof x);
+        send_dealloc(c, a);
+        memcpy(c->x, x, sizeof x);
+        if (k)
+            ns_cost(k, 1, v3k_icount() - i0);
+        return;
+    }
     uint64_t x[31];
     memcpy(x, c->x, sizeof x);
-    objc_send(c, a, "dealloc", 0);
+    send_dealloc(c, a);
     memcpy(c->x, x, sizeof x);
 }
 
@@ -1222,15 +1323,21 @@ static void m_dealloc_(Ctx *c)
         freed_log[i].addr = (uint32_t)a;
         freed_log[i].frame = frame_no;
         freed_log[i].cls = o->cls->name;
-        for (uint32_t k = 0; k < 12; k++)           /* the newest first */
-            freed_log[i].rel[k] = k < o->nrel ? o->rel[(o->nrel - 1 - k) % 12] : 0;
+        if (o->nrel || (g_lk_old & 0x1000))      /* (none kept, without MINA_REFHIST: all zero) */
+            for (uint32_t k = 0; k < 12; k++)       /* the newest first */
+                freed_log[i].rel[k] = k < o->nrel ? o->rel[(o->nrel - 1 - k) % 12] : 0;
+        else
+            memset(freed_log[i].rel, 0, sizeof freed_log[i].rel);
     }
     if (o->traced)
         objc_trace_ref(o, "dealloc");
     live_stats(o->cls, -1);
+    const uint64_t hi0 = ns_ic ? v3k_icount() : 0;
     for (Class *k = o->cls; k; k = k->super)
         if (!k->guest && k->dealloc && o->host)
             k->dealloc(o->host);
+    if (__builtin_expect(ns_ic, 0))
+        ns_cost(o->cls, 2, v3k_icount() - hi0);
     const int tagged = rt_ld32(G(a + 16)) == obj_tag((uint32_t)a, o);
     if (tagged)
         rt_st32(G(a + 16), 0);                  /* untagged before the memory is reused */
@@ -1240,6 +1347,8 @@ static void m_dealloc_(Ctx *c)
     int poolable = 0;
     for (Class *k = o->cls; k && !poolable && !no_pool; k = k->super)
         poolable = k->poolable;
+    if (poolable == 2 && (g_lk_old & 0x2000))      /* (MINA_LK_AB bit 0x2000: these freed, as before) */
+        poolable = 0;
     const int ts = tagged && poolable && !o->cls->guest && !(g_lk_old & 16) ? rt_tslot() : -1;
     if (ts >= 0 && o->cls->tpooled[ts] < TPOOL_MAX) {
         o->refs = POOL_DEAD;
