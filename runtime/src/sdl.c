@@ -394,7 +394,8 @@ static uint64_t filter_fn, filter_ud;
 static uint32_t guest_event(const SDL_Event *e)
 {
 #if defined(__vita__)
-#define scratch (host_tls()->scratch)
+    HostTls *const h = host_tls();          /* (once: each host_tls is a pthread_getspecific off the slots) */
+#define scratch (h->scratch)
 #else
     static __thread uint32_t scratch;
 #endif
