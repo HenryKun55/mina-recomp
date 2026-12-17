@@ -36,10 +36,39 @@ static uint32_t ring_pos;
 /* vitaGL's glBufferSubData on a buffer drawn from in the last frames makes a
  * new one and copies all of it (8 MiB for each upload): the ring's memory is
  * written in place instead (glMapBuffer hands its pointer), and the ring
- * starts over from 0 - it only gets a new store (orphaned) when it went round
- * in fewer frames than the GPU can be behind. */
+ * starts over from 0 when it is full.
+ *
+ * The rule (ring_upload's and the batches' alike): bytes written while
+ * g_rdbg.presents was f are read by draws submitted by the end of frame f, and
+ * the GPU is done with them once 4 more frames are presented (presents >= f + 4,
+ * the rule this ring always had). No byte of the ring is written again before
+ * that; when it would be, the ring gets a new store instead (orphaned: vitaGL
+ * keeps the old one until the GPU is done with it) and starts from 0 there.
+ *
+ * Proof. ring_note keeps, at the first reserve after each present, where the
+ * ring stood: lap (times it went round in this store) and pos. Bytes are only
+ * written right after the reserve that gave them out (ring_upload's memcpy), or
+ * into an open batch's space (from ringb_start: its record says the ring stood
+ * at ringb_start while the batch is open, so its bytes count as written after
+ * that record until it is drawn; it is drawn at its flush, before the ring
+ * moves past its space or goes round: ring_reserve flushes it first). So a
+ * record (f, lap, pos) means: every byte of laps < lap, and of lap below pos,
+ * was written and its draw submitted before present f, while presents <= f - 1.
+ * A reserve of [a, b) in lap L >= 1 overwrites bytes of lap L - 1 (older laps'
+ * bytes there were overwritten by lap L - 1 or are older still). ring_safe takes
+ * the newest record with f + 4 <= presents: if it is of a lap >= L, or of lap
+ * L - 1 at pos >= b, every byte of [a, b) from before was written while
+ * presents <= f - 1 <= presents - 5, done by the GPU; otherwise (or no such
+ * record) the ring is orphaned. Lap 0 of a store overwrites nothing. A batch's
+ * 64 KiB is reserved through ring_reserve (checked as any reserve), its growth
+ * past that checked the same way (batch_append: not joined if not safe), and
+ * the part it did not use given back only when nothing was reserved after it:
+ * those bytes were not written, and the next reserve of them is checked again. */
 static uint8_t *ring_ptr;
-static uint32_t ring_wrap_frame;
+static uint32_t ring_lap, ring_orphans;
+static struct { uint32_t f, lap, pos; } rh[8];  /* newest first */
+static int rh_n;
+static uint32_t rh_last = ~0u;
 static void ring_map(void)
 {
     glBindBuffer(GL_ARRAY_BUFFER, ring);
@@ -49,11 +78,36 @@ static void ring_map(void)
         rt_fatal("metal: the vertex ring cannot be mapped");
 }
 /* a batch's vertices written in the ring (batch_begin; MINA_NO_RINGB: in memory, copied by vitaGL
- * at its draw): while it is open the ring holds [its start, ringb_end) for it (ring_pos past it),
- * and the ring does not go round (the batch is drawn first) */
+ * at its draw): while it is open the ring holds [ringb_start, ringb_end) for it (ring_pos past it),
+ * and the ring does not go round nor get a new store (the batch is drawn first) */
 static int ringb_open;
-static uint32_t ringb_end;
+static uint32_t ringb_start, ringb_end;
 static void batch_flush(void);
+static void ring_note(void)
+{
+    const uint32_t f = g_rdbg.presents;
+    if (f == rh_last)
+        return;
+    rh_last = f;
+    memmove(rh + 1, rh, sizeof rh - sizeof rh[0]);
+    rh[0].f = f;
+    rh[0].lap = ring_lap;
+    rh[0].pos = ringb_open ? ringb_start : ring_pos;
+    if (rh_n < 8)
+        rh_n++;
+}
+/* [a, b) of lap L may be written: the bytes there are done with by the GPU */
+static int ring_safe(uint32_t a, uint32_t b, uint32_t L)
+{
+    (void)a;
+    if (L == 0)
+        return 1;
+    const uint32_t f = g_rdbg.presents;
+    for (int i = 0; i < rh_n; i++)
+        if (rh[i].f + 4 <= f)
+            return rh[i].lap >= L || (rh[i].lap == L - 1 && rh[i].pos >= b);
+    return 0;
+}
 static uint32_t ring_reserve(uint32_t size)
 {
     if (!ring) {
@@ -62,22 +116,28 @@ static uint32_t ring_reserve(uint32_t size)
         glBufferData(GL_ARRAY_BUFFER, RING_SIZE, NULL, GL_STREAM_DRAW);
         ring_map();
     }
-    uint32_t pos = (ring_pos + 255u) & ~255u;
-    if (pos + size > RING_SIZE && ringb_open) {
-        batch_flush();
-        pos = (ring_pos + 255u) & ~255u;
+    if (size > RING_SIZE)
+        rt_fatal("metal: %u bytes for the vertex ring", size);
+    ring_note();
+    uint32_t pos = (ring_pos + 255u) & ~255u, lap = ring_lap;
+    if (pos + size > RING_SIZE)
+        pos = 0, lap++;
+    if (ringb_open && (lap != ring_lap || !ring_safe(pos, pos + size, lap))) {
+        batch_flush();                     /* (drawn before the ring goes round or anew) */
+        pos = (ring_pos + 255u) & ~255u, lap = ring_lap;
+        if (pos + size > RING_SIZE)
+            pos = 0, lap++;
     }
-    if (pos + size > RING_SIZE) {
-        if (size > RING_SIZE)
-            rt_fatal("metal: %u bytes for the vertex ring", size);
-        if (g_rdbg.presents - ring_wrap_frame < 4) {
-            glBindBuffer(GL_ARRAY_BUFFER, ring);
-            glBufferData(GL_ARRAY_BUFFER, RING_SIZE, NULL, GL_STREAM_DRAW);   /* orphan */
-            ring_map();
-        }
-        ring_wrap_frame = g_rdbg.presents;
-        pos = 0;
+    if (!ring_safe(pos, pos + size, lap)) {
+        glBindBuffer(GL_ARRAY_BUFFER, ring);
+        glBufferData(GL_ARRAY_BUFFER, RING_SIZE, NULL, GL_STREAM_DRAW);   /* orphan */
+        ring_map();
+        ring_orphans++;
+        rh_n = 0;
+        rh_last = ~0u;
+        pos = 0, lap = 0;
     }
+    ring_lap = lap;
     ring_pos = pos + size;
     return pos;
 }
@@ -2182,7 +2242,8 @@ static void ringb_check(void)
         rt_log("[verify] ringb: batch %u at %u (%u bytes, held to %u, the ring at %u, open %d) differs\n", checked,
                B.rpos, used, ringb_end, ring_pos, ringb_open);
     if ((checked & 0x3fff) == 0)
-        rt_log("[verify] ringb: %u batches checked, %u differ\n", checked, bad);
+        rt_log("[verify] ringb: %u batches checked, %u differ (the ring at lap %u, %u new stores)\n", checked, bad,
+               ring_lap, ring_orphans);
 }
 #else
 static void ringb_close(void) {}
@@ -2648,7 +2709,7 @@ static inline __attribute__((always_inline)) int batch_append_v(REnc *e, const u
 #if defined(__vita__)
         if (B.ring) {
             /* more of the ring when nothing was put after the batch's and it does not go round */
-            if (ring_pos != ringb_end || B.rpos + cap > RING_SIZE)
+            if (ring_pos != ringb_end || B.rpos + cap > RING_SIZE || !ring_safe(ringb_end, B.rpos + cap, ring_lap))
                 return 0;
             ring_pos = ringb_end = B.rpos + cap;
             B.cap = cap;
@@ -2950,6 +3011,7 @@ static int batch_begin(Ctx *c, REnc *e, MPipeline *p, const uint8_t *idx, uint32
         B.cap = 65536;
         B.rpos = ring_reserve(B.cap);
         B.v = ring_ptr + B.rpos;
+        ringb_start = B.rpos;
         ringb_end = B.rpos + B.cap;
         ringb_open = 1;
     } else
