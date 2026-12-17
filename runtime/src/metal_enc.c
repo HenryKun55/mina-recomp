@@ -186,6 +186,8 @@ typedef struct REnc {
     uint64_t resolve_obj[MAX_COLOR];
     uint32_t tw, th;
     uint64_t pipeline;
+    struct MPipeline *pipe_p;            /* metal_pipeline_of(pipeline), found when it was set (the
+                                          * encoder holds a reference: it lives as long) */
     Binding vb[MAX_VBUF], fb[MAX_VBUF];
     uint64_t vtex[16], ftex[16], vsamp[16], fsamp[16];
     uint64_t ds;
@@ -1196,6 +1198,25 @@ static void re_setPipeline(Ctx *c)
 {
     REnc *e = objc_host(SELF);
     set_obj(e, &e->pipeline, MARG(0));
+    e->pipe_p = e->pipeline ? metal_pipeline_of(e->pipeline, NULL) : NULL;
+}
+/* The bound pipeline's host state: kept by setRenderPipelineState: (MINA_LK_AB bit 0x400: looked up
+ * at each draw, as before; MINA_VERIFY_PIPE=1: both, compared) */
+extern int g_lk_old;
+static int g_verify_pipe;
+static inline MPipeline *enc_pipeline(REnc *e)
+{
+    if (__builtin_expect((g_lk_old & 0x400) != 0, 0))
+        return metal_pipeline_of(e->pipeline, NULL);
+    if (__builtin_expect(g_verify_pipe, 0)) {
+        static uint32_t n, bad;
+        if (metal_pipeline_of(e->pipeline, NULL) != e->pipe_p && bad++ < 10)
+            rt_log("[verify] pipeline: %#llx kept %p, looked up %p\n", (unsigned long long)e->pipeline,
+                   (void *)e->pipe_p, (void *)metal_pipeline_of(e->pipeline, NULL));
+        if ((++n & 0xffff) == 0)
+            rt_log("[verify] pipeline: %u draws checked, %u differ\n", n, bad);
+    }
+    return e->pipe_p;
 }
 static void re_setDepthStencil(Ctx *c)
 {
@@ -1965,7 +1986,7 @@ static MPipeline *draw_setup_p(REnc *e, MPipeline *force)
     if (!e->pipeline)
         return NULL;
     const char *is = NULL;
-    MPipeline *p = force ? force : metal_pipeline_of(e->pipeline, &is);
+    MPipeline *p = force ? force : enc_pipeline(e);
     if (!p) {                            /* not a live pipeline: what it is or was, and the draw is not made */
         (void)is;
         bound_wrong(e->pipeline, "MTLRenderPipelineState_GL", "pipeline");
@@ -2939,6 +2960,7 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
         }
         g_ub_ab = getenv("MINA_UB_AB") != NULL;
         g_verify_ub = getenv("MINA_VERIFY_UB") != NULL;
+        g_verify_pipe = getenv("MINA_VERIFY_PIPE") != NULL;
         metal_dc_ne_init();
     }
     if (!batch_on || g_framelog || !e->pipeline
@@ -2952,7 +2974,7 @@ static int batch_draw(Ctx *c, REnc *e, uint32_t instances)
     const uint32_t prim = (uint32_t)MARG(0), count = (uint32_t)MARG(1), type = (uint32_t)MARG(2);
     const uint32_t off = (uint32_t)MARG(4);
     MBuffer *ib = MARG(3) ? objc_host(MARG(3)) : NULL;
-    MPipeline *p = metal_pipeline_of(e->pipeline, NULL);
+    MPipeline *p = enc_pipeline(e);
     if (!p) {                            /* (draw_setup says what it is) */
         batch_flush();
         return 0;
