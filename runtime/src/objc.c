@@ -684,6 +684,27 @@ static Class *host_ancestor(Class *k)
 static Class *ns_ks[128];
 static uint32_t ns_n[128], ns_nk;
 static int32_t ns_live[128];
+/* and, in Vita3K-icount.app, the guest instructions of objc_new_object and of a dealloc (all of
+ * it: the guest's -dealloc too), by class */
+static int ns_on = -1, ns_ic;
+static uint64_t ns_newi[128], ns_deli[128], ns_hosti[128];
+static uint32_t ns_newn[128], ns_deln[128];
+static void ns_cost(Class *k, int dealloc, uint64_t i)
+{
+    for (uint32_t j = 0; j < ns_nk; j++)
+        if (ns_ks[j] == k) {
+            if (dealloc == 2)
+                __atomic_add_fetch(&ns_hosti[j], i, __ATOMIC_RELAXED);
+            else if (dealloc) {
+                __atomic_add_fetch(&ns_deli[j], i, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&ns_deln[j], 1, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&ns_newi[j], i, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&ns_newn[j], 1, __ATOMIC_RELAXED);
+            }
+            return;
+        }
+}
 static void live_stats(Class *k, int d)
 {
     for (uint32_t i = 0; i < ns_nk; i++)
@@ -694,13 +715,14 @@ static void live_stats(Class *k, int d)
 }
 static void new_stats(Class *k)
 {
-    static int on = -1;
     Class **ks = ns_ks;
     uint32_t *n = ns_n;
     static time_t t0;
-    if (on < 0)
-        on = getenv("MINA_NEWSTATS") != NULL;
-    if (!on)
+    if (ns_on < 0) {
+        ns_on = getenv("MINA_NEWSTATS") != NULL;
+        ns_ic = ns_on && v3k_icount_on();
+    }
+    if (!ns_on)
         return;
     uint32_t i = 0;
     while (i < ns_nk && ks[i] != k)
@@ -718,9 +740,17 @@ static void new_stats(Class *k)
     if (t - t0 >= 4) {
         for (uint32_t j = 0; j < nk; j++)
             if (n[j])
-                rt_log("[new] %s: %u per s (host %u bytes), %d alive\n", ks[j]->name, n[j] / (uint32_t)(t - t0),
-                       ks[j]->host_size, ns_live[j]);
+                rt_log("[new] %s: %u per s (host %u bytes), %d alive; instructions: new %.0f, dealloc %.0f (its host "
+                       "state's %.0f) (%u)\n",
+                       ks[j]->name, n[j] / (uint32_t)(t - t0), ks[j]->host_size, ns_live[j],
+                       ns_newn[j] ? (double)ns_newi[j] / ns_newn[j] : 0.0, ns_deln[j] ? (double)ns_deli[j] / ns_deln[j] : 0.0,
+                       ns_deln[j] ? (double)ns_hosti[j] / ns_deln[j] : 0.0, ns_deln[j]);
         memset(ns_n, 0, sizeof ns_n);
+        memset(ns_newi, 0, sizeof ns_newi);
+        memset(ns_newn, 0, sizeof ns_newn);
+        memset(ns_deli, 0, sizeof ns_deli);
+        memset(ns_hosti, 0, sizeof ns_hosti);
+        memset(ns_deln, 0, sizeof ns_deln);
         t0 = t;
     }
 }
@@ -743,6 +773,12 @@ static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t objc_new_object_(Class *k);
 uint32_t objc_new_object(Class *k)
 {
+    if (__builtin_expect(ns_ic, 0)) {
+        const uint64_t i0 = v3k_icount();
+        const uint32_t a = objc_new_object_(k);
+        ns_cost(k, 0, v3k_icount() - i0);
+        return a;
+    }
     if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
         const uint64_t i0 = v3k_icount();
         const uint32_t a = objc_new_object_(k);
@@ -1133,6 +1169,18 @@ static void destroy(Ctx *c, uint64_t a)
             return;
         }
     }
+    if (__builtin_expect(ns_ic, 0)) {
+        Obj *o = objc_obj(a);
+        Class *k = o ? o->cls : NULL;
+        const uint64_t i0 = v3k_icount();
+        uint64_t x[31];
+        memcpy(x, c->x, sizeof x);
+        objc_send(c, a, "dealloc", 0);
+        memcpy(c->x, x, sizeof x);
+        if (k)
+            ns_cost(k, 1, v3k_icount() - i0);
+        return;
+    }
     uint64_t x[31];
     memcpy(x, c->x, sizeof x);
     objc_send(c, a, "dealloc", 0);
@@ -1228,9 +1276,12 @@ static void m_dealloc_(Ctx *c)
     if (o->traced)
         objc_trace_ref(o, "dealloc");
     live_stats(o->cls, -1);
+    const uint64_t hi0 = ns_ic ? v3k_icount() : 0;
     for (Class *k = o->cls; k; k = k->super)
         if (!k->guest && k->dealloc && o->host)
             k->dealloc(o->host);
+    if (__builtin_expect(ns_ic, 0))
+        ns_cost(o->cls, 2, v3k_icount() - hi0);
     const int tagged = rt_ld32(G(a + 16)) == obj_tag((uint32_t)a, o);
     if (tagged)
         rt_st32(G(a + 16), 0);                  /* untagged before the memory is reused */
