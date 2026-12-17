@@ -1,0 +1,37 @@
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -494,6 +494,7 @@
+ // Internal shaders and array
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
++extern uint32_t mina_ubo_draws;
+ 
+ // Mina: glDrawElements' vertex program memo (runtime/src/gxd.c has its runtime: mina_vpm_on, set at
+ // each present: MINA_NO_VPM, MINA_VPM_AB; MINA_VERIFY_VPM). What the draw picks is a function of: the
+@@ -1795,7 +1796,25 @@
+ 
+ 	VGL_MARK(6)
+ 	// Uploading both fragment and vertex uniforms data
+-	upload_uniforms();
++	if (p->vert_uniforms && dirty_shader_vert_unifs) {
++		void *buffer = vglReserveVertexUniformBuffer(p->vshader->unif_buf_size);
++	VGL_MARK(15)
++		vgl_dbg_copies[2]++; vgl_dbg_bytes[2] += p->vshader->unif_buf_size;
++		vgl_fast_memcpy(buffer, p->unif_vbuffer, p->vshader->unif_buf_size);
++		dirty_shader_vert_unifs = GL_FALSE;
++	VGL_MARK(16)
++	}
++	if (p->frag_uniforms && dirty_shader_frag_unifs) {
++		void *buffer = vglReserveFragmentUniformBuffer(p->fshader->unif_buf_size);
++	VGL_MARK(17)
++		vgl_dbg_copies[3]++; vgl_dbg_bytes[3] += p->fshader->unif_buf_size;
++		vgl_fast_memcpy(buffer, p->unif_fbuffer, p->fshader->unif_buf_size);
++		dirty_shader_frag_unifs = GL_FALSE;
++	}
++	if (p->vert_ubos || p->frag_ubos) {
++		mina_ubo_draws++;
++		upload_uniforms();
++	}
+ 
+ 	VGL_MARK(7)
+ 	// Uploading vertex streams

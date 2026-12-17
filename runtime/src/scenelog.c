@@ -91,7 +91,8 @@ static inline int vglc_on(void)
  * Within the vertex program's: 13 the packed stream's decision, 14 vglCreateVertexProgram, 6 its
  * sceGxmSetVertexProgram (through gxd) */
 int mina_vgl_marks;
-static uint64_t mk_ic[2][15], mk_c[2][15], mk_n[2], mk_last;
+static uint64_t mk_ic[2][18], mk_c[2][18], mk_n[2], mk_last;
+uint32_t mina_ubo_draws;
 void mina_vgl_mark(int k)
 {
     const uint64_t t = v3k_icount();
@@ -127,6 +128,15 @@ void scenelog_frame(int frame)
             rt_log("[vgl] turn %d, the first stage: fragment program %.0f a draw; %.2f fragment textures a draw, each %.0f "
                    "before its sceGxmSetFragmentTexture and %.0f in it; the rest %.0f a draw\n", t, mk_ic[t][10] / n,
                    mk_c[t][12] / n, mk_ic[t][11] / u, mk_ic[t][12] / u, mk_ic[t][1] / n);
+            {
+                extern uint32_t vgl_dbg_copies[4], vgl_dbg_bytes[4];
+                const double v = mk_c[t][15] ? (double)mk_c[t][15] : 1, f = mk_c[t][17] ? (double)mk_c[t][17] : 1;
+                rt_log("[vgl] turn %d, uniforms: %.2f vertex buffers a draw, reserve %.0f, copy %.0f (%.0f bytes); %.2f fragment, "
+                       "reserve %.0f; the fragment copy and the rest %.0f a draw (%.0f bytes); %u draws with uniform blocks\n", t,
+                       mk_c[t][15] / n, mk_ic[t][15] / v, mk_ic[t][16] / v,
+                       vgl_dbg_copies[2] ? (double)vgl_dbg_bytes[2] / vgl_dbg_copies[2] : 0, mk_c[t][17] / n, mk_ic[t][17] / f,
+                       mk_ic[t][7] / n, vgl_dbg_copies[3] ? (double)vgl_dbg_bytes[3] / vgl_dbg_copies[3] : 0, mina_ubo_draws);
+            }
             rt_log("[vgl] turn %d, the vertex program stage: the packed stream's decision %.0f, vglCreateVertexProgram %.0f, "
                    "sceGxmSetVertexProgram %.0f a draw\n", t, mk_ic[t][13] / n, mk_ic[t][14] / n, mk_ic[t][6] / n);
         }

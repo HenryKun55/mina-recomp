@@ -57,6 +57,13 @@ static int fast_verify;                         /* MINA_VERIFY_FAST */
 int mina_vpm_on, mina_vpm_verify;
 uint32_t g_gxd_vpm_gen;
 static int vpm_mode = -1, vpm_ab;
+/* vitaGL's packed attributes in a buffer: the stream at the first one's bytes, the others' offsets
+ * from them (runtime/vitagl/vbo-offset.patch; MINA_NO_VBOREL: absolute, vitaGL's way; MINA_VERIFY_VBO:
+ * each attribute's address checked). The batches' vertices written in the vertex ring (metal_enc.c;
+ * MINA_NO_RINGB: in memory, copied by vitaGL; MINA_RINGB_AB: by turns; MINA_VERIFY_RINGB) */
+int mina_vbo_rel = 1, mina_vbo_verify, mina_ringb_on = 1, mina_ringb_verify;
+static int ringb_mode = -1, ringb_ab;
+static uint64_t vbo_checked, vbo_bad;
 static uint64_t vpm_checked, vpm_bad;
 static uint64_t fv_left, fv_bad;
 int g_gxd_count;                                /* MINA_VGLCOUNT on (scenelog.c): gxd counts the streams */
@@ -121,11 +128,26 @@ void gxd_turn_tag(void)
                mina_vpm_verify ? "; checked (MINA_VERIFY_VPM)" : "");
     }
     mina_vpm_on = vpm_mode && (!vpm_ab || turn_bit);
-    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab && !vpm_ab) || g_gxd_frame % gxd_turn)
+    if (ringb_mode < 0) {
+        const char *e = getenv("MINA_NO_RINGB"), *ab = getenv("MINA_RINGB_AB"), *r = getenv("MINA_NO_VBOREL");
+        ringb_ab = ab && *ab && *ab != '0';
+        ringb_mode = e && *e && *e != '0' ? 0 : 1;
+        mina_vbo_rel = !(r && *r && *r != '0');
+        mina_vbo_verify = getenv("MINA_VERIFY_VBO") != NULL;
+        mina_ringb_verify = getenv("MINA_VERIFY_RINGB") != NULL;
+        rt_log("[ringb] the batches' vertices %s; packed attributes in a buffer %s%s%s\n",
+               !ringb_mode ? "in memory (MINA_NO_RINGB)" : ringb_ab ? "in the ring by turns (MINA_RINGB_AB)" : "in the vertex ring",
+               mina_vbo_rel ? "from the first one's bytes" : "at absolute offsets (MINA_NO_VBOREL)",
+               mina_vbo_verify ? "; addresses checked (MINA_VERIFY_VBO)" : "",
+               mina_ringb_verify ? "; the ring checked (MINA_VERIFY_RINGB)" : "");
+    }
+    mina_ringb_on = ringb_mode && (!ringb_ab || turn_bit);
+    if (!tag || (gxd_mode != 2 && !g_pack_ab && !fast_ab && !vpm_ab && !ringb_ab) || g_gxd_frame % gxd_turn)
         return;
     char b[48];
     int n = snprintf(b, sizeof b, "%u %s\n", (unsigned)(g_gxd_frame / gxd_turn),
-                     vpm_ab ? (mina_vpm_on ? "leftout" : "made")
+                     ringb_ab ? (mina_ringb_on ? "ring" : "memory")
+                     : vpm_ab ? (mina_vpm_on ? "leftout" : "made")
                      : fast_ab ? (turn_bit ? "leftout" : "made")
                      : g_pack_ab ? (mina_pack_mode() ? "packed" : "made") : on() ? "leftout" : "made");
     SceUID fd = sceIoOpen("ux0:data/mina/gxd_turn.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
@@ -537,6 +559,19 @@ void mina_vpm_check(const SceGxmVertexProgram *memo, int memo_one, const SceGxmV
     if ((vpm_checked & 65535) == 0)
         rt_log("[verify] vpm: %llu draws checked, %llu differ\n", (unsigned long long)vpm_checked,
                (unsigned long long)vpm_bad);
+}
+
+/* MINA_VERIFY_VBO: the address a packed attribute in a buffer reads its first vertex from (the
+ * stream's and its offset, as set) against the buffer's and the attribute's offset in it (GL's) */
+void mina_vbo_check(uint32_t want, uint32_t got)
+{
+    vbo_checked++;
+    if (want != got && vbo_bad++ < 8)
+        rt_log("[verify] vbo: attribute %llu reads at %08x, its bytes are at %08x\n", (unsigned long long)vbo_checked,
+               (unsigned)got, (unsigned)want);
+    if ((vbo_checked & 65535) == 0)
+        rt_log("[verify] vbo: %llu attributes checked, %llu differ\n", (unsigned long long)vbo_checked,
+               (unsigned long long)vbo_bad);
 }
 
 /* the fixed-function setters */

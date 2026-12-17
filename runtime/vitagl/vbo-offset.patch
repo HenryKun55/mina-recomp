@@ -1,0 +1,49 @@
+--- a/source/custom_shaders.c	2026-12-16 23:30:04
++++ b/source/custom_shaders.c	2026-12-16 23:39:11
+@@ -506,6 +506,8 @@
+ // patcher succeeded.
+ extern int mina_vpm_on, mina_vpm_verify;
+ extern uint32_t g_gxd_vpm_gen;
++extern int mina_vbo_rel, mina_vbo_verify;
++extern void mina_vbo_check(uint32_t want, uint32_t got);
+ extern void mina_vpm_check(const SceGxmVertexProgram *memo, int memo_one, const SceGxmVertexProgram *made, int made_one);
+ typedef struct {
+ 	program *p;
+@@ -1699,13 +1701,35 @@
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr;
++			// Mina: the stream at the first attribute's bytes and the others' offsets from them (as
++			// from memory): an attribute's offset is 16 bits, a buffer's offsets go past 64 KiB (the
++			// runtime's vertex ring). Absolute (vitaGL's way) with MINA_NO_VBOREL, or an attribute
++			// before the first one. MINA_VERIFY_VBO: each attribute's address checked
++			const uint32_t off0 = cur_vao->vertex_attrib_offsets[p->attr_map[0]];
++			int rel = mina_vbo_rel;
++			for (int i = 0; i < p->attr_num && rel; i++) {
++				uint8_t attr_idx = p->attr_map[i];
++				if ((cur_vao->vertex_attrib_state & (1 << attr_idx)) && cur_vao->vertex_attrib_offsets[attr_idx] < off0)
++					rel = 0;
++			}
++			ptrs[0] = rel ? (void *)((uint8_t *)target_vbo->ptr + off0) : (void *)target_vbo->ptr;
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+ 				attributes[i].regIndex = p->attr[attr_idx].regIndex;
+-				handle_packed_vbo_attrib();
++				if (rel && (cur_vao->vertex_attrib_state & (1 << attr_idx)))
++					attributes[i].offset = cur_vao->vertex_attrib_offsets[attr_idx] - off0;
++				else
++					handle_packed_vbo_attrib();
+ 			}
++			if (mina_vbo_verify) {
++				for (int i = 0; i < p->attr_num; i++) {
++					uint8_t attr_idx = p->attr_map[i];
++					if (cur_vao->vertex_attrib_state & (1 << attr_idx))
++						mina_vbo_check((uint32_t)((uint8_t *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[attr_idx]),
++							(uint32_t)((uint8_t *)ptrs[0] + attributes[i].offset));
++				}
++			}
+ 		} else {
+ #ifdef SAFER_DRAW_SPEEDHACK
+ 			if (top_idx * streams[0].stride > SAFE_DRAW_SIZE_THRESHOLD) {
