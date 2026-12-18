@@ -9552,7 +9552,7 @@ static inline float gt_sel(float a, float b, float t, float f) { return a > b ? 
 /* aligned float loads (vldr) for the spawn tests: the records' floats are 4-byte aligned */
 static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
 
-/* ---- PhysicsManager::Overlap's grid (MINA_OV_GRID=1) ---------------------------------------------
+/* ---- PhysicsManager::Overlap's grid (default; MINA_NO_OV_GRID=1: the scan) --------------------------------------
  * Overlap scans every live slot of the manager's pools (~1080 in the climb, a 64-byte line each) and
  * ~3 pass its y test. The grid keeps each live slot in the cells of a y axis its y interval covers
  * (Overlap's own expressions: t = [O+0x14] + [O+0xc], lo = t - [O+4], hi = [O+4] + t; the cells of
@@ -9566,8 +9566,10 @@ static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_as
  * word at each query (a slot that came or went: put again); the slots' y fields written only by the
  * functions runtime/hooks.txt marks "storewatch" (MINA_SLOTWATCH's census), whose stores mark their
  * slot (ovg_note), put again at the next query. A listener called back from the scan may change
- * anything: after the first, the rest of the scan is the scan's own loop, from the next slot (the
- * word it was in with its bits as read before, as the scan holds them).
+ * anything: after it, the rest of that word is the scan's own loop (its bits as read before, as the
+ * scan holds them), then, when the pools are still the grid's, the grid again (synced) from the next
+ * word; else the scan's loop to the end. A note marks a slot only when the store reaches its y fields
+ * (+0x4, +0xc, +0x14); a slot put again with the same cells keeps its entries.
  * MINA_VERIFY_PHYS with the grid on compares the whole call with the game's; MINA_VERIFY_OV_GRID=1
  * also checks at each query every live slot's cells against its fields now (a write not noted:
  * "stale"), =2 also puts, in every 4th query, a NaN or an infinity in a live slot's y field or the
@@ -10587,15 +10589,18 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         rt_log("[phys] Overlap's scan: %s\n", ov_pld ? "slots prefetched (MINA_OV_PLD)" : "no prefetch");
     }
     if (__builtin_expect(ovg_on < 0, 0)) {
-        const char *e = getenv("MINA_OV_GRID");
-        ovg_on = e && atoi(e) > 0;
+        const char *e = getenv("MINA_NO_OV_GRID");
+        ovg_on = !(e && atoi(e) > 0);
+        e = getenv("MINA_OV_GRID");
+        if (e && atoi(e) <= 0)
+            ovg_on = 0;     /* (MINA_OV_GRID=0 too) */
         e = getenv("MINA_VERIFY_OV_GRID");
         ovg_vf = e ? (atoi(e) >= 2 && atoi(e) <= 3 ? atoi(e) : 1) : 0;
         e = getenv("MINA_OV_GRID_AB");
         ovg_ab = e && atoi(e) > 0 && v3k_icount_on();
         if (ovg_ab)
             ovg_on = 1;
-        rt_log("[phys] Overlap's grid: %s%s%s\n", ovg_on ? "on (MINA_OV_GRID)" : "off",
+        rt_log("[phys] Overlap's grid: %s%s%s\n", ovg_on ? "on (MINA_NO_OV_GRID=1: the scan)" : "off (MINA_NO_OV_GRID)",
                ovg_on && ovg_vf ? (ovg_vf == 3 ? ", checked with NaN and infinities put in and the scan going on after each slot found (MINA_VERIFY_OV_GRID=3)"
                                    : ovg_vf == 2 ? ", checked with NaN and infinities put in (MINA_VERIFY_OV_GRID=2)" : ", checked (MINA_VERIFY_OV_GRID)") : "",
                ovg_ab ? ", by turns with the scan (MINA_OV_GRID_AB)" : "");
