@@ -121,6 +121,24 @@ static uint32_t pu_cn[PU_NSITE];
 #define PU_MARK(k) do { if (pu_slow && !pu_tmark[k]) pu_tmark[k] = pu_now_us(); } while (0)
 #define PU_CNT(k) do { if (pu_slow) pu_cnt[k]++; } while (0)
 
+#ifdef MINA_MEMTRACE
+/* (a memory trace: in phase 3's loop each live slot's work a segment of its own, site 0xf0b000 and
+ * the component, its ApplyMoveXY / ApplyMoveZ calls nested in it, 0xf0b001 / 0xf0b002: which
+ * components' work shares words; memtrace.py TRACE pslot) */
+void mt_enter(uint32_t site, int kind, uint64_t obj, uint64_t sp);
+void mt_leave(int kind);
+static int pmt_open;
+#define PMT_SLOT(o) do { if (pmt_open) mt_leave(0); mt_enter(0xf0b000u, 0, (o), sp); pmt_open = 1; } while (0)
+#define PMT_SLOT_END() do { if (pmt_open) { mt_leave(0); pmt_open = 0; } } while (0)
+#define PMT_IN(k, o) mt_enter(0xf0b000u + (k), 0, (o), sp)
+#define PMT_OUT() mt_leave(0)
+#else
+#define PMT_SLOT(o) ((void)0)
+#define PMT_SLOT_END() ((void)0)
+#define PMT_IN(k, o) ((void)0)
+#define PMT_OUT() ((void)0)
+#endif
+
 static void phys_update(Ctx *c)
 {
     uint8_t *const gm = g_mem; (void)gm;
@@ -3715,6 +3733,7 @@ L_9735a0:
     ST32((x20 + 584), 0u);
     x24 = LD64((sp + 240));
 L_9735ec:
+    PMT_SLOT_END();
     x23 = (uint64_t)((x23 & 0x7fffffffffffffffull) << 1);
     x28 = x28 + 0x40ull;
     fa = (uint32_t)x28; fb = 0x1000u;
@@ -3733,6 +3752,7 @@ L_9735fc:
     PU_CNT(2);
     x8 = x24 + x28;
     x20 = LD64((x8 + 32));
+    PMT_SLOT(x20);
     x25 = x20 + 0x14cull;
     x8 = (uint32_t)(LD32((x8 + 56)));
     fa = ((uint32_t)x8 & (uint32_t)x22);
@@ -4094,7 +4114,7 @@ L_973aa8:
     x0 = x20;
     x30 = 0x1973ae4ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    { PU_S0; f_96cf90(c); PU_S1(28, 0); }
+    PMT_IN(1, x20); { PU_S0; f_96cf90(c); PU_S1(28, 0); } PMT_OUT();
     x1 = c->x[1]; v0 = c->v[0]; v1 = c->v[1]; v2 = c->v[2]; v3 = c->v[3];
     x8 = (uint32_t)(LD32((x20 + 452)));
     x9 = (uint32_t)(((uint32_t)x8 & (uint32_t)x21));
@@ -4178,7 +4198,7 @@ L_973bb8:
     x0 = x20;
     x30 = 0x1973bf0ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    { PU_S0; f_96cf90(c); PU_S1(30, 0); }
+    PMT_IN(1, x20); { PU_S0; f_96cf90(c); PU_S1(30, 0); } PMT_OUT();
     x1 = c->x[1]; v2 = c->v[2]; v3 = c->v[3];
     x8 = (uint32_t)(LD32((x20 + 452)));
     x9 = (uint32_t)((uint32_t)(((uint32_t)x19 >> 6) & 0x3ffffffu));
@@ -4250,7 +4270,7 @@ L_973cd8:
     x0 = x20;
     x30 = 0x1973ce8ull;
     c->x[0] = x0; c->x[1] = x1; c->x[2] = x2; c->x[3] = x3; c->x[4] = x4; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->v[4] = v4; c->v[5] = v5; c->v[6] = v6; c->v[7] = v7; c->sp = sp;
-    { PU_S0; f_96cf90(c); PU_S1(31, 0); }
+    PMT_IN(1, x20); { PU_S0; f_96cf90(c); PU_S1(31, 0); } PMT_OUT();
     v3 = c->v[3];
     x21 = LD64((x20 + 288));
     if (x21 == 0) goto L_973e00;
@@ -4343,13 +4363,13 @@ L_973df4:
     x0 = x20;
     x30 = 0x1973e00ull;
     c->x[0] = x0; c->x[8] = x8; c->v[0] = v0; c->v[1] = v1; c->v[2] = v2; c->v[3] = v3; c->sp = sp;
-    { PU_S0; f_96cf90(c); PU_S1(36, 0); }
+    PMT_IN(1, x20); { PU_S0; f_96cf90(c); PU_S1(36, 0); } PMT_OUT();
 L_973e00:
     v0 = vset_u32(LD32((sp + 968)));
     x0 = x20;
     x30 = 0x1973e0cull;
     c->x[0] = x0; c->v[0] = v0; c->sp = sp;
-    { PU_S0; f_96db3c(c); PU_S1(37, 0); }
+    PMT_IN(2, x20); { PU_S0; f_96db3c(c); PU_S1(37, 0); } PMT_OUT();
     x0 = c->x[0];
     v0 = vset_u32(LD32((x20 + 328)));
     if ((uint32_t)x0 != 0) goto L_973e24;
@@ -4476,6 +4496,7 @@ L_973f80:
     x8 = LD64((x8 + 176));
     if (x8 != 0) goto L_973fe8;
 L_973f94:
+    PMT_SLOT_END();
     PU_MARK(4);
     x8 = LD64((x29 - 168));
     x9 = 0x1d98000ull;

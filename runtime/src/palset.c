@@ -250,3 +250,19 @@ void nat__ZN6Player9UpdatePalEv(Ctx *c)
 #endif
     f_a259dc_orig(c);
 }
+
+/* HealthBar::Update(float) (0x1002c2004): the game's code; with MINA_CP_HB=1 in a -DMINA_PROFILE=ON
+ * build (MINA_CP=-1) each call is a call profile window, as Player::UpdatePal's above. */
+void f_2c2004_orig(Ctx *c);
+void nat__ZN9HealthBar6UpdateEf(Ctx *c)
+{
+#if defined(MINA_PROFILE)
+    int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_CP_HB") != NULL;
+    if (on && cp_window(c, "HealthBar::Update", f_2c2004_orig))
+        return;
+#endif
+    f_2c2004_orig(c);
+}

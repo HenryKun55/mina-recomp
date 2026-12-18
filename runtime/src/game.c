@@ -15698,12 +15698,28 @@ static uint32_t hash_little(const uint8_t *k, uint32_t length)
     HL_FINAL(a, b, c);
     return c;
 }
+/* MINA_HASH_STATS=1 (the icount Vita3K): per thread, hashlittle's calls, those whose key is in the
+ * binary's __TEXT (guest 0x1000000-0x1d98000: its strings and constants), and their instructions
+ * (this native's), against the thread's instructions and the fixed updates since the last report */
+static __thread uint64_t hs_ins, hs_t0, hs_calls, hs_ro;
+static __thread uint32_t hs_fx0;
+static __thread int hs_in;
+static int hs_on = -1;
+static void hash_stats(Ctx *c);
 void nat__Z10hashlittlePKvmj(Ctx *c)
 {
     static int verify = -1, off = -1;
     if (off < 0) {
         off = rt_native_off("__Z10hashlittlePKvmj");
         verify = getenv("MINA_VERIFY_HASH") != NULL;
+    }
+    if (__builtin_expect(hs_on && !hs_in, 0)) {
+        if (hs_on < 0)
+            hs_on = getenv("MINA_HASH_STATS") != NULL && v3k_icount_on();
+        if (hs_on) {
+            hash_stats(c);
+            return;
+        }
     }
     if (off || c->x[1] >> 31) {
         f_1b7b4c_orig(c);
@@ -15721,6 +15737,31 @@ void nat__Z10hashlittlePKvmj(Ctx *c)
         return;
     }
     c->x[0] = h;
+}
+static void hash_stats(Ctx *c)
+{
+    if (!hs_t0) {
+        hs_t0 = v3k_icount();
+        hs_fx0 = g_fixed_mono;
+    }
+    const uint32_t k = (uint32_t)c->x[0];
+    hs_calls++;
+    hs_ro += k >= 0x1000000u && k < 0x1d98000u;
+    hs_in = 1;
+    const uint64_t i0 = v3k_icount();
+    nat__Z10hashlittlePKvmj(c);
+    hs_ins += v3k_icount() - i0;
+    hs_in = 0;
+    const uint32_t fx = g_fixed_mono - hs_fx0;
+    if (fx >= 1024) {
+        const uint64_t all = v3k_icount() - hs_t0;
+        rt_log("[hash] thread %p: %u fixed updates: hashlittle %.1f calls (%.1f with the key in __TEXT), %.0f instructions "
+               "a fixed update, of the thread's %.0f: %.2f%%\n", (void *)c, fx, hs_calls / (double)fx, hs_ro / (double)fx,
+               hs_ins / (double)fx, all / (double)fx, 100.0 * hs_ins / (double)all);
+        hs_calls = hs_ro = hs_ins = 0;
+        hs_t0 = v3k_icount();
+        hs_fx0 = g_fixed_mono;
+    }
 }
 
 /* ---- DarknessManager::Update (x0 the manager M, x1 the update context) ------------------------------
