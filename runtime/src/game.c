@@ -156,6 +156,7 @@ static inline void put_box(void *dst, const float *b)
     float *d = dst;
     vst1q_f32(d, vld1q_f32(b));
     vst1_f32(d + 4, vld1_f32(b + 4));
+    ovg_note((uint32_t)((uint8_t *)dst - g_mem), 24);     /* (Overlap's grid: a box in its slots) */
 }
 
 /* MINA_FPS: fixed updates (Game::FixedUpdate) and updates per presented frame,
@@ -1048,6 +1049,7 @@ static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), cons
     uint8_t mine[256];
     memcpy(mine, G(out), out_size);
     memcpy(G(out), G(scratch), out_size);
+    ovg_note(out, out_size);
     *c = save;
     orig(c);
     checked++;
@@ -2012,11 +2014,13 @@ static void rwt_take(uint64_t O, RwtSnap *s)
 }
 static void rwt_put(uint64_t O, const RwtSnap *s)
 {
+    /* (the verifies' putting back: noted for Overlap's grid, as the game's stores are) */
     memcpy(G(O), s->obj, sizeof s->obj);
+    ovg_note((uint32_t)O, sizeof s->obj);
     for (int k = 0; k < 4; k++) {
-        if (s->mat[k]) memcpy(G(s->mat[k]), s->m[k], 64);
-        if (s->hk[k]) memcpy(G(s->hk[k] + 4), &s->h[k], 4);
-        if (s->box[k]) memcpy(G(s->box[k]), s->b[k], 24);
+        if (s->mat[k]) memcpy(G(s->mat[k]), s->m[k], 64), ovg_note((uint32_t)s->mat[k], 64);
+        if (s->hk[k]) memcpy(G(s->hk[k] + 4), &s->h[k], 4), ovg_note((uint32_t)s->hk[k] + 4, 4);
+        if (s->box[k]) memcpy(G(s->box[k]), s->b[k], 24), ovg_note((uint32_t)s->box[k], 24);
     }
 }
 /* ---- RecalcWorldTransform's memo ---------------------------------------------------------------
@@ -9568,6 +9572,415 @@ static inline float gt_sel(float a, float b, float t, float f) { return a > b ? 
 /* aligned float loads (vldr) for the spawn tests: the records' floats are 4-byte aligned */
 static inline float ldfa(const uint8_t *p) { return *(const float *)__builtin_assume_aligned(p, 4); }
 
+/* ---- PhysicsManager::Overlap's grid (MINA_OV_GRID=1) ---------------------------------------------
+ * Overlap scans every live slot of the manager's pools (~1080 in the climb, a 64-byte line each) and
+ * ~3 pass its y test. The grid keeps each live slot in the cells of a y axis its y interval covers
+ * (Overlap's own expressions: t = [O+0x14] + [O+0xc], lo = t - [O+4], hi = [O+4] + t; the cells of
+ * [min, max] of the two, a cell = (y - y0) * inv clamped to the axis and truncated: monotone), the
+ * ones with a NaN or over more than OVG_MAXSPAN cells in a list tested always. A query takes the
+ * slots of the cells its [s12, s11] covers (a slot passing !(s12 > hi) && !(lo > s11) has lo <= s11
+ * and hi >= s12: the two hulls meet, so their cells do), in the scan's order, and runs the scan's
+ * whole chain of tests and calls on each; a query bound NaN, or over more than 256 cells: the scan.
+ * Kept true: the pools (manager, page count, each bucket's pool array and count, each pool's slots
+ * and bitmap) compared at each query, all made again when they differ; the bitmaps compared word by
+ * word at each query (a slot that came or went: put again); the slots' y fields written only by the
+ * functions runtime/hooks.txt marks "storewatch" (MINA_SLOTWATCH's census), whose stores mark their
+ * slot (ovg_note), put again at the next query. A listener called back from the scan may change
+ * anything: after the first, the rest of the scan is the scan's own loop, from the next slot (the
+ * word it was in with its bits as read before, as the scan holds them).
+ * MINA_VERIFY_PHYS with the grid on compares the whole call with the game's; MINA_VERIFY_OV_GRID=1
+ * also checks at each query every live slot's cells against its fields now (a write not noted:
+ * "stale"), =2 also puts, in every 4th query, a NaN or an infinity in a live slot's y field or the
+ * query's position and compares the grid's dry run with the scan's (then restores it); =3 also, in
+ * the dry runs (the verifies'), goes on with the scan's loop after each slot found as after a
+ * listener's call (the resumption checked from every place it is taken). */
+uint32_t g_ovg_lo, g_ovg_span;
+#define OVG_MAXP 128
+#define OVG_NC 1024
+#define OVG_MAXSPAN 32
+#define OVG_ALWAYS OVG_NC
+typedef struct { uint32_t pool, base, bmp, b, k; } OvgPool;
+typedef struct { uint32_t ord, ver; } OvgEnt;
+static struct {
+    int built;
+    uint32_t T, nw, np, nslots, per;        /* per: slots a pool (nw * 64) */
+    OvgPool p[OVG_MAXP];
+    uint64_t scnt[12], sarr[12];
+    uint64_t *bits;
+    int16_t *c0, *c1;
+    uint32_t *ver, *stamp, *dl, *cand;
+    uint8_t *dirty;
+    uint32_t dn;
+    OvgEnt *cell[OVG_NC + 1];
+    uint32_t cn[OVG_NC + 1], ccap[OVG_NC + 1];
+    uint32_t entries, live, qid;
+    float y0, inv;
+} ovg;
+static volatile int ovg_lock;
+static int ovg_on = -1, ovg_vf = -1;
+static uint64_t ovg_q, ovg_lin_nan, ovg_lin_wide, ovg_lin_off, ovg_rebuilds, ovg_cands, ovg_resumes, ovg_puts;
+static uint64_t ovg_stale, ovg_stale_q, ovg_stale_slots;
+static uint64_t ovg_kept, ovg_ents, ovg_lsl, ovg_back;   /* puts with the same cells; entries gathered; slots the scan walked (grid builds) */
+/* MINA_OV_GRID_AB: instructions of the grid's parts (sync, gather, the scan resumed, listeners) */
+static int ovg_icon;
+static uint64_t ovg_ic[2][4];
+#define OVG_IC() (ovg_icon ? v3k_icount() : 0)
+static inline void ovg_lk(void)
+{
+    while (__atomic_exchange_n(&ovg_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+static inline void ovg_ul(void) { __atomic_store_n(&ovg_lock, 0, __ATOMIC_RELEASE); }
+static inline int ovg_cellf(float y)
+{
+    const float f = (y - ovg.y0) * ovg.inv;
+    if (!(f >= 0.0f))
+        return 0;
+    if (f >= (float)(OVG_NC - 1))
+        return OVG_NC - 1;
+    return (int)f;
+}
+/* a live slot's cells (c0 = c1 = OVG_ALWAYS: the list tested always) */
+static inline void ovg_cells(uint8_t *gm_, uint32_t ord, int *a, int *b)
+{
+    const uint32_t pi = ord / ovg.per, r = ord % ovg.per;
+    const uint32_t O = ovg.p[pi].base + r * 64;
+    const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));
+    const float lo = t - hh, hi = hh + t;
+    if (lo != lo || hi != hi) {
+        *a = *b = OVG_ALWAYS;
+        return;
+    }
+    const int x = ovg_cellf(lo < hi ? lo : hi), y = ovg_cellf(lo < hi ? hi : lo);
+    if (y - x > OVG_MAXSPAN)
+        *a = *b = OVG_ALWAYS;
+    else
+        *a = x, *b = y;
+}
+static inline int ovg_live(uint32_t ord)
+{
+    const uint32_t pi = ord / ovg.per, r = ord % ovg.per;
+    return !((ovg.bits[pi * ovg.nw + (r >> 6)] >> (r & 63)) & 1);
+}
+static void ovg_add(int k, uint32_t ord)
+{
+    if (ovg.cn[k] == ovg.ccap[k]) {
+        const uint32_t nc = ovg.ccap[k] ? ovg.ccap[k] * 2 : 16;
+        OvgEnt *ne = realloc(ovg.cell[k], nc * sizeof *ne);
+        if (!ne)
+            abort();
+        ovg.cell[k] = ne;
+        ovg.ccap[k] = nc;
+    }
+    ovg.cell[k][ovg.cn[k]++] = (OvgEnt){ ord, ovg.ver[ord] };
+    ovg.entries++;
+}
+static void ovg_put(uint8_t *gm_, uint32_t ord)
+{
+    if (ovg.c0[ord] >= 0 && ovg_live(ord)) {
+        int a, b;
+        ovg_cells(gm_, ord, &a, &b);
+        if (a == ovg.c0[ord] && b == ovg.c1[ord]) {
+            ovg_kept++;     /* (the same cells: its entries still true) */
+            return;
+        }
+    }
+    ovg_puts++;
+    ovg.ver[ord]++;
+    if (ovg.c0[ord] >= 0)
+        ovg.live--;
+    ovg.c0[ord] = ovg.c1[ord] = -1;
+    if (!ovg_live(ord))
+        return;
+    int a, b;
+    ovg_cells(gm_, ord, &a, &b);
+    ovg.c0[ord] = (int16_t)a;
+    ovg.c1[ord] = (int16_t)b;
+    ovg.live++;
+    for (int k = a; k <= b; k++)
+        ovg_add(k, ord);
+}
+/* the cells' lists again from c0/c1 (stale entries out) */
+static void ovg_compact(void)
+{
+    for (int k = 0; k <= OVG_NC; k++)
+        ovg.cn[k] = 0;
+    ovg.entries = 0;
+    for (uint32_t o = 0; o < ovg.nslots; o++)
+        if (ovg.c0[o] >= 0)
+            for (int k = ovg.c0[o]; k <= ovg.c1[o]; k++)
+                ovg_add(k, o);
+}
+static void ovg_free(void)
+{
+    free(ovg.bits);
+    free(ovg.c0);
+    free(ovg.c1);
+    free(ovg.ver);
+    free(ovg.stamp);
+    free(ovg.dl);
+    free(ovg.cand);
+    free(ovg.dirty);
+    ovg.bits = NULL;
+    ovg.c0 = ovg.c1 = NULL;
+    ovg.ver = ovg.stamp = ovg.dl = ovg.cand = NULL;
+    ovg.dirty = NULL;
+    ovg.built = 0;
+}
+/* the pools as the scan walks them: 1 when they are what the grid holds */
+static int ovg_same(uint8_t *gm_, uint64_t T, uint32_t nw)
+{
+    if (!ovg.built || (uint32_t)T != ovg.T || nw != ovg.nw)
+        return 0;
+    uint32_t i = 0;
+    for (uint32_t b = 0; b < 12; b++) {
+        const uint64_t bk = T + (uint64_t)b * 32;
+        const uint64_t cnt = L64(bk + 0x168), arr = L64(bk + 0x160);
+        if (cnt != ovg.scnt[b] || arr != ovg.sarr[b])
+            return 0;
+        if (!cnt)
+            continue;
+        const uint64_t end = (uint32_t)(arr + cnt * 8);
+        for (uint64_t pp = (uint32_t)arr; pp != end; pp = (uint32_t)(pp + 8), i++) {
+            const uint64_t pool = L64(pp);
+            if (i >= ovg.np || ovg.p[i].pool != (uint32_t)pool || ovg.p[i].base != (uint32_t)L64(pool + 0x20) ||
+                ovg.p[i].bmp != (uint32_t)L64(pool))
+                return 0;
+        }
+    }
+    return i == ovg.np;
+}
+static int ovg_build(uint8_t *gm_, uint64_t T, uint32_t nw)
+{
+    ovg_lk();
+    g_ovg_span = 0;
+    ovg_free();
+    ovg_rebuilds++;
+    uint32_t np = 0;
+    for (uint32_t b = 0; b < 12; b++) {
+        const uint64_t bk = T + (uint64_t)b * 32;
+        const uint64_t cnt = L64(bk + 0x168), arr = L64(bk + 0x160);
+        ovg.scnt[b] = cnt;
+        ovg.sarr[b] = arr;
+        if (!cnt)
+            continue;
+        if (cnt > OVG_MAXP) {
+            ovg_ul();
+            return 0;
+        }
+        const uint64_t end = (uint32_t)(arr + cnt * 8);
+        uint32_t k = 0;
+        for (uint64_t pp = (uint32_t)arr; pp != end; pp = (uint32_t)(pp + 8), k++) {
+            if (np == OVG_MAXP) {
+                ovg_ul();
+                return 0;
+            }
+            const uint64_t pool = L64(pp);
+            ovg.p[np++] = (OvgPool){ (uint32_t)pool, (uint32_t)L64(pool + 0x20), (uint32_t)L64(pool), b, k };
+        }
+    }
+    ovg.T = (uint32_t)T;
+    ovg.nw = nw;
+    ovg.np = np;
+    ovg.per = nw * 64;
+    ovg.nslots = np * nw * 64;
+    const uint32_t ns = ovg.nslots ? ovg.nslots : 1;
+    ovg.bits = malloc(sizeof(uint64_t) * (np * nw + 1));
+    ovg.c0 = malloc(2 * ns);
+    ovg.c1 = malloc(2 * ns);
+    ovg.ver = calloc(ns, 4);
+    ovg.stamp = calloc(ns, 4);
+    ovg.dl = malloc(4 * ns);
+    ovg.cand = malloc(4 * ns);
+    ovg.dirty = calloc(ns, 1);
+    if (!ovg.bits || !ovg.c0 || !ovg.c1 || !ovg.ver || !ovg.stamp || !ovg.dl || !ovg.cand || !ovg.dirty) {
+        ovg_free();
+        ovg_ul();
+        return 0;
+    }
+    ovg.dn = 0;
+    ovg.qid = 0;
+    uint32_t lo = ~0u, hi = 0;
+    for (uint32_t i = 0; i < np; i++) {
+        for (uint32_t w = 0; w < nw; w++)
+            ovg.bits[i * nw + w] = L64(ovg.p[i].bmp + (uint64_t)w * 8);
+        if (ovg.p[i].base < lo)
+            lo = ovg.p[i].base;
+        if (ovg.p[i].base + nw * 0x1000 > hi)
+            hi = ovg.p[i].base + nw * 0x1000;
+    }
+    /* the axis: the live slots' finite y extent */
+    float ymin = 0.0f, ymax = 0.0f;
+    int any = 0;
+    for (uint32_t o = 0; o < ovg.nslots; o++) {
+        ovg.c0[o] = ovg.c1[o] = -1;
+        if (!ovg_live(o))
+            continue;
+        const uint32_t O = ovg.p[o / ovg.per].base + (o % ovg.per) * 64;
+        const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));
+        const float e[2] = { t - hh, hh + t };
+        for (int k = 0; k < 2; k++)
+            if (e[k] - e[k] == 0.0f) {      /* (finite) */
+                if (!any || e[k] < ymin)
+                    ymin = e[k];
+                if (!any || e[k] > ymax)
+                    ymax = e[k];
+                any = 1;
+            }
+    }
+    const float span = ymax - ymin;
+    ovg.y0 = ymin - 1.0f;
+    ovg.inv = span - span == 0.0f && span > 0.0f ? (float)(OVG_NC - 2) / (span + 2.0f) : 1.0f;
+    for (int k = 0; k <= OVG_NC; k++)
+        ovg.cn[k] = 0;
+    ovg.entries = ovg.live = 0;
+    for (uint32_t o = 0; o < ovg.nslots; o++)
+        if (ovg_live(o)) {
+            int a, b;
+            ovg_cells(gm_, o, &a, &b);
+            ovg.c0[o] = (int16_t)a;
+            ovg.c1[o] = (int16_t)b;
+            ovg.live++;
+            for (int k = a; k <= b; k++)
+                ovg_add(k, o);
+        }
+    ovg.built = 1;
+    g_ovg_lo = lo;
+    g_ovg_span = hi > lo ? hi - lo : 0;
+    ovg_ul();
+    return 1;
+}
+/* a store into [a, a + n) by a "storewatch" function (recomp.h's ovg_note): its slots marked */
+void ovg_note_slow(uint32_t a, uint32_t n)
+{
+    ovg_lk();
+    if (ovg.built) {
+        const uint32_t len = ovg.nw * 0x1000;
+        for (uint32_t i = 0; i < ovg.np; i++) {
+            const uint32_t base = ovg.p[i].base;
+            if (a + n <= base || a >= base + len)
+                continue;
+            const uint32_t s = ((a < base ? base : a) - base) >> 6;
+            const uint32_t e = ((a + n > base + len ? base + len : a + n) - 1 - base) >> 6;
+            for (uint32_t k = s; k <= e; k++) {
+                const uint32_t o = i * ovg.per + k, so = base + k * 64;
+                const uint32_t x0 = a < so ? 0 : a - so, x1 = a + n >= so + 64 ? 64 : a + n - so;
+                const uint64_t m = (x1 - x0 == 64 ? ~0ull : ((1ull << (x1 - x0)) - 1) << x0);
+                if (!(m & 0xf0f0f0ull))     /* (not the y fields: no cell changes) */
+                    continue;
+                if (!ovg.dirty[o]) {
+                    ovg.dirty[o] = 1;
+                    ovg.dl[ovg.dn++] = o;
+                }
+            }
+        }
+    }
+    ovg_ul();
+}
+/* before a query: the grid made true (0: no grid, the scan) */
+static int ovg_sync(uint8_t *gm_, uint64_t T)
+{
+    const uint32_t nw = L32(T + 0x2e4);
+    if (!nw)
+        return 0;
+    if (!ovg_same(gm_, T, nw) && !ovg_build(gm_, T, nw))
+        return 0;
+    ovg_lk();
+    for (uint32_t i = 0; i < ovg.np; i++)
+        for (uint32_t w = 0; w < nw; w++) {
+            const uint64_t cur = L64(ovg.p[i].bmp + (uint64_t)w * 8);
+            uint64_t d = cur ^ ovg.bits[i * nw + w];
+            if (!d)
+                continue;
+            ovg.bits[i * nw + w] = cur;
+            while (d) {
+                const uint32_t j = __builtin_ctzll(d);
+                d &= d - 1;
+                ovg_put(gm_, i * ovg.per + w * 64 + j);
+            }
+        }
+    for (uint32_t k = 0; k < ovg.dn; k++) {
+        const uint32_t o = ovg.dl[k];
+        ovg.dirty[o] = 0;
+        ovg_put(gm_, o);
+    }
+    ovg.dn = 0;
+    if (ovg.entries > 4 * ovg.live + 8192)
+        ovg_compact();
+    ovg_ul();
+    return 1;
+}
+/* MINA_VERIFY_OV_GRID: every slot's cells against its fields and bit now */
+static void ovg_check(uint8_t *gm_)
+{
+    uint32_t bad = 0;
+    for (uint32_t o = 0; o < ovg.nslots; o++) {
+        if (!ovg_live(o)) {
+            if (ovg.c0[o] >= 0)
+                bad++;
+            continue;
+        }
+        int a, b;
+        ovg_cells(gm_, o, &a, &b);
+        ovg_stale_slots++;
+        if (a != ovg.c0[o] || b != ovg.c1[o]) {
+            if (ovg_stale++ < 10) {
+                const uint32_t O = ovg.p[o / ovg.per].base + (o % ovg.per) * 64;
+                const uint32_t own = (uint32_t)rt_ld64(GP(O + 0x20));
+                rt_log("[verify] Overlap grid: slot %#x stale: cells %d..%d held, %d..%d now (+4 %08x +c %08x +14 %08x; "
+                       "owner %#x, its vtable %#x; query %llu)\n", O, ovg.c0[o], ovg.c1[o], a, b, rt_ld32(GP(O + 4)),
+                       rt_ld32(GP(O + 0xc)), rt_ld32(GP(O + 0x14)), own, own ? (uint32_t)rt_ld64(GP(own)) : 0,
+                       (unsigned long long)ovg_q);
+            }
+            bad++;
+        }
+    }
+    if (bad)
+        ovg_stale_q++;
+}
+/* the candidates of [s12, s11] in the scan's order: their number; -1: the scan */
+static int ovg_gather(float s12, float s11)
+{
+    if (s12 != s12 || s11 != s11) {
+        ovg_lin_nan++;
+        return -1;
+    }
+    const int a = ovg_cellf(s12 < s11 ? s12 : s11), b = ovg_cellf(s12 < s11 ? s11 : s12);
+    if (b - a > 256) {
+        ovg_lin_wide++;
+        return -1;
+    }
+    if (++ovg.qid == 0) {
+        memset(ovg.stamp, 0, 4 * ovg.nslots);
+        ovg.qid = 1;
+    }
+    uint32_t n = 0;
+    for (int k = a;; k = k == b ? OVG_ALWAYS : k + 1) {
+        const OvgEnt *e = ovg.cell[k];
+        ovg_ents += ovg.cn[k];
+        for (uint32_t i = 0, m = ovg.cn[k]; i < m; i++)
+            if (e[i].ver == ovg.ver[e[i].ord] && ovg.stamp[e[i].ord] != ovg.qid) {
+                ovg.stamp[e[i].ord] = ovg.qid;
+                ovg.cand[n++] = e[i].ord;
+            }
+        if (k == OVG_ALWAYS)
+            break;
+    }
+    /* the scan's order: insertion sort (a few) */
+    uint32_t *c = ovg.cand;
+    for (uint32_t i = 1; i < n; i++) {
+        const uint32_t x = c[i];
+        uint32_t j = i;
+        while (j && c[j - 1] > x) {
+            c[j] = c[j - 1];
+            j--;
+        }
+        c[j] = x;
+    }
+    ovg_cands += n;
+    return (int)n;
+}
+
 static void phys_verify(Ctx *c, void (*nat)(Ctx *, int), void (*orig)(Ctx *), const char *name, int kreg);
 static int phys_ic_on;
 static uint64_t phys_ic_mid;   /* MINA_PHYS_IC: the counter where the dry Overlap's pool scan ended */
@@ -9670,28 +10083,184 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
     const float s9 = cx - hx, s10 = hx + cx, s11 = hy + cy, s12 = cy - hy;
     c->sp = F;
     c->x[29] = F + 0x180;
+    int ovg_called = 0, rs = 0, nc = -1;
+    uint32_t rb = 0, rk = 0, rw = 0, rj = 0, rpi = 0, gfrom = 0;
+    uint64_t rbits = 0;
+    if (v & 4) {
+        /* the grid (MINA_OV_GRID): its candidates through the scan's chain; after a listener's
+         * call back, the scan's own loop from the next slot */
+        ovg_q++;
+        const uint64_t gi0 = OVG_IC();
+        const int sy = ovg_sync(gm_, T);
+        const uint64_t gi1 = OVG_IC();
+        nc = sy ? ovg_gather(s12, s11) : (ovg_lin_off++, -1);
+        if (ovg_icon) {
+            ovg_ic[1][0] += gi1 - gi0;
+            ovg_ic[1][1] += v3k_icount() - gi1;
+        }
+        if (nc >= 0) {
+            if (ovg_vf > 0)
+                ovg_check(gm_);
+ovg_again:
+            for (int ci = 0; ci < nc; ci++) {
+                const uint32_t ord = ovg.cand[ci], pi = ord / ovg.per, r = ord % ovg.per;
+                if (ord < gfrom)
+                    continue;
+                const uint32_t w = r >> 6, j64 = r & 63, j = j64 & 31;
+                const uint32_t ob = (uint32_t)(ovg.p[pi].base + w * 0x1000 + (j64 >> 5) * 0x800);
+                const uint8_t *mb = gm_ + (uint32_t)(ob + moff);
+                        const uint8_t *mp = mb + (j << 6);
+                        if (!((rt_ld32(mp) & mlo) | (rt_ld32(mp + 4) & mhi)))
+                            continue;
+                        const uint64_t O = (uint32_t)(ob + (j << 6));
+#define OV_OWNZ                                                                                   \
+                        if (L64(O + 0x20) == ign)                                                 \
+                            continue;                                                             \
+                        if (zz) {                                                                 \
+                            uint32_t dz = zz - L32(O + 0x3c);                                     \
+                            if ((int32_t)dz < 0)                                                  \
+                                dz = -dz;                                                         \
+                            if (dz >= 2 && !(L8(O + 0x3a) & 0x80) && L8(cfg + 0xd))               \
+                                continue;                                                         \
+                        }
+#define OV_X                                                                                      \
+                        {                                                                         \
+                            const float t = ldfa(gm_ + (uint32_t)(O + 0x10)) + ldfa(gm_ + (uint32_t)(O + 0x8)), hw = ldfa(gm_ + (uint32_t)(O));         \
+                            const float lo = t - hw, hi = hw + t;                                 \
+                            if (s9 > hi || lo > s10)                                              \
+                                continue;                                                         \
+                        }
+#define OV_Y                                                                                      \
+                        {                                                                         \
+                            const float hh = ldfa(gm_ + (uint32_t)(O + 0x4)), t = ldfa(gm_ + (uint32_t)(O + 0x14)) + ldfa(gm_ + (uint32_t)(O + 0xc));   \
+                            const float lo = t - hh, hi = hh + t;                                 \
+                            if (s12 > hi || lo > s11)                                             \
+                                continue;                                                         \
+                        }
+                        if (v) {
+                            OV_Y
+                            OV_X
+                            OV_OWNZ
+                        } else {
+                            OV_OWNZ
+                            OV_X
+                            OV_Y
+                        }
+#undef OV_OWNZ
+#undef OV_X
+#undef OV_Y
+                        const uint64_t own = L64(O + 0x20);
+                        for (uint64_t nd = L64(own + 0x128); nd; nd = L64(nd + 0x18)) {
+                            const uint64_t cp = L64(nd + 8);
+                            for (uint32_t k = 0; k < (n > 1 ? n : 1); k++) {
+                                const uint64_t e = S + (uint64_t)k * 40;
+                                if (!(L64(cp + coff) & L64(e)))
+                                    continue;
+                                const uint32_t fl = L32(e + 8);
+                                if (!(L32(cp + 0x84) & fl & 0x1e00))
+                                    continue;
+                                const uint64_t sh = L64(e + 0x10);
+                                const uint32_t ty = L32(sh);
+                                const uint64_t sd = L64(sh + 8);
+                                const uint32_t ct = L32(cp + 0x18);
+                                const uint64_t cd = L64(cp + 0x20);
+                                if (fl & 0xa00) {
+                                    if (!(pz == 0.0f))
+                                        continue;
+                                    if (!(ldfp(O + 0x18) == 0.0f))
+                                        continue;
+                                }
+                                if (dry) {
+                                    phys_rec(1, (uint32_t)sd, ct, (uint32_t)cd, (uint32_t)(O + 0x10));
+                                    if ((v & 4) && ovg_vf == 3)
+                                        ovg_called = 1;     /* (MINA_VERIFY_OV_GRID=3: the scan goes on from here) */
+                                    continue;
+                                }
+                                phys_cand++;
+                                c->x[0] = ty;
+                                c->x[1] = sd;
+                                c->x[2] = F + 0xc0;
+                                c->x[3] = ct;
+                                c->x[4] = cd;
+                                c->x[5] = O + 0x10;
+                                f_1abdf4_orig(c);
+                                if (!(uint32_t)c->x[0])
+                                    continue;
+                                rt_st64(GP(L + 0x8), T);
+                                rt_st64(GP(L + 0x18), S);
+                                rt_st64(GP(L + 0x3c), L64(F + 0xc0));
+                                rt_st32(GP(L + 0x44), L32(F + 0xc8));
+                                rt_st64(GP(L + 0x48), 0);
+                                rt_st32(GP(L + 0x50), 0);
+                                c->x[0] = L;
+                                c->x[1] = L64(O + 0x20);
+                                c->x[2] = cp;
+                                c->x[3] = k;
+                                {
+                                    const uint64_t li0 = OVG_IC();
+                                    rt_call(c, L64(L64(L) + 8));
+                                    if (ovg_icon)
+                                        ovg_ic[(v & 4) != 0][3] += v3k_icount() - li0;
+                                }
+                                ovg_called = 1;
+                            }
+                        }
+                if (ovg_called) {
+                    rs = 1;
+                    rb = ovg.p[pi].b;
+                    rk = ovg.p[pi].k;
+                    rw = w;
+                    rj = j64;
+                    rbits = ovg.bits[pi * ovg.nw + w];
+                    rpi = pi;
+                    ovg_resumes++;
+                    ovg_ic[0][0] = OVG_IC();
+                    break;
+                }
+            }
+            if (!rs)
+                goto ov_scanned;
+        }
+    }
     for (uint32_t b = 0; b < 12; b++) {
+        if ((v & 4) && rs && b < rb)
+            continue;
         const uint64_t bk = T + (uint64_t)b * 32;
         const uint64_t cnt = L64(bk + 0x168);
         if (!cnt || !L32(T + 0x2e4))
             continue;
         const uint64_t arr = L64(bk + 0x160);
         const uint64_t end = (uint32_t)(arr + cnt * 8);
-        uint32_t w9 = 1;
+        uint32_t w9 = 1, pk = 0;
         for (uint64_t pp = (uint32_t)arr; pp != end; pp = (uint32_t)(pp + 8)) {
             if (!w9)
+                continue;
+            const uint32_t mypk = pk++;
+            if ((v & 4) && rs && b == rb && mypk < rk)
                 continue;
             const uint64_t pool = L64(pp);
             uint64_t O0 = L64(pool + 0x20);
             uint32_t w = 0, nw;
+            if ((v & 4) && rs && b == rb && mypk == rk) {
+                w = rw;
+                O0 = (uint32_t)(O0 + (uint64_t)rw * 0x1000);
+            }
             for (;;) {
-                const uint64_t bits = L64(L64(pool) + (uint64_t)w * 8);
+                const int rhere = (v & 4) && rs && b == rb && mypk == rk && w == rw;
+                const uint64_t bits = rhere ? rbits : L64(L64(pool) + (uint64_t)w * 8);
                 if (bits != ~0ull) {
                     if (stats_on)
                         phys_slots += __builtin_popcountll(~bits);
                     /* by 32-bit halves: one word of live slots in a register */
                     for (int hf = 0; hf < 2; hf++) {
                     uint32_t live = ~(uint32_t)(bits >> (hf * 32));
+                    if (rhere) {    /* (resumed: the slots after rj only) */
+                        const int k0 = (int)rj - hf * 32;
+                        if (k0 >= 31)
+                            live = 0;
+                        else if (k0 >= 0)
+                            live &= ~0u << (k0 + 1);
+                    }
                     const uint32_t ob = (uint32_t)(O0 + hf * 0x800);
                     const uint8_t *mb = gm_ + (uint32_t)(ob + moff);
                     if ((v & 2) && live) {
@@ -9703,6 +10272,8 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                     while (live) {
                         const uint32_t j = __builtin_ctz(live);
                         live &= live - 1;
+                        if (v & 4)
+                            ovg_lsl++;
                         if (v & 2) {
                             const uint32_t l1 = live & (live - 1);
                             if (l1) {
@@ -9774,6 +10345,8 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                                 }
                                 if (dry) {
                                     phys_rec(1, (uint32_t)sd, ct, (uint32_t)cd, (uint32_t)(O + 0x10));
+                                    if ((v & 4) && ovg_vf == 3)
+                                        ovg_called = 1;     /* (MINA_VERIFY_OV_GRID=3: the scan goes on from here) */
                                     continue;
                                 }
                                 phys_cand++;
@@ -9796,7 +10369,13 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                                 c->x[1] = L64(O + 0x20);
                                 c->x[2] = cp;
                                 c->x[3] = k;
-                                rt_call(c, L64(L64(L) + 8));
+                                {
+                                    const uint64_t li0 = OVG_IC();
+                                    rt_call(c, L64(L64(L) + 8));
+                                    if (ovg_icon)
+                                        ovg_ic[(v & 4) != 0][3] += v3k_icount() - li0;
+                                }
+                                ovg_called = 1;
                             }
                         }
                     }
@@ -9804,6 +10383,25 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
                     O0 = (uint32_t)(O0 + 0x1000);
                 } else {
                     O0 = (uint32_t)(O0 + 0x1000);
+                }
+                if ((v & 4) && rs == 1 && b == rb && mypk == rk && w == rw) {
+                    /* the resumed word done: when the pools are still the grid's (the scan
+                     * goes on through the same ones), the grid again, from the next word */
+                    rs = 0;
+                    if (ovg_icon)
+                        ovg_ic[1][2] += v3k_icount() - ovg_ic[0][0];
+                    if (ovg_same(gm_, T, L32(T + 0x2e4)) && ovg_sync(gm_, T)) {
+                        nc = ovg_gather(s12, s11);
+                        if (nc >= 0) {
+                            ovg_back++;
+                            if (ovg_vf > 0)
+                                ovg_check(gm_);
+                            gfrom = rpi * ovg.per + (rw + 1) * 64;
+                            ovg_called = 0;
+                            goto ovg_again;
+                        }
+                    }
+                    rs = 2;     /* (the scan's own loop to the end: nothing skipped any more) */
                 }
                 w++;
                 nw = L32(T + 0x2e4);
@@ -9813,6 +10411,9 @@ static inline __attribute__((always_inline)) void phys_overlap_v(Ctx *c, int dry
             w9 = nw;
         }
     }
+ov_scanned:
+    if ((v & 4) && rs == 1 && ovg_icon)
+        ovg_ic[1][2] += v3k_icount() - ovg_ic[0][0];
     if (dry && phys_ic_on > 0)
         phys_ic_mid = v3k_icount();
     if (kind == 1) {
@@ -9911,6 +10512,81 @@ done:
 static void phys_overlap(Ctx *c, int dry) { phys_overlap_v(c, dry, 1); }
 static void phys_overlap_v0(Ctx *c, int dry) { phys_overlap_v(c, dry, 0); }
 static void phys_overlap_pld(Ctx *c, int dry) { phys_overlap_v(c, dry, 3); }
+static void phys_overlap_grid(Ctx *c, int dry) { phys_overlap_v(c, dry, 5); }
+static void phys_overlap_grid_pld(Ctx *c, int dry) { phys_overlap_v(c, dry, 7); }
+static int ovg_ab;
+/* the grid's counts, every 8192 queries */
+static void ovg_report(void)
+{
+    static uint64_t last;
+    if (ovg_q - last < 8192)
+        return;
+    last = ovg_q;
+    const uint64_t lin = ovg_lin_nan + ovg_lin_wide + ovg_lin_off, g = ovg_q - lin;
+    rt_log("[ovg] %llu queries: %llu by the grid (%.1f candidates each, %llu went on with the scan after a listener, %llu of them back to the grid after that word), "
+           "%llu by the scan (%llu a bound NaN, %llu wide, %llu no grid); %llu grids made, %llu slots put again (%llu notes with the same cells), %u live; "
+           "a query: %.1f cell entries gathered, %.1f slots walked by the scan (resumed or not)\n",
+           (unsigned long long)ovg_q, (unsigned long long)g, g ? (double)ovg_cands / g : 0.0, (unsigned long long)ovg_resumes, (unsigned long long)ovg_back,
+           (unsigned long long)lin, (unsigned long long)ovg_lin_nan, (unsigned long long)ovg_lin_wide,
+           (unsigned long long)ovg_lin_off, (unsigned long long)ovg_rebuilds, (unsigned long long)ovg_puts, (unsigned long long)ovg_kept, ovg.live,
+           ovg_q ? (double)ovg_ents / ovg_q : 0.0, ovg_q ? (double)ovg_lsl / ovg_q : 0.0);
+    if (ovg_vf)
+        rt_log("[verify] Overlap grid: %llu slots checked against their fields, %llu stale (in %llu queries)\n",
+               (unsigned long long)ovg_stale_slots, (unsigned long long)ovg_stale, (unsigned long long)ovg_stale_q);
+}
+/* MINA_VERIFY_OV_GRID=2: in every 4th call, a NaN or an infinity in a live slot's y field (noted,
+ * as its writers' stores are) or in the query's x or y; the grid's dry run and the scan's compared;
+ * all put back */
+static void ovg_inject(Ctx *c, void (*grid)(Ctx *, int), void (*scan)(Ctx *, int))
+{
+    static uint32_t n, ninj, bad, rnd = 12345;
+    static PhysRec ref[512];
+    if ((++n & 3))
+        return;
+    GM_BEGIN;
+    if (!ovg_sync(gm_, c->x[0]) || !ovg.nslots)
+        return;
+    static const uint32_t vals[4] = { 0x7fc00000u, 0xffc00001u, 0x7f800000u, 0xff800000u };
+    const uint32_t val = vals[(n >> 2) & 3];
+    const Ctx orig = *c;
+    rnd = rnd * 1103515245u + 12345u;
+    uint32_t addr = 0, old = 0;
+    if ((rnd >> 16) % 4 == 0) {
+        float f;
+        memcpy(&f, &val, 4);
+        c->v[(rnd >> 20) & 1].f[0] = f;
+    } else {
+        uint32_t o = (rnd >> 8) % ovg.nslots;
+        for (int t = 0; t < 4096 && !ovg_live(o); t++)
+            o = (o + 1) % ovg.nslots;
+        if (!ovg_live(o))
+            return;
+        static const uint32_t fo[3] = { 0x4, 0xc, 0x14 };
+        addr = ovg.p[o / ovg.per].base + (o % ovg.per) * 64 + fo[(rnd >> 24) % 3];
+        old = rt_ld32(GP(addr));
+        rt_st32(GP(addr), val);
+        ovg_note_slow(addr, 4);
+    }
+    const Ctx inj = *c;
+    phys_rec_n[1] = 0;
+    grid(c, 1);
+    const int n1 = phys_rec_n[1];
+    memcpy(ref, phys_rec_buf[1], sizeof(PhysRec) * (n1 < 512 ? n1 : 512));
+    *c = inj;
+    phys_rec_n[1] = 0;
+    scan(c, 1);
+    const int n0 = phys_rec_n[1];
+    ninj++;
+    if ((n0 != n1 || memcmp(ref, phys_rec_buf[1], sizeof(PhysRec) * (n0 < 512 ? n0 : 512))) && bad++ < 10)
+        rt_log("[verify] Overlap grid with %08x put in %s: grid %d records, scan %d\n", val, addr ? "a slot" : "the query", n1, n0);
+    if (addr) {
+        rt_st32(GP(addr), old);
+        ovg_note_slow(addr, 4);
+    }
+    *c = orig;
+    if ((ninj & 255) == 0)
+        rt_log("[verify] Overlap grid: %u calls with a NaN or an infinity put in, %u differ\n", ninj, bad);
+}
 static int ov_pld = -1;     /* MINA_OV_PLD=1: phys_overlap_pld */
 
 #ifdef MINA_PROBE
@@ -9930,10 +10606,29 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
         ov_pld = e && atoi(e) > 0;
         rt_log("[phys] Overlap's scan: %s\n", ov_pld ? "slots prefetched (MINA_OV_PLD)" : "no prefetch");
     }
+    if (__builtin_expect(ovg_on < 0, 0)) {
+        const char *e = getenv("MINA_OV_GRID");
+        ovg_on = e && atoi(e) > 0;
+        e = getenv("MINA_VERIFY_OV_GRID");
+        ovg_vf = e ? (atoi(e) >= 2 && atoi(e) <= 3 ? atoi(e) : 1) : 0;
+        e = getenv("MINA_OV_GRID_AB");
+        ovg_ab = e && atoi(e) > 0 && v3k_icount_on();
+        if (ovg_ab)
+            ovg_on = 1;
+        rt_log("[phys] Overlap's grid: %s%s%s\n", ovg_on ? "on (MINA_OV_GRID)" : "off",
+               ovg_on && ovg_vf ? (ovg_vf == 3 ? ", checked with NaN and infinities put in and the scan going on after each slot found (MINA_VERIFY_OV_GRID=3)"
+                                   : ovg_vf == 2 ? ", checked with NaN and infinities put in (MINA_VERIFY_OV_GRID=2)" : ", checked (MINA_VERIFY_OV_GRID)") : "",
+               ovg_ab ? ", by turns with the scan (MINA_OV_GRID_AB)" : "");
+    }
+    void (*const fn)(Ctx *, int) = ovg_on ? (ov_pld ? phys_overlap_grid_pld : phys_overlap_grid)
+                                          : (ov_pld ? phys_overlap_pld : phys_overlap);
     if (phys_rec_on < 0)
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0) {
-        phys_verify(c, ov_pld ? phys_overlap_pld : phys_overlap, f_9748c0_orig, "Overlap", 5);
+        if (ovg_on && ovg_vf >= 2)
+            ovg_inject(c, fn, ov_pld ? phys_overlap_pld : phys_overlap);
+        phys_verify(c, fn, f_9748c0_orig, "Overlap", 5);
+        ovg_report();
         return;
     }
     if (phys_ic_on < 0)
@@ -9945,10 +10640,38 @@ void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQuer
 #ifdef MINA_PROBE
     pr_probe(c, 40, "PhysicsManager::Overlap", phys_overlap0);
 #else
-    if (ov_pld)
-        phys_overlap_pld(c, 0);
-    else
-        phys_overlap(c, 0);
+    if (ovg_ab) {
+        /* turns of 64 calls: the grid, the scan; instructions a call */
+        static uint32_t n;
+        static uint64_t ic[2], cn[2];
+        const int g = !((n++ >> 6) & 1);
+        ovg_icon = 1;
+        const uint64_t t0 = v3k_icount();
+        if (g)
+            (ov_pld ? phys_overlap_grid_pld : phys_overlap_grid)(c, 0);
+        else
+            (ov_pld ? phys_overlap_pld : phys_overlap)(c, 0);
+        ic[g] += v3k_icount() - t0;
+        ovg_icon = 0;
+        cn[g]++;
+        if ((n & 4095) == 0) {
+            rt_log("[ovgab] instructions per Overlap call (listeners' calls in): grid %.0f (%llu calls), scan %.0f (%llu calls)\n",
+                   cn[1] ? (double)ic[1] / cn[1] : 0.0, (unsigned long long)cn[1], cn[0] ? (double)ic[0] / cn[0] : 0.0,
+                   (unsigned long long)cn[0]);
+            rt_log("[ovgab] of it a call: grid: sync %.0f, gather %.0f, scan resumed %.0f (listeners' calls in), listeners %.0f; scan: listeners %.0f\n",
+                   cn[1] ? (double)ovg_ic[1][0] / cn[1] : 0.0, cn[1] ? (double)ovg_ic[1][1] / cn[1] : 0.0,
+                   cn[1] ? (double)ovg_ic[1][2] / cn[1] : 0.0, cn[1] ? (double)ovg_ic[1][3] / cn[1] : 0.0,
+                   cn[0] ? (double)ovg_ic[0][3] / cn[0] : 0.0);
+            memset(ovg_ic, 0, sizeof ovg_ic);
+            memset(ic, 0, sizeof ic);
+            memset(cn, 0, sizeof cn);
+        }
+        ovg_report();
+        return;
+    }
+    fn(c, 0);
+    if (ovg_on)
+        ovg_report();
 #endif
 }
 

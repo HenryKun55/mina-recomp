@@ -2194,6 +2194,9 @@ MEMTRACE = []   # (substring of a mangled name, kind)
 # (ARGs: the function's own registers, e.g. x19). NAME returns 0 to let the game's code go on from
 # ADDR, else it has done the work up to TARGET (a label of the same function) itself.
 HOOKS = {}
+# "storewatch ADDR" lines of the same file: every store of the function starting at ADDR also calls
+# ovg_note (recomp.h: the stores into PhysicsManager's slot pools, for Overlap's grid)
+STOREWATCH = set()
 
 
 def memtrace_kind(name):
@@ -2225,6 +2228,14 @@ def gen_function(prog, start, end, natives=(), timed=None, timed_calls=(), profi
                      % (cname(start), name, cname(start), native_ident(name)))
         else:
             code += "void %s(Ctx *c) { %s(c); }\n" % (cname(start), native_ident(name))
+    if start in STOREWATCH:
+        # its stores noted (ovg_note) as well as made
+        sizes = (8, 16, 32, 64, 128)
+        pre = "".join('#pragma push_macro("ST%d")\n#undef ST%d\n' % (z, z) for z in sizes)
+        pre += "".join("#define ST%d(a, v) do { const uint64_t sa_ = (a); rt_st%d(GA(sa_), (v)); ovg_note((uint32_t)sa_, %d); } while (0)\n"
+                       % (z, z, z // 8) for z in sizes)
+        post = "".join('#pragma pop_macro("ST%d")\n' % z for z in sizes)
+        code = pre + code + post
     mt = memtrace_kind(name)
     if mt is not None:
         # --memtrace: the call is a segment of the game thread's memory trace (kind 0), or
@@ -2443,7 +2454,9 @@ def main():
         with open(args.hooks) as f:
             for line in f:
                 line = line.split("#", 1)[0].split()
-                if len(line) >= 3:
+                if len(line) == 2 and line[0] == "storewatch":
+                    STOREWATCH.add(int(line[1], 16))
+                elif len(line) >= 3:
                     HOOKS[int(line[0], 16)] = (line[1], int(line[2], 16), line[3:])
     natives = set()
     for path in args.natives:

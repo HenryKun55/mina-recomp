@@ -224,6 +224,18 @@ static inline void rt_st128(uint8_t *p, V128 v) { MT_W(p, 16); memcpy(p, &v, 16)
 #define ST32(a, v) rt_st32(GA(a), (v))
 #define ST64(a, v) rt_st64(GA(a), (v))
 #define ST128(a, v) rt_st128(GA(a), (v))
+/* the stores of the functions runtime/hooks.txt marks "storewatch" (gen.py): those into
+ * PhysicsManager's slot pools mark the slot for Overlap's grid (game.c, MINA_OV_GRID) */
+extern uint32_t g_ovg_lo, g_ovg_span;
+void ovg_note_slow(uint32_t a, uint32_t n);
+static inline void ovg_note(uint32_t a, uint32_t n)
+{
+    /* (the store's last byte from the pools' lowest address: below their span + n - 1 when any
+     * byte is inside; span 0: no grid) */
+    const uint32_t span = g_ovg_span;
+    if (__builtin_expect(span != 0 && a + n - 1 - g_ovg_lo < span + n - 1, 0))
+        ovg_note_slow(a, n);
+}
 
 /* Host pointer of a guest address (for the runtime and the natives). */
 static inline void *G(uint64_t a) { return (void *)((uintptr_t)g_mem + (uint32_t)a); }
