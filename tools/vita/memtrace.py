@@ -2,6 +2,9 @@
 """Reads the game thread's memory trace (runtime/src/memtrace.c, a MINA_MEMTRACE build).
 
 memtrace.py TRACE segs                 per traced fixed update: each site's segments, words read / written
+memtrace.py TRACE pslot               PhysicsManager::Update's phase 3 (physupd.c, sites 0xf0b000..2): each live
+                                       slot's work by component; the components that move (ApplyMoveXY/Z) against
+                                       each other and the rest: the words they share
 memtrace.py TRACE rmp [k]              the tower remap prepass's first parts (site 0xf0a001) against what the prepass
                                        moves them ahead of or alongside: the words they would share (0: independent)
 memtrace.py TRACE block PATTERN [k]    the segments whose function's name contains PATTERN (e.g.
@@ -151,6 +154,49 @@ def main():
             for name, n in sorted(d.items(), key=lambda x: -x[1])[:k]:
                 if n:
                     print("%9d  %s" % (n, name[:110]))
+        return
+    if sys.argv[2] == "pslot":
+        # phase 3 of PhysicsManager::Update: a slot's segments (0xf0b000, its ApplyMoveXY 0xf0b001 and
+        # ApplyMoveZ 0xf0b002 nested, the rest of the slot after them) merged by component. A mover
+        # (one with an ApplyMove) against every other component of the frame: words one writes that
+        # the other reads or writes (either way: the order of the two would matter)
+        sites = {0xf0b000, 0xf0b001, 0xf0b002}
+        for fr in frames:
+            objs, movers = {}, set()
+            for sg in segs:
+                if sg.frame != fr or sg.site not in sites:
+                    continue
+                d = objs.setdefault(sg.obj, {})
+                for no, (r, w) in sg.pages.items():
+                    a = d.get(no, (0, 0))
+                    d[no] = (a[0] | r, a[1] | w)
+                if sg.site != 0xf0b000:
+                    movers.add(sg.obj)
+            if not movers:
+                continue
+            mm = mo = 0
+            mm_words = mo_words = 0
+            pairs = []
+            ml = sorted(movers)
+            for i, m in enumerate(ml):
+                for o, od in objs.items():
+                    if o == m or (o in movers and o < m):
+                        continue
+                    n = overlap(objs[m], od, 1, 0) + overlap(objs[m], od, 1, 1) + overlap(objs[m], od, 0, 1)
+                    if n:
+                        if o in movers:
+                            mm += 1
+                            mm_words += n
+                            pairs.append((n, m, o))
+                        else:
+                            mo += 1
+                            mo_words += n
+            print("frame %d: %d slots, %d movers; mover pairs sharing words %d (%d words), mover-other pairs %d (%d words)"
+                  % (fr, len(objs), len(movers), mm, mm_words, mo, mo_words))
+            for n, m, o in sorted(pairs, reverse=True)[:5]:
+                pages = sorted(no for no in objs[m] if no in objs[o] and
+                               (objs[m][no][1] & (objs[o][no][0] | objs[o][no][1]) or objs[m][no][0] & objs[o][no][1]))
+                print("   %#x / %#x: %d words, pages %s" % (m, o, n, " ".join("%#x" % (no << 12) for no in pages[:6])))
         return
     if sys.argv[2] == "rmp":
         # the tower remap's prepass (tower.c, rmp_prepass): each per-thing call's first part (site
