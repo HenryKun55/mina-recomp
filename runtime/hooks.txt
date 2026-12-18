@@ -2,3 +2,26 @@
 # RoomManager::UpdateState's last part, the spawn components outside the room's camera bounds culled
 # (runtime/src/roomcull.c): x19 the regions' list
 0x100a6b9d0 rm_cull_hook 0x100a6b984 x19
+# PhysicsManager's slots (Overlap's grid, game.c MINA_OV_GRID): the functions that write them
+# (MINA_SLOTWATCH's census, climb and tour); their stores mark the slot (recomp.h ovg_note)
+storewatch 0x10096fff4   # PhysicsManager::AllocPage
+storewatch 0x10096a77c   # PhysicsComponent::RecalcWorldTransform
+storewatch 0x100975814   # PhysicsManager::Register
+storewatch 0x10096db3c   # PhysicsComponent::ApplyMoveZ
+storewatch 0x10096acb4   # PhysicsComponent::PhysicsComponent
+storewatch 0x10096cf90   # PhysicsComponent::ApplyMoveXY
+storewatch 0x10096a9b4   # PhysicsComponent::~PhysicsComponent
+storewatch 0x10096bf2c   # PhysicsComponent::CalculatePushMove
+storewatch 0x100949324   # InteractComponent::GetInteractAABB
+storewatch 0x100722c64   # TowerScrollingBg::TowerScrollingBg
+storewatch 0x100978314   # PhysicsUtil::Create(GameAnim*, ...)
+storewatch 0x100978224   # PhysicsUtil::Create(ycAABB const&, ...)
+storewatch 0x1009bf8a0   # Pickup::Init
+storewatch 0x10070fc44   # TowerAttachmentDevice::TowerAttachmentDevice
+storewatch 0x100702fd4   # TowerAttachmentDevice::InitState
+storewatch 0x1004d7030   # DragonflyEnemy::UpdateCollideShape
+storewatch 0x100903e08   # MovingPlatform::MovingPlatform
+storewatch 0x10057f940   # Boat::Boat
+storewatch 0x100986fc0   # CombatManager::RegisterDefense
+storewatch 0x100986ec4   # CombatManager::RegisterAttack
+storewatch 0x100a30dfc   # Player::Player (its shape's box; census with every verify on, tour)
