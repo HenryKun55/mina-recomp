@@ -25,3 +25,4 @@ storewatch 0x10057f940   # Boat::Boat
 storewatch 0x100986fc0   # CombatManager::RegisterDefense
 storewatch 0x100986ec4   # CombatManager::RegisterAttack
 storewatch 0x100a30dfc   # Player::Player (its shape's box; census with every verify on, tour)
+storewatch 0x10066e660   # ShipIntroBossArm::ApplySpline (+0x10/+0x14/+0x18; extra/introSea's census)
