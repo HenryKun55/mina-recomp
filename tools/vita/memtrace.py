@@ -302,7 +302,9 @@ def main():
                         units.append([sg.site, sg.obj, {}, 0])
                     elif sg.site in (ITEX, IVERT) or (sg.kind == 2 and sg.site in (URF, SET)):
                         if units and units[-1][0] in (URF, SET):
-                            if sg.site in (ITEX, IVERT):
+                            # (the recompiled UpdateRenderFrame calls them each time; they return at once on
+                            # the frame's flag 4 / 2: a frame set up is one where they write)
+                            if sg.site in (ITEX, IVERT) and any(w for r, w in sg.pages.values()):
                                 units[-1][3] |= 1 if sg.site == ITEX else 2
                         else:
                             units.append([sg.site, sg.obj, {}, 0])
@@ -327,21 +329,32 @@ def main():
                 serial = dup or nset or tex or vert
                 stats["serial updates" if serial else "parallel updates"] += 1
                 stats["serial calls" if serial else "parallel calls"] += len(us)
-                if serial:
-                    continue
-                for x, u in enumerate(us):
+                # as game.c's tower_full runs them: the calls are put off until the first Set, call with
+                # InitTexture / InitVerts, or anim called again (T); those put off run there (in order if
+                # T is one of those, else at the end on two cores); from T on, all in their places
+                seen, T = set(), len(units)
+                for y, o in enumerate(units):
+                    if o[0] == SET or (o[0] == URF and (o[3] or o[1] in seen)):
+                        T = y
+                        break
+                    if o[0] == URF:
+                        seen.add(o[1])
+                head = units[:T]
+                put_off = [u for u in head if u[0] == URF]
+                stats["put off" if not serial else "put off before a serial one"] += len(put_off)
+                for u in put_off:
                     for no, (r, w) in u[2].items():
                         for a in words(no, w):
                             if u[1] <= a < u[1] + 0x400:
                                 own_w += 1
                             else:
                                 other_w += 1
-                    ux = units.index(u)
-                    for y, o in enumerate(units):
+                    ux = head.index(u)
+                    for y, o in enumerate(head):
                         if o is u:
                             continue
                         if o[0] == URF:
-                            if y < ux:
+                            if y < ux or serial:
                                 continue
                             sh = set(shared(u[2], o[2]) + shared(o[2], u[2]))
                             if sh:
@@ -349,17 +362,19 @@ def main():
                         elif y > ux:
                             sh = set(shared(u[2], o[2]))
                             if sh:
-                                later["the loop's own code"] += len(sh)
+                                later["the loop's own code" + (" (before a serial one)" if serial else "")] += len(sh)
                         else:
                             continue
                         for a in sh:
                             hot[a] += 1
         print("%(updates)d Updates where something moved traced, %(calls)d UpdateRenderFrame calls, %(sets)d palette Sets, "
-              "%(init texture)d calls with InitTexture, %(init verts)d with InitVerts" % stats)
+              "%(init texture)d calls with InitTexture writing, %(init verts)d with InitVerts writing" % stats)
         print("run as the game's (an anim twice, a Set, a frame set up): %d Updates (%d calls); the others: %d Updates (%d calls)"
               % (stats["serial updates"], stats["serial calls"], stats["parallel updates"], stats["parallel calls"]))
-        print("in the others, words the calls write: %d in their own anim (obj .. +0x400), %d elsewhere" % (own_w, other_w))
-        for title, d in (("in the others, moved after the loop's code: words shared", later),
+        print("calls put off: %d in the others (to two cores), %d before the first serial one of an Update (run in order there)"
+              % (stats["put off"], stats["put off before a serial one"]))
+        print("words the calls put off write: %d in their own anim (obj .. +0x400), %d elsewhere" % (own_w, other_w))
+        for title, d in (("the calls put off, moved after the loop's code: words shared", later),
                          ("in the others, alongside each other: words shared", along)):
             print("\n== %s: %d" % (title, sum(d.values())))
             for name, n in sorted(d.items(), key=lambda x: -x[1]):
