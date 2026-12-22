@@ -948,6 +948,15 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     g_game_stage = 2;
     extern int g_lk_ab;
     const uint64_t lk_i0 = g_lk_ab ? v3k_icount() : 0;
+#if defined(MINA_PROFILE)
+    /* MINA_CP_FIXED=1 (and MINA_CP=-1, the icount Vita3K): each fixed update a call profile window,
+     * by turns counted and not: the game thread's costs per fixed update, self and inclusive */
+    static int cpf = -1;
+    if (cpf < 0)
+        cpf = getenv("MINA_CP_FIXED") != NULL;
+    int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
+    if (!(cpf && cp_window(c, "Game::FixedUpdate", f_99f430_orig)))
+#endif
     f_99f430_orig(c);
     if (g_lk_ab) {
         void lk_ab_game(uint64_t n);
