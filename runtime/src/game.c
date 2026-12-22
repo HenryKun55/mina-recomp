@@ -5400,18 +5400,33 @@ static inline uint32_t tf_mod(uint32_t m, uint32_t w)
     return (w & (uint32_t)((int32_t)m >> 31)) + m;
 }
 enum { PAL_TABLE = 0x1ddebb0u };
+#ifdef MINA_MEMTRACE
+/* (a memory trace: each callee a segment of its own: UpdateRenderFrame 0xf0c001, ycPaletteTexture::Set
+ * 0xf0c002, the anim or palette texture as its object; memtrace.py TRACE urf) */
+void mt_enter(uint32_t site, int kind, uint64_t obj, uint64_t sp);
+void mt_leave(int kind);
+#define TF_IN(k, o) mt_enter(0xf0c000u + (k), 0, (o), sp)
+#define TF_OUT() mt_leave(0)
+#else
+#define TF_IN(k, o) ((void)0)
+#define TF_OUT() ((void)0)
+#endif
 static inline void tf_set(Ctx *c, uint64_t sp, uint64_t a0, uint64_t a1)
 {
+    TF_IN(2, a0);
     c->x[0] = a0;
     c->x[1] = a1;
     c->sp = sp;
     f_1b4914(c);
+    TF_OUT();
 }
 static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
 {
+    TF_IN(1, a0);
     c->x[0] = a0;
     c->sp = sp;
     f_d3d2c(c);
+    TF_OUT();
 }
 /* 1: done; 0: a path left to the original (the +0x7d0 link of the second tower, no manager) */
 static uint64_t tf_searched;    /* (MINA_TOWER_STATS: the anims called twice in a row, after the frame search and the quarter) */

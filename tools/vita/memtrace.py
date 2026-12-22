@@ -7,6 +7,9 @@ memtrace.py TRACE pslot               PhysicsManager::Update's phase 3 (physupd.
                                        each other and the rest: the words they share
 memtrace.py TRACE rmp [k]              the tower remap prepass's first parts (site 0xf0a001) against what the prepass
                                        moves them ahead of or alongside: the words they would share (0: independent)
+memtrace.py TRACE urf [k]              TowerScrollingBg::Update's UpdateRenderFrame calls (sites 0xf0c001/2):
+                                       moved after the loop and alongside each other, the words they would
+                                       share; where they write (their anim or elsewhere)
 memtrace.py TRACE block PATTERN [k]    the segments whose function's name contains PATTERN (e.g.
                                        ycRenderPass::Update) against every other segment of the same
                                        traced frames: words the block reads that another writes (RAW if
@@ -241,6 +244,102 @@ def main():
             print("\n== %s: %d" % (title, sum(d.values())))
             for name, n in sorted(d.items(), key=lambda x: -x[1])[:k]:
                 print("%9d  %s" % (n, name[:110]))
+        return
+    if sys.argv[2] == "urf":
+        # TowerScrollingBg::Update's calls where something moved (game.c, tower_full, a MINA_MEMTRACE
+        # build): its UpdateRenderFrame calls (site 0xf0c001, the anim the object), its palette Sets
+        # (0xf0c002) and its own code between them (0x721e44). Could the UpdateRenderFrames run after
+        # the loop, two at a time? Against what each would be moved after (the loop's code and Sets after
+        # it in the same Update) and alongside (the other UpdateRenderFrames): words it writes that the
+        # other reads or writes, words it reads that the other writes. And where an UpdateRenderFrame
+        # writes: its own anim (obj .. obj + 0x400) or elsewhere (by page, with how many calls write it)
+        k = int(sys.argv[3]) if len(sys.argv) > 3 else 15
+        UPD, URF, SET = 0x721e44, 0xf0c001, 0xf0c002
+        nspan = nurf = nset = 0
+        own_w = other_w = 0
+        later, along = defaultdict(int), defaultdict(int)
+        pages_w = defaultdict(lambda: [0, 0])       # page: words written outside the own anim, calls
+        hot = defaultdict(int)                       # word address: calls sharing it (conflicts)
+        clean = 0
+        def words(pg, mask):
+            out = []
+            while mask:
+                b = mask & -mask
+                out.append((pg << 12) + (b.bit_length() - 1) * 4)
+                mask ^= b
+            return out
+        def shared(a, b):
+            """word addresses a writes that b reads or writes, or a reads that b writes"""
+            out = []
+            for no, (ar, aw) in a.pages.items():
+                if no in b.pages:
+                    br, bw = b.pages[no]
+                    m = (aw & (br | bw)) | (ar & bw)
+                    if m:
+                        out += words(no, m)
+            return out
+        for fr in frames:
+            fs = sorted((s for s in segs if s.frame == fr), key=lambda s: s.seq)
+            i = 0
+            while i < len(fs):
+                if not (fs[i].site == UPD and fs[i].kind == 0):
+                    i += 1
+                    continue
+                j = i + 1
+                while j < len(fs) and (fs[j].site in (URF, SET) or (fs[j].site == UPD and fs[j].kind == 2)):
+                    j += 1
+                span = fs[i:j]
+                i = j
+                us = [s for s in span if s.site == URF]
+                if not us:
+                    continue
+                nspan += 1
+                nurf += len(us)
+                nset += sum(1 for s in span if s.site == SET)
+                for u in us:
+                    bad = 0
+                    for no, (r, w) in u.pages.items():
+                        for a in words(no, w):
+                            if u.obj <= a < u.obj + 0x400:
+                                own_w += 1
+                            else:
+                                other_w += 1
+                                pages_w[no][0] += 1
+                        if w and not (u.obj >> 12 <= no <= (u.obj + 0x400) >> 12):
+                            pages_w[no][1] += 1
+                    for o in span:
+                        if o is u:
+                            continue
+                        if o.site == URF:
+                            if o.seq < u.seq:
+                                continue
+                            sh = shared(u, o) + shared(o, u)
+                            if sh:
+                                along["UpdateRenderFrame / UpdateRenderFrame"] += len(set(sh))
+                        elif o.seq > u.seq:
+                            sh = shared(u, o)
+                            if sh:
+                                later["the loop's own code" if o.site == UPD else "ycPaletteTexture::Set"] += len(set(sh))
+                        else:
+                            continue
+                        for a in set(sh):
+                            hot[a] += 1
+                        bad += len(sh)
+                    clean += bad == 0
+        print("%d Updates where something moved traced, %d UpdateRenderFrame calls (%d sharing nothing), %d palette Sets"
+              % (nspan, nurf, clean, nset))
+        print("words UpdateRenderFrame writes: %d in its own anim (obj .. +0x400), %d elsewhere" % (own_w, other_w))
+        for title, d in (("moved after the loop's code and Sets: words shared", later),
+                         ("alongside each other: words shared", along)):
+            print("\n== %s: %d" % (title, sum(d.values())))
+            for name, n in sorted(d.items(), key=lambda x: -x[1]):
+                print("%9d  %s" % (n, name))
+        print("\n== pages written outside the own anim (words, calls)")
+        for no, (n, c) in sorted(pages_w.items(), key=lambda x: -x[1][1])[:k]:
+            print("  %#010x  %7d words  %6d calls" % (no << 12, n, c))
+        print("\n== the words shared most (calls)")
+        for a, n in sorted(hot.items(), key=lambda x: -x[1])[:k]:
+            print("  %#010x  %d" % (a, n))
         return
     raise SystemExit(__doc__)
 

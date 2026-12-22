@@ -714,12 +714,87 @@ void mt_access(const void *p, unsigned n, int write);
  * traced climbs). MINA_NO_TOWER_RMP=1 turns it off (the calls exactly as before), as do
  * MINA_NO_TOWER_REMAP and MINA_VERIFY_TOWER_REMAP. MINA_VERIFY_TOWER_RMP=1:
  * each call checks that its slot, thing, entity, kind and position are those the prepass used and
- * that the entity holds that position. */
+ * that the entity holds that position.
+ * The bit 0 calls (remap_wrap: 0x2f, and 0x82f when the set moves, each with its thing's
+ * RefreshWorldTransform) too: their first part (the shift, the wrap, their RefreshWorldTransforms)
+ * from the slot's flags as the loop will pass them (bit 11 when the shift is not 0: the loop sets it
+ * before the call and clears it after) and the entity's position as it is at the loop's first call.
+ * memtrace.py TRACE rmp (both kinds' first parts site 0xf0a001): the one word a bit 0 first part
+ * reads that the loop writes ahead of it is that flags word (written again right after the call),
+ * which the prepass works out as the loop will; nothing else shared. MINA_NO_TOWER_RMP_WRAP=1: the
+ * bit 0 calls in their place (bit 6's still first). */
+/* ---- the flags with bit 0 and bit 3 and none of 4, 6, 7, 8, 10 (and bit 11 only without bit 9): 0x2f
+ * (~40 calls a fixed update in the climb) and, when the set moves (a shift: bit 11 set by the set's
+ * loop), 0x82f (~36, each with its thing's RefreshWorldTransform: the most of the "others" in the
+ * heavy stretch). With bit 11 the shift (x4) added to the thing's position (T+0xdc..+0xe4: x + sx,
+ * y + sy, z + sz), the three set at T+0x9c (the game copies T+0x80..+0x9c back as they were) and T's
+ * RefreshWorldTransform (x1 = C). Then x (that one, or T+0xdc's without bit 11) wrapped into [lo, hi)
+ * (s0, s1): fmodf(x - lo, hi - lo) plus hi when below zero (or unordered), else lo; not the same: x
+ * and the same y, z set at T+0x9c and RefreshWorldTransform again (x1 as the last call left it). Then
+ * the 0x20c case's part with that x. The recompiled original (0x100721200..0x721490) the same way: its
+ * loads, compares and stores in its order; x0, x1 at the end as its. In a MINA_MEMTRACE build the part
+ * up to the 0x20c case's is a segment of its own (site 0xf0a001, as bit 6's first part), the rest
+ * another (0xf0a003). */
+typedef struct {
+    uint32_t T, shift, moved;
+    float xs, xf;          /* x after the shift (or as it was), x at the end */
+    uint32_t ys, zs;       /* y, z after the shift (or as they were) */
+} WrapPos;
+static inline int remap_is_wrap(uint32_t fl)
+{
+    return (fl & 0x9) == 0x9 && !(fl & (0x10 | 0x40 | 0x80 | 0x100 | 0x400)) && (fl & 0xa00) != 0xa00;
+}
+/* (pure: reads only) */
+static void wrap_pos(uint8_t *gm_, uint32_t T, float lo, float hi, uint32_t fl, uint32_t V, WrapPos *w)
+{
+    w->T = T;
+    w->shift = (fl & 0x800) != 0;
+    w->xs = u2f(rt_ld32(GP(T + 220)));
+    w->ys = rt_ld32(GP(T + 224));
+    w->zs = rt_ld32(GP(T + 228));
+    if (w->shift) {
+        w->zs = f2u(u2f(w->zs) + u2f(rt_ld32(GP(V + 8))));
+        w->xs = w->xs + u2f(rt_ld32(GP(V)));
+        w->ys = f2u(u2f(w->ys) + u2f(rt_ld32(GP(V + 4))));
+    }
+    const float r = rm_fmod(w->xs - lo, hi - lo);
+    const float xw = r + (!(pos_nz(r) || is_zero(r)) ? hi : lo);
+    w->moved = !(xw == w->xs);
+    w->xf = w->moved ? xw : w->xs;
+}
+/* the stores and RefreshWorldTransforms (c: sp the call's; x1 in: C; out: as the last call left it) */
+static void wrap_apply(Ctx *c, uint8_t *gm_, uint32_t C, const WrapPos *w, const char *tag)
+{
+    const uint64_t sp = c->sp;
+    c->x[1] = C;
+    for (int k = 0; k < 2; k++) {
+        if (!(k ? w->moved : w->shift))
+            continue;
+        const float x = k ? w->xf : w->xs;
+        rt_st32(GP(w->T + 160), w->ys);
+        rt_st32(GP(w->T + 164), w->zs);
+        rt_st32(GP(w->T + 156), f2u(x));
+        c->x[0] = w->T;
+        c->sp = sp - 0xc0;
+        if (tag)
+            g_rwt_tag = tag;
+        f_1cb43c(c);
+        if (tag)
+            g_rwt_tag = NULL;
+        c->sp = sp;
+    }
+}
 enum { RMP_MAX = 1024, RMP_CHUNK = 4, RMP_HASH = 4096 };
-typedef struct { uint32_t F, C, T, b6, moved; float xn, y2, z2; } RmpRec;
+typedef struct {
+    uint32_t F, C, T, b6, moved;
+    float xn, y2, z2;      /* (bit 6) */
+    uint32_t wrap;         /* (bit 0: its position, x1 after its RefreshWorldTransforms) */
+    WrapPos w;
+    uint64_t x1;
+} RmpRec;
 static RmpRec rmp_rec[RMP_MAX];
 static uint16_t rmp_job[RMP_MAX];
-static int rmp_jobs, rmp_on = -1, rmp_verify;
+static int rmp_jobs, rmp_on = -1, rmp_verify, rmp_wrap;
 static uint32_t rmp_sets, rmp_used, rmp_calls, rmp_moved, rmp_checked, rmp_bad;
 static uint32_t rmp_hkey[RMP_HASH], rmp_hgen[RMP_HASH], rmp_gen;
 void rt_par_run(Ctx *c, void (*fn)(Ctx *c, int i, int thr), int n, int kind);
@@ -732,7 +807,9 @@ static int rmp_init(void)
         rmp_on = !getenv("MINA_NO_TOWER_RMP") && !getenv("MINA_NO_TOWER_REMAP") && !getenv("MINA_VERIFY_TOWER_REMAP");
 #endif
         rmp_verify = rmp_on && getenv("MINA_VERIFY_TOWER_RMP") != NULL;
-        rt_log("[tower] remapped things' world transforms: %s\n", !rmp_on ? "in their calls" : rmp_verify ? "first, on two cores (verified)" : "first, on two cores");
+        rmp_wrap = rmp_on && getenv("MINA_NO_TOWER_RMP_WRAP") == NULL;
+        rt_log("[tower] remapped things' world transforms: %s%s\n", !rmp_on ? "in their calls" : rmp_verify ? "first, on two cores (verified)" : "first, on two cores",
+               rmp_on && !rmp_wrap ? " (bit 6 only)" : "");
     }
     return rmp_on;
 }
@@ -743,7 +820,13 @@ static void rmp_unit(Ctx *c, int i, int thr)
     const uint64_t sp = c->sp;
     const int end = (i + 1) * RMP_CHUNK < rmp_jobs ? (i + 1) * RMP_CHUNK : rmp_jobs;
     for (int k = i * RMP_CHUNK; k < end; k++) {
-        const RmpRec *r = &rmp_rec[rmp_job[k]];
+        RmpRec *r = &rmp_rec[rmp_job[k]];
+        if (r->wrap) {
+            c->sp = sp;
+            wrap_apply(c, gm_, r->C, &r->w, NULL);
+            r->x1 = c->x[1];
+            continue;
+        }
         stf(r->T + 160, r->y2);
         stf(r->T + 164, r->z2);
         stf(r->T + 156, r->xn);
@@ -778,16 +861,22 @@ static uint32_t rmp_find(uint8_t *gm_, uint32_t O)
     }
     return 0;
 }
+static uint32_t rmp_why[6];   /* (MINA_VERIFY_TOWER_RMP: why a set was not done first) */
 static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
 {
     rmp_armed = 0;
     rmp_n = rmp_cur = rmp_jobs = 0;
     rmp_sets++;
     const uint32_t S = rmp_find(gm_, O);
-    if (!S)
+    if (!S) {
+        rmp_why[0]++;
         return;
+    }
     const uint64_t l1 = rt_ld64(GP(S + 248)), l2 = rt_ld64(GP(S + 256));
     const float lo = c->v[0].f[0], hi = c->v[1].f[0];
+    /* the set's loop sets bit 11 in each slot's flags for its call when the shift (x4) is not 0 */
+    const uint32_t V = (uint32_t)c->x[4];
+    const uint32_t x27 = is_zero(ldf(V + 8)) && ldf(V + 4) == 0.0f && ldf(V) == 0.0f ? 0u : 0x800u;
     if (++rmp_gen == 0) {
         memset(rmp_hgen, 0, sizeof rmp_hgen);
         rmp_gen = 1;
@@ -795,29 +884,46 @@ static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
     int n = 0, jobs = 0;
     for (uint32_t pg = (uint32_t)rt_ld64(GP(S + 296)); pg; pg = (uint32_t)rt_ld64(GP(pg + 8))) {
         const uint64_t cnt = rt_ld64(GP(pg + 16));
-        if (!cnt)
+        if (!cnt) {
+            rmp_why[1]++;
             return;
+        }
         for (uint64_t i = 0; i < cnt; i++) {
             const uint32_t e = (uint32_t)(pg + l1 + l2 * i);
             const uint64_t C = rt_ld64(GP(e));
-            if (!C || n == RMP_MAX)
+            if (!C || n == RMP_MAX) {
+                rmp_why[C ? 3 : 2]++;
                 return;
+            }
             RmpRec *r = &rmp_rec[n++];
             r->F = e + 24;
             r->C = (uint32_t)C;
-            r->b6 = (rt_ld32(GP(e + 24)) & 0x40) != 0;
+            const uint32_t fl = rt_ld32(GP(e + 24)) | x27;
+            r->b6 = (fl & 0x40) != 0;
+            r->wrap = rmp_wrap && !r->b6 && remap_is_wrap(fl);
             r->moved = 0;
-            if (!r->b6)
+            if (!r->b6 && !r->wrap)
                 continue;
             r->T = lp(C + 16);
             uint32_t h = (r->T * 2654435761u) >> 20;
             while (rmp_hgen[h] == rmp_gen) {
-                if (rmp_hkey[h] == r->T)
+                if (rmp_hkey[h] == r->T) {
+                    rmp_why[4]++;
                     return;            /* (two calls with one entity) */
+                }
                 h = (h + 1) & (RMP_HASH - 1);
             }
             rmp_hgen[h] = rmp_gen;
             rmp_hkey[h] = r->T;
+            if (r->wrap) {
+                wrap_pos(gm_, r->T, lo, hi, fl, V, &r->w);
+                r->x1 = r->C;
+                if (r->w.shift || r->w.moved) {
+                    r->moved = 1;
+                    rmp_job[jobs++] = (uint16_t)(n - 1);
+                }
+                continue;
+            }
             rm_pos_v(gm_, O, lo, hi, ldf(e + 28), ldf(e + 32), ldf(e + 36), &r->xn, &r->y2, &r->z2);
             if (!(ldf(r->T + 220) == r->xn)) {
                 r->moved = 1;
@@ -825,14 +931,17 @@ static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
             }
         }
     }
-    if (!n || rmp_rec[0].F != F)
+    if (!n || rmp_rec[0].F != F) {
+        rmp_why[5]++;
         return;
+    }
     rmp_used++;
     rmp_calls += (uint32_t)n;
     rmp_moved += (uint32_t)jobs;
     if (rmp_verify && rmp_sets % 256 == 0)
-        rt_log("[verify] tower remap prepass: %u sets, %u done first (%u calls, %u moved); %u calls checked, %u differ\n", rmp_sets,
-               rmp_used, rmp_calls, rmp_moved, rmp_checked, rmp_bad);
+        rt_log("[verify] tower remap prepass: %u sets, %u done first (%u calls, %u moved); not: no list %u, an empty page %u, an empty slot %u, "
+               "too many %u, two calls with one entity %u, not the first slot %u; %u calls checked, %u differ\n", rmp_sets, rmp_used, rmp_calls,
+               rmp_moved, rmp_why[0], rmp_why[1], rmp_why[2], rmp_why[3], rmp_why[4], rmp_why[5], rmp_checked, rmp_bad);
     rmp_n = n;
     rmp_jobs = jobs;
     if (!jobs)
@@ -1217,75 +1326,78 @@ static void remap_common(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t C, uint32_t 
     c->x[1] = x1;
 }
 
-/* ---- the flags with bit 0 and bit 3 and none of 4, 6, 7, 8, 10, 11 (0x2f: ~40 calls a fixed update in
- * the climb, all of the "others"): the thing's x wrapped into [lo, hi) (s0, s1): fmodf(x - lo, hi - lo)
- * plus hi when below zero (or unordered), else lo. Not the x it has (T+0xdc): the three set at T+0x9c
- * (x, then T's +0xe0, +0xe4: the game's copies T+0x80..+0x9c back as they were) and T's
- * RefreshWorldTransform (x1 = C, as the game's); then the 0x20c case's part with that x (the x it
- * had when the same). The recompiled original (0x100721220..0x721490) the same way: its loads,
- * compares and stores; x0, x1 at the end as its. */
-static float remap_wrap_x(uint8_t *gm_, const Ctx *c, uint32_t T, int *moved)
-{
-    const float x = ldf(T + 220), lo = c->v[0].f[0], hi = c->v[1].f[0];
-    const float r = rm_fmod(x - lo, hi - lo);
-    const float xw = r + (!(pos_nz(r) || is_zero(r)) ? hi : lo);
-    *moved = !(xw == x);
-    return *moved ? xw : x;
-}
-static void remap_wrap(Ctx *c, uint8_t *gm_)
+/* (pre: its first part done by the prepass, x1 as its last RefreshWorldTransform left it) */
+static void remap_wrap(Ctx *c, uint8_t *gm_, const WrapPos *pre, uint64_t pre_x1)
 {
     const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1], F = (uint32_t)c->x[3];
-    const uint32_t T = lp(C + 16);
-    int moved;
-    const float x = remap_wrap_x(gm_, c, T, &moved);
-    if (moved) {
-        const uint32_t y = rt_ld32(GP(T + 224)), z = rt_ld32(GP(T + 228));
-        rt_st32(GP(T + 160), y);
-        rt_st32(GP(T + 164), z);
-        stf(T + 156, x);
-        const uint64_t sp = c->sp;
-        c->x[0] = T;
-        c->x[1] = C;
-        c->sp = sp - 0xc0;
-        g_rwt_tag = "TowerScrollingBg::ApplyPositionRemapping (native, bit 0)";
-        f_1cb43c(c);
-        g_rwt_tag = NULL;
-        c->sp = sp;
-    } else
-        c->x[1] = C;
+    float x;
+    if (pre) {
+        x = pre->xf;
+        c->x[1] = pre_x1;
+    } else {
+        RM_IN(1, lp(C + 16));
+        WrapPos w;
+        wrap_pos(gm_, lp(C + 16), c->v[0].f[0], c->v[1].f[0], rt_ld32(GP(F)), (uint32_t)c->x[4], &w);
+        wrap_apply(c, gm_, C, &w, "TowerScrollingBg::ApplyPositionRemapping (native, bit 0)");
+        x = w.xf;
+        RM_OUT();
+    }
+    RM_IN(3, C);
     remap_common(c, gm_, O, C, F, x);
+    RM_OUT();
 }
 /* MINA_VERIFY_TOWER_REMAP for it: the native's outcome worked out from the same memory, the game's
- * code run (its RefreshWorldTransform recorded), then compared: T+0x9c..+0xa8 (when moved), the
- * RefreshWorldTransform call (one, on T, only when moved), C+0x15c */
-static void remap_wrap_verify(Ctx *c, uint32_t *checked, uint32_t *bad)
+ * code run (its RefreshWorldTransforms recorded), then compared: T+0x9c..+0xa8 (when set), the
+ * RefreshWorldTransform calls (on T: one for the shift, one when wrapped), C+0x15c */
+static void remap_wrap_verify(Ctx *c, uint32_t *checked, uint32_t *bad, uint32_t *shifted, uint32_t *wrapped)
 {
     GM_BEGIN;
-    const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1];
-    const uint32_t T = lp(C + 16);
-    int moved;
-    const float x = remap_wrap_x(gm_, c, T, &moved);
-    const int32_t side = remap_side(gm_, O, x);
-    const uint32_t y = rt_ld32(GP(T + 224)), z = rt_ld32(GP(T + 228));
+    const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1], F = (uint32_t)c->x[3];
+    WrapPos w;
+    wrap_pos(gm_, lp(C + 16), c->v[0].f[0], c->v[1].f[0], rt_ld32(GP(F)), (uint32_t)c->x[4], &w);
+    const int32_t side = remap_side(gm_, O, w.xf);
     g_rm_n = 0;
     g_rm_on = 1;
     f_721200_orig(c);
     g_rm_on = 0;
     (*checked)++;
+    *shifted += w.shift;
+    *wrapped += w.moved;
     uint32_t nr = 0, other = 0;
     for (uint32_t k = 0; k < g_rm_n && k < 64; k++)
         if (g_rm_ev[k].k == 'R')
-            nr += g_rm_ev[k].a == T ? 1 : 0, other += g_rm_ev[k].a != T;
+            nr += g_rm_ev[k].a == w.T ? 1 : 0, other += g_rm_ev[k].a != w.T;
     const char *why = NULL;
     if ((int32_t)rt_ld32(GP(C + 348)) != side)
         why = "the side";
-    else if (nr != (uint32_t)moved || other)
+    else if (nr != w.shift + w.moved || other)
         why = "RefreshWorldTransform";
-    else if (moved && (rt_ld32(GP(T + 156)) != f2u(x) || rt_ld32(GP(T + 160)) != y || rt_ld32(GP(T + 164)) != z))
+    else if ((w.shift || w.moved) &&
+             (rt_ld32(GP(w.T + 156)) != f2u(w.xf) || rt_ld32(GP(w.T + 160)) != w.ys || rt_ld32(GP(w.T + 164)) != w.zs))
         why = "the position";
     if (why && ++*bad <= 10)
-        rt_log("[verify] tower remap (bit 0) differs: %s: tower %#x thing %#x x %#x moved %d side %d / the game's %d, %u RefreshWorldTransform\n",
-               why, O, C, f2u(x), moved, side, (int32_t)rt_ld32(GP(C + 348)), nr);
+        rt_log("[verify] tower remap (bit 0) differs: %s: tower %#x thing %#x x %#x shift %u moved %u side %d / the game's %d, %u RefreshWorldTransform\n",
+               why, O, C, f2u(w.xf), w.shift, w.moved, side, (int32_t)rt_ld32(GP(C + 348)), nr);
+}
+
+/* MINA_VERIFY_TOWER_RMP for a bit 0 call done first: its slot's thing's entity the prepass's; set
+ * (shift or wrapped): the entity holds what the prepass set; not: worked out again now, the same */
+static void rmp_wrap_check(Ctx *c, uint8_t *gm_, const RmpRec *pre)
+{
+    const uint32_t C = (uint32_t)c->x[1], F = (uint32_t)c->x[3], T = lp(C + 16);
+    const WrapPos *w = &pre->w;
+    int ok = w->T == T;
+    if (ok && (w->shift || w->moved))
+        ok = rt_ld32(GP(T + 156)) == f2u(w->xf) && rt_ld32(GP(T + 160)) == w->ys && rt_ld32(GP(T + 164)) == w->zs;
+    else if (ok) {
+        WrapPos now;
+        wrap_pos(gm_, T, c->v[0].f[0], c->v[1].f[0], rt_ld32(GP(F)), (uint32_t)c->x[4], &now);
+        ok = !now.shift && !now.moved && f2u(now.xf) == f2u(w->xf);
+    }
+    rmp_checked++;
+    if (!ok && ++rmp_bad <= 10)
+        rt_log("[verify] tower remap prepass differs (bit 0): thing %#x entity %#x/%#x x %#x shift %u moved %u\n", C, T, w->T, f2u(w->xf), w->shift,
+               w->moved);
 }
 
 void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrollingInfoRK6ycVec3RjS6_(Ctx *c)
@@ -1302,14 +1414,14 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
     const uint32_t fl = rt_ld32(GP(F));
     const int common = on && (fl & 0x8) && !(fl & (0x1 | 0x10 | 0x40 | 0x80 | 0x100 | 0x800));
     const int b6 = on && (fl & 0x40);
-    const int wrap = on && (fl & 0x9) == 0x9 && !(fl & (0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800));
-    static uint32_t checked6, bad6, checkedw, badw;
+    const int wrap = on && !b6 && remap_is_wrap(fl);
+    static uint32_t checked6, bad6, checkedw, badw, shw, mvw;
     if (verify) {
         all++;
         if (b6)
             remap_b6_verify(c, &checked6, &bad6);
         else if (wrap)
-            remap_wrap_verify(c, &checkedw, &badw);
+            remap_wrap_verify(c, &checkedw, &badw, &shw, &mvw);
         else if (common) {
             const int32_t mine = remap_side(gm_, O, ldf(lp(C + 16) + 220));
             f_721200_orig(c);
@@ -1328,8 +1440,8 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
                 break;
             }
         if (all % 4096 == 0) {
-            rt_log("[verify] tower remap: %u calls, %u of the 0x20c case checked, %u differ; %u of the bit 6 case checked, %u differ; %u of the bit 0 case checked, %u differ\n",
-                   all, checked, bad, checked6, bad6, checkedw, badw);
+            rt_log("[verify] tower remap: %u calls, %u of the 0x20c case checked, %u differ; %u of the bit 6 case checked, %u differ; %u of the bit 0 case checked (%u shifted, %u wrapped), %u differ\n",
+                   all, checked, bad, checked6, bad6, checkedw, shw, mvw, badw);
             for (int i = 0; i < N && cnt[i]; i++)
                 rt_log("[tower] remap flags %#x: %u calls\n", key[i], cnt[i]);
         }
@@ -1340,12 +1452,13 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
         rmp_prepass(c, gm_, O, F);
     if (rmp_cur < rmp_n) {
         const RmpRec *r = &rmp_rec[rmp_cur++];
-        if (r->F != F || r->C != C || r->b6 != (uint32_t)b6) {
-            rt_log("[tower] remap prepass: call %d is slot %#x thing %#x bit 6 %d, not %#x %#x %u\n", rmp_cur - 1, F, C, b6, r->F, r->C, r->b6);
+        if (r->F != F || r->C != C || r->b6 != (uint32_t)b6 || r->wrap != (uint32_t)(wrap && rmp_wrap)) {
+            rt_log("[tower] remap prepass: call %d is slot %#x thing %#x bit 6 %d bit 0 %d, not %#x %#x %u %u\n", rmp_cur - 1, F, C, b6, wrap,
+                   r->F, r->C, r->b6, r->wrap);
             if (rmp_jobs)       /* (some world transforms already done: the calls cannot be made as the game's) */
                 rt_fatal("tower remap prepass: the calls are not the slots it walked");
             rmp_n = 0;
-        } else if (b6)
+        } else if (b6 || r->wrap)
             pre = r;
     }
     const uint64_t ti = g_ts_on > 0 ? v3k_icount() : 0;
@@ -1358,7 +1471,9 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
         return;
     }
     if (wrap) {
-        remap_wrap(c, gm_);
+        if (pre && rmp_verify)
+            rmp_wrap_check(c, gm_, pre);
+        remap_wrap(c, gm_, pre ? &pre->w : NULL, pre ? pre->x1 : 0);
         if (g_ts_on > 0) {
             g_ts[TS_OTHER]++;
             g_ts[TS_OTHER_I] += v3k_icount() - ti;
