@@ -170,6 +170,18 @@ static uint32_t g_frames_mono, g_fixed_mono;   /* the same, never reset (MINA_FP
  * each logged every 1200 (a comparison in the same place, on the console). */
 static int g_ahead = 1;
 #define AHEAD(p) __builtin_prefetch(p)
+/* MINA_CORE_PLD=1 (opt-in, to measure on the console): in the update queue, CombatCore::Update's
+ * whole core (0x290 bytes) asked for two items ahead, and one item ahead its two shapes (attack
+ * +0xd0: 0x260 bytes, defense +0xd8: 0x1c0), line by line (32 bytes, the Cortex-A9's).
+ * MINA_RWT_PLD=1: in ycEntity::RefreshWorldTransform's loop over the components, the next
+ * component's lines (its flags, vtable, and what GameAnim::RecalcWorldTransform reads first).
+ * Hints only (PLD, no fault, no write): the same results by construction. */
+static int g_core_pld, g_rwt_pld;
+static inline void ahead_range(const uint8_t *p, uint32_t n)
+{
+    for (uint32_t o = 0; o < n; o += 32)
+        AHEAD(p + o);
+}
 static void ahead_ab(uint64_t step_us)
 {
     static int ab = -1;
@@ -178,6 +190,11 @@ static void ahead_ab(uint64_t step_us)
     if (ab < 0) {
         ab = getenv("MINA_AB") != NULL;
         g_ahead = getenv("MINA_NO_AHEAD") == NULL;
+        g_core_pld = getenv("MINA_CORE_PLD") != NULL;
+        g_rwt_pld = getenv("MINA_RWT_PLD") != NULL;
+        rt_log("[pld] prefetch %s; CombatCore's core and shapes ahead (MINA_CORE_PLD) %s; the next component in "
+               "RefreshWorldTransform (MINA_RWT_PLD) %s\n", g_ahead ? "on" : "off (MINA_NO_AHEAD)",
+               g_core_pld ? "on" : "off", g_rwt_pld ? "on" : "off");
     }
     if (!ab)
         return;
@@ -2688,6 +2705,13 @@ static void refresh_world_transform(Ctx *c)
     for (uint64_t page = lp(E + 0x38); page; page = lp(page + 0x8)) {
         for (uint32_t i = 0; i < lp(page + 0x10); i++) {
             const uint64_t comp = lp(page + 0x18 + 8 * (uint64_t)i);
+            if (g_rwt_pld && i + 1 < lp(page + 0x10)) {
+                /* (MINA_RWT_PLD) the next component: its vtable and flags, GameAnim's first lines */
+                const uint8_t *nx = GP(lp(page + 0x18 + 8 * (uint64_t)(i + 1)));
+                static const uint16_t at[] = { 0x0, 0x18, 0x60, 0x80, 0xa0, 0x180, 0x1a0, 0x1c0, 0x1e0, 0x200, 0x248, 0x268, 0x2b8 };
+                for (unsigned k = 0; k < sizeof at / sizeof *at; k++)
+                    AHEAD(nx + at[k]);
+            }
             const uint64_t f = lp(comp + 0x18);
             if (!(f & 1) || (f & 0x3000) == 0x1000)
                 continue;
@@ -13703,13 +13727,33 @@ static inline void uq_ahead(uint8_t *gm_, uint64_t it)
         for (unsigned i = 0; i < sizeof at / sizeof *at; i++)
             AHEAD(GP(o + at[i]));
     } else if (fn == 0x1981fc4) {    /* CombatCore::Update */
-        static const uint16_t at[] = { 0x10, 0xc0, 0xd8, 0x1c8, 0x1e0, 0x268, 0x288 };
-        for (unsigned i = 0; i < sizeof at / sizeof *at; i++)
-            AHEAD(GP(o + at[i]));
+        if (g_core_pld) {
+            ahead_range(GP(o), 0x290);
+        } else {
+            static const uint16_t at[] = { 0x10, 0xc0, 0xd8, 0x1c8, 0x1e0, 0x268, 0x288 };
+            for (unsigned i = 0; i < sizeof at / sizeof *at; i++)
+                AHEAD(GP(o + at[i]));
+        }
     } else {
         AHEAD(GP(o));
         AHEAD(GP(o + 0x20));
     }
+}
+/* MINA_CORE_PLD: the next item, a CombatCore::Update (its core asked for an item before): its
+ * shapes (a plain read of the two pointers: nothing written) */
+static inline void uq_ahead_core(uint8_t *gm_, uint64_t it)
+{
+    if (rt_ld64(GP(it + 0x18)))
+        return;
+    const uint32_t mp = (uint32_t)L64(it + 8), k = mp >> 2 & 63;
+    if (uq_kind_mp[k] != mp || uq_kind_fn[k] != 0x1981fc4)
+        return;
+    const uint32_t o = (uint32_t)L64(it) + (uint32_t)((int32_t)(uint32_t)L64(it + 0x10) >> 1);
+    const uint32_t a = (uint32_t)L64(o + 0xd0), d = (uint32_t)L64(o + 0xd8);
+    if (a)
+        ahead_range(GP(a), 0x260);
+    if (d)
+        ahead_range(GP(d), 0x1c0);
 }
 /* MINA_PU_TIME=1: the time in GameAnim::PostUpdate's calls that do something (MINA_FPS's lines) */
 int g_pu_timed = -1;
@@ -14103,6 +14147,8 @@ static inline __attribute__((always_inline)) void uq_loop(Ctx *c, uint8_t *gm_, 
                 AHEAD(ip + 0x28 * 6);
                 if ((uint64_t)i + 2 < cnt)
                     uq_ahead(gm_, it + 0x28 * 2);
+                if (g_core_pld && (uint64_t)i + 1 < cnt)
+                    uq_ahead_core(gm_, it + 0x28);
             }
             if (vq) {
                 uq_ref(gm_, Q, it, &ref);
@@ -14375,6 +14421,8 @@ static void uq_update(Ctx *c)
                 AHEAD(GP(it + 0x28 * 6));
                 if (i + 2 < L64(page + 0x10))
                     uq_ahead(gm_, it + 0x28 * 2);
+                if (g_core_pld && i + 1 < L64(page + 0x10))
+                    uq_ahead_core(gm_, it + 0x28);
             }
             if (bdt)
                 bq->items++;
