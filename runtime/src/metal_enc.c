@@ -767,6 +767,7 @@ int metal_standin_copy(MTexture *s, MTexture *d) { (void)s; (void)d; return 0; }
  * draw, or at its end when it only clears. */
 static void pass_begin(REnc *e)
 {
+    g_rdbg.stage = 30;
     GL_DIRTY();
     e->begun = 1;
     e->depth_stale = 1;
@@ -958,6 +959,8 @@ static void pass_end_empty(REnc *e)
 uint64_t metal_render_encoder(Ctx *c, uint64_t pd)
 {
     (void)c;
+    g_rdbg.stage = 33;
+    g_rdbg.passes++;
     uint64_t o = objc_new_object(&cls_RenderEnc);
     REnc *e = objc_host(o);
     uint64_t color[MAX_COLOR], depth, stencil;
@@ -1024,7 +1027,14 @@ uint64_t metal_render_encoder(Ctx *c, uint64_t pd)
 
 static void batch_flush(void);
 static int batch_pending(void);
+static void re_endEncoding_(Ctx *c);
 static void re_endEncoding(Ctx *c)
+{
+    g_rdbg.stage = 31;
+    re_endEncoding_(c);
+    g_rdbg.stage = 32;
+}
+static void re_endEncoding_(Ctx *c)
 {
     REnc *e = objc_host(SELF);           /* (before the flush: see destroy in objc.c) */
     batch_flush();
@@ -2927,7 +2937,12 @@ static void batch_flush(void)
                               (const void *)(pos + B.voff + 16 * (uint32_t)k));
     }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    g_rdbg.count = (uint32_t)B.ni;
+    g_rdbg.prim = GL_TRIANGLES;
+    g_rdbg.instances = 1;
+    g_rdbg.stage = 12;
     glDrawElements(GL_TRIANGLES, (GLsizei)B.ni, GL_UNSIGNED_SHORT, B.idx);
+    g_rdbg.stage = 13;
     gl_check("batch");
     g_batches++;
     g_batched_draws += (uint32_t)B.n;
@@ -3126,10 +3141,15 @@ static void draw_arrays(Ctx *c, uint32_t instances)
     apply_vertices(e, p, start + count - 1, instances);
     if (g_framelog)
         framelog_draw(e, p, "arrays", count);
+    g_rdbg.count = count;
+    g_rdbg.prim = gl_prim((uint32_t)MARG(0));
+    g_rdbg.instances = instances;
+    g_rdbg.stage = 10;
     if (instances == 1)
         glDrawArrays(gl_prim((uint32_t)MARG(0)), (GLint)start, (GLsizei)count);
     else
         glDrawArraysInstanced(gl_prim((uint32_t)MARG(0)), (GLint)start, (GLsizei)count, (GLsizei)instances);
+    g_rdbg.stage = 11;
     gl_check("drawArrays");
 }
 /* MINA_FPS: time in the draws (setup, our state, vitaGL) and in ending passes */
@@ -3253,6 +3273,10 @@ static void draw_indexed(Ctx *c, uint32_t instances)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring);
     }
     DP_MARK(2);
+    g_rdbg.count = count;
+    g_rdbg.prim = gl_prim((uint32_t)MARG(0));
+    g_rdbg.instances = instances;
+    g_rdbg.stage = 10;
     if (instances == 1)
         glDrawElements(gl_prim((uint32_t)MARG(0)), (GLsizei)count, type ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
                        (const void *)(uintptr_t)ipos);
@@ -3260,6 +3284,7 @@ static void draw_indexed(Ctx *c, uint32_t instances)
         glDrawElementsInstanced(gl_prim((uint32_t)MARG(0)), (GLsizei)count, type ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
                                 (const void *)(uintptr_t)ipos, (GLsizei)instances);
     DP_MARK(3);
+    g_rdbg.stage = 11;
     gl_check("drawElements");
 }
 static void re_drawIndexed(Ctx *c) { TIMED(g_draw_ns, draw_twice(c, draw_indexed, 1)); }

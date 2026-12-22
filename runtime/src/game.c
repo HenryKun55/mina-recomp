@@ -792,6 +792,18 @@ void nat__ZN6Player6UpdateEf(Ctx *c)
             last = (int)rt_ld32(G(dev + 604));
             rt_log("[tower] device state %d\n", last);
         }
+        /* MINA_TOWER_TEST=near: 4 s into each climb the player is put 12 below the climb's end
+         * (its local and world y), to reach the top every time (the end's hang) */
+        static int near_t;
+        if (dev && last == 6 && getenv("MINA_TOWER_TEST")[0] == 'n') {
+            const float endy = *(float *)G(dev + 0x2bf0), y = *(float *)G(ent + 0xe0);
+            if (++near_t == 240 && y < endy - 12) {
+                *(float *)G(ent + 0xa0) += endy - 12 - y;
+                *(float *)G(ent + 0xe0) = endy - 12;
+                rt_log("[tower] near the end: the player from y %.1f to %.1f\n", y, endy - 12);
+            }
+        } else
+            near_t = 0;
         if (!dev)
             wait = 0;
         else if (++wait % 600 == 0 && last == 0) {
