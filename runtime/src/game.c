@@ -1047,6 +1047,13 @@ void f_1e4cdc_orig(Ctx *c);
 
 /* MINA_VERIFY_XFORM: each call also runs the game's code on a scratch copy and
  * compares (logs the first mismatches) */
+static int xf_diag(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("MINA_XFORM_DIAG") != NULL;
+    return on;
+}
 static int verify_xform(void)
 {
     static int on = -1;
@@ -1054,11 +1061,20 @@ static int verify_xform(void)
         on = getenv("MINA_VERIFY_XFORM") != NULL;
     return on;
 }
+/* MINA_VERIFY_XFORM's buffers, one set per thread: the game thread and par_run's worker verify at
+ * the same time (GameAnim::PostUpdate on two cores). Shared, one thread's snapshot was put back
+ * into the other's object (RecalcWorldTransform: an object given another's matrix, its vtable
+ * cleared), and the objects read after it differed: 10 RecalcWorldTransform and 10 UpdateBounds
+ * "differences" at the start of each climb, in a run without any native of the worker's too. */
+static Ctx *volatile g_par_wc;
+static inline int xf_thr(const Ctx *c) { return c == g_par_wc; }
 static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const char *name, uint32_t out_size)
 {
-    static uint32_t scratch, checked, bad;
-    if (!scratch)
-        scratch = gmalloc(4096);
+    static uint32_t scratches[2], checked, bad;
+    const int thr = xf_thr(c);
+    if (!scratches[thr])
+        scratches[thr] = gmalloc(4096);
+    const uint32_t scratch = scratches[thr];
     Ctx save = *c;
     uint32_t out = (uint32_t)c->x[0];
     memcpy(G(scratch), G(out), out_size);          /* the output's previous contents, for the original */
@@ -1099,13 +1115,17 @@ typedef struct NbCount {
 static void nanbox_call(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const char *name, NbCount *k,
                         const int *regs, int nregs)
 {
-    static uint32_t scratch;
-    static int busy;
+    static uint32_t scratches[2];   /* (one each thread: xf_thr) */
+    static int busys[2];
+    const int thr = xf_thr(c);
+    int *const busyp = &busys[thr];
+#define busy (*busyp)
     if (busy || (k->calls++ & 3) != 0)
         return;
     busy = 1;
-    if (!scratch)
-        scratch = gmalloc(4096);
+    if (!scratches[thr])
+        scratches[thr] = gmalloc(4096);
+    const uint32_t scratch = scratches[thr];
     static const uint32_t val[] = { 0xffc00000u, 0x7fc00000u, 0xffc12345u, 0x7fc00abcu, 0xff800001u, 0x7f800000u,
                                     0xff800000u };
     Ctx save = *c;
@@ -1156,6 +1176,7 @@ static void nanbox_call(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const c
         rt_log("[verify] %s with a NaN put in: %u calls checked, %u differ\n", name, k->checked, k->bad);
     *c = save;
     busy = 0;
+#undef busy
 }
 
 static int g_bs_on;
@@ -1584,6 +1605,32 @@ void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
                 const float *g = G(outs[i]);
                 rt_log("[verify] UpdateBounds box %d differs: %g %g %g %g %g %g / %g %g %g %g %g %g\n", i, mine[i][0],
                        mine[i][1], mine[i][2], mine[i][3], mine[i][4], mine[i][5], g[0], g[1], g[2], g[3], g[4], g[5]);
+                if (xf_diag()) {
+                    /* MINA_XFORM_DIAG=1: the bits, the thread, and the native once more from the same boxes */
+                    float theirs[4][6], m2[4][6];
+                    for (int j = 0; j < n; j++) {
+                        memcpy(theirs[j], G(outs[j]), 24);
+                        memcpy(G(outs[j]), before[j], 24);
+                    }
+                    *c = save;
+                    update_bounds(c);
+                    for (int j = 0; j < n; j++) {
+                        memcpy(m2[j], G(outs[j]), 24);
+                        memcpy(G(outs[j]), theirs[j], 24);
+                    }
+                    *c = save;
+                    f_d3e24_orig(c);
+                    const uint32_t *mb = (const uint32_t *)mine[i], *gb = G(outs[i]), *bb = (const uint32_t *)before[i];
+                    rt_log("[xdiag] UB self %#x box %#x thread %s (par worker active %d): before %08x %08x %08x %08x %08x %08x "
+                           "native %08x %08x %08x %08x %08x %08x game %08x %08x %08x %08x %08x %08x; the native again %s the "
+                           "game's first; the game's again %s its first\n", (unsigned)self, (unsigned)outs[i],
+                           c == g_par_wc ? "worker" : "game", g_par_wc != NULL, bb[0], bb[1], bb[2], bb[3], bb[4], bb[5],
+                           mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], ((const uint32_t *)theirs[i])[0],
+                           ((const uint32_t *)theirs[i])[1], ((const uint32_t *)theirs[i])[2], ((const uint32_t *)theirs[i])[3],
+                           ((const uint32_t *)theirs[i])[4], ((const uint32_t *)theirs[i])[5],
+                           memcmp(m2[i], theirs[i], 24) ? "differs from" : "equals",
+                           memcmp(gb, theirs[i], 24) ? "differs from" : "equals");
+                }
             }
         if ((checked & 0xffff) == 0)
             rt_log("[verify] UpdateBounds: %u calls checked, %u differ\n", checked, bad);
@@ -2512,7 +2559,11 @@ static void nat_recalc_entry(Ctx *c)
  * restore: the snapshot from before put back after (the injected NaNs' runs) */
 static void rwt_cmp(Ctx *c, uint32_t *checked, uint32_t *bad, const char *what, int restore)
 {
-    static RwtSnap before, mine, theirs;
+    static RwtSnap snaps[2][3];     /* (one set per thread: xf_thr) */
+    RwtSnap *const sn = snaps[xf_thr(c)];
+#define before sn[0]
+#define mine sn[1]
+#define theirs sn[2]
     const uint64_t O = c->x[0];
     /* (no matrix, hook or box: not the last object's) */
     memset(&mine, 0, sizeof mine);
@@ -2536,11 +2587,31 @@ static void rwt_cmp(Ctx *c, uint32_t *checked, uint32_t *bad, const char *what, 
         rt_log("[verify] RecalcWorldTransform%s differs at snapshot byte %#x of %#x (mat at %#x, hooks %#x, boxes %#x): %08x, the game's %08x; its class %#x\n",
                what, (unsigned)i, (unsigned)sizeof mine, (unsigned)offsetof(RwtSnap, m), (unsigned)offsetof(RwtSnap, h),
                (unsigned)offsetof(RwtSnap, b), wa, wb, rt_ld32(G(O)));
+        if (xf_diag()) {
+            /* MINA_XFORM_DIAG=1: which thread, and the native once more from the same snapshot */
+            RwtSnap b2, m2, t2;
+            memset(&m2, 0, sizeof m2);
+            memset(&t2, 0, sizeof t2);
+            memcpy(&b2, &before, sizeof b2);
+            memcpy(&t2, &theirs, sizeof t2);
+            rwt_put(O, &b2);
+            *c = save;
+            recalc_world_transform(c);
+            rwt_take(O, &m2);
+            rwt_put(O, &t2);
+            *c = save;
+            rt_log("[xdiag] RWT O %#x thread %s (par worker active %d); the native again: %s the game's; the first native's "
+                   "snapshot %s the second's\n", (unsigned)O, c == g_par_wc ? "worker" : "game", g_par_wc != NULL,
+                   memcmp(&m2, &t2, sizeof m2) ? "differs from" : "equals", memcmp(&m2, &mine, sizeof m2) ? "differs from" : "equals");
+        }
     }
     if ((*checked & (restore ? 0x3ffu : 0xffffu)) == 0)
         rt_log("[verify] RecalcWorldTransform%s: %u calls checked, %u differ\n", what, *checked, *bad);
     if (restore)
         rwt_put(O, &before);
+#undef before
+#undef mine
+#undef theirs
 }
 static void nat_recalc(Ctx *c)
 {
@@ -5184,28 +5255,29 @@ static void update_frame(Ctx *c)
 void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
 {
     if (verify_xform()) {
-        static uint8_t before[0x200], mine[0x200];
+        static uint8_t befores[2][0x200], mines[2][0x200];     /* (one each thread: xf_thr) */
         static uint32_t checked, bad;
+        uint8_t *const before = befores[xf_thr(c)], *const mine = mines[xf_thr(c)];
         uint8_t *s = G(c->x[0]);
-        memcpy(before, s, sizeof before);
+        memcpy(before, s, 0x200);
         Ctx save = *c;
         save.x[1] = 0;                   /* the render frame part is not compared */
         Ctx run = save;
         update_frame(&run);
-        memcpy(mine, s, sizeof mine);
-        memcpy(s, before, sizeof before);
+        memcpy(mine, s, 0x200);
+        memcpy(s, before, 0x200);
         run = save;
         f_d3b20_orig(&run);
         checked++;
-        if (memcmp(mine, s, sizeof mine) != 0 && bad++ < 10) {
+        if (memcmp(mine, s, 0x200) != 0 && bad++ < 10) {
             size_t i = 0;
             while (mine[i] == s[i])
                 i++;
-            rt_log("[verify] UpdateFrame differs at %#zx\n", i);
+            rt_log("[verify] UpdateFrame differs at %#x\n", (unsigned)i);
         }
         if ((checked & 0xffff) == 0)
             rt_log("[verify] UpdateFrame: %u calls checked, %u differ\n", checked, bad);
-        memcpy(s, before, sizeof before);
+        memcpy(s, before, 0x200);
         update_frame(c);
         return;
     }
