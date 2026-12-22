@@ -707,8 +707,12 @@ void mt_access(const void *p, unsigned n, int write);
  * all the set's bit 6 calls are done, in the loop's order, the moved ones split between the game
  * thread and the worker (par_run, RMP_CHUNK at a time): the slots walked as the loop walks them,
  * each position worked out from what the loop will pass (the same lo, hi; the slot's s2, s3); each
- * bit 6 call then starts at its second part. Not done (the calls as before) when a slot is empty
- * (the loop removes it and moves others), two calls have the same entity, the slots are not found
+ * bit 6 call then starts at its second part. An empty slot (~40% of the sets in the climb): the loop
+ * removes it (0x7218ec: the last slot's thing and data moved into it, the counts and pages fixed) and
+ * looks at it again, so the slots from it on are not walked: the ones before it are done first (the
+ * removal touches only that slot and the last; their calls come before it), the rest in their places
+ * (MINA_NO_TOWER_RMP_HEAD=1: none of that set first). Not done (the calls as before) when the first
+ * slot is empty, two calls have the same entity, the slots are not found
  * as the loop finds them, or more than RMP_MAX. On by default (guest code on the worker: memtrace.py
  * TRACE rmp finds no word a first part shares with what it is moved ahead of or alongside in the
  * traced climbs). MINA_NO_TOWER_RMP=1 turns it off (the calls exactly as before), as do
@@ -794,7 +798,8 @@ typedef struct {
 } RmpRec;
 static RmpRec rmp_rec[RMP_MAX];
 static uint16_t rmp_job[RMP_MAX];
-static int rmp_jobs, rmp_on = -1, rmp_verify, rmp_wrap;
+static int rmp_jobs, rmp_on = -1, rmp_verify, rmp_wrap, rmp_head;
+static uint32_t rmp_e_used;     /* (sets done up to an empty slot) */
 static uint32_t rmp_sets, rmp_used, rmp_calls, rmp_moved, rmp_checked, rmp_bad;
 static uint32_t rmp_hkey[RMP_HASH], rmp_hgen[RMP_HASH], rmp_gen;
 void rt_par_run(Ctx *c, void (*fn)(Ctx *c, int i, int thr), int n, int kind);
@@ -808,6 +813,7 @@ static int rmp_init(void)
 #endif
         rmp_verify = rmp_on && getenv("MINA_VERIFY_TOWER_RMP") != NULL;
         rmp_wrap = rmp_on && getenv("MINA_NO_TOWER_RMP_WRAP") == NULL;
+        rmp_head = rmp_on && getenv("MINA_NO_TOWER_RMP_HEAD") == NULL;
         rt_log("[tower] remapped things' world transforms: %s%s\n", !rmp_on ? "in their calls" : rmp_verify ? "first, on two cores (verified)" : "first, on two cores",
                rmp_on && !rmp_wrap ? " (bit 6 only)" : "");
     }
@@ -862,6 +868,39 @@ static uint32_t rmp_find(uint8_t *gm_, uint32_t O)
     return 0;
 }
 static uint32_t rmp_why[6];   /* (MINA_VERIFY_TOWER_RMP: why a set was not done first) */
+/* (MINA_VERIFY_TOWER_RMP: in the sets left out for an empty slot, the calls that would move their thing:
+ * all of them, those before the first empty slot (head: the slot index), and the empty slots) */
+static uint32_t rmp_e_moved, rmp_e_head, rmp_e_empty, rmp_e_slots;
+static void rmp_empty_count(uint8_t *gm_, uint32_t S, uint32_t O, float lo, float hi, uint32_t x27, uint32_t V, int head)
+{
+    const uint64_t l1 = rt_ld64(GP(S + 248)), l2 = rt_ld64(GP(S + 256));
+    int k = 0;
+    for (uint32_t pg = (uint32_t)rt_ld64(GP(S + 296)); pg; pg = (uint32_t)rt_ld64(GP(pg + 8))) {
+        const uint64_t cnt = rt_ld64(GP(pg + 16));
+        for (uint64_t i = 0; i < cnt; i++, k++) {
+            const uint32_t e = (uint32_t)(pg + l1 + l2 * i);
+            const uint64_t C = rt_ld64(GP(e));
+            rmp_e_slots++;
+            if (!C) {
+                rmp_e_empty++;
+                continue;
+            }
+            const uint32_t fl = rt_ld32(GP(e + 24)) | x27, T = lp(C + 16);
+            int mv = 0;
+            if (fl & 0x40) {
+                float xn, y2, z2;
+                rm_pos_v(gm_, O, lo, hi, ldf(e + 28), ldf(e + 32), ldf(e + 36), &xn, &y2, &z2);
+                mv = !(ldf(T + 220) == xn);
+            } else if (rmp_wrap && remap_is_wrap(fl)) {
+                WrapPos w;
+                wrap_pos(gm_, T, lo, hi, fl, V, &w);
+                mv = w.shift || w.moved;
+            }
+            rmp_e_moved += (uint32_t)mv;
+            rmp_e_head += (uint32_t)(mv && k < head);
+        }
+    }
+}
 static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
 {
     rmp_armed = 0;
@@ -893,6 +932,14 @@ static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
             const uint64_t C = rt_ld64(GP(e));
             if (!C || n == RMP_MAX) {
                 rmp_why[C ? 3 : 2]++;
+                if (!C && rmp_verify)
+                    rmp_empty_count(gm_, S, O, lo, hi, x27, V, n);
+                /* an empty slot: the slots before it (the loop's removal changes only that slot and the
+                 * ones after it, whose calls come after it, in their places) */
+                if (!C && n && rmp_head) {
+                    rmp_e_used++;
+                    goto walked;
+                }
                 return;
             }
             RmpRec *r = &rmp_rec[n++];
@@ -931,6 +978,7 @@ static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
             }
         }
     }
+walked:
     if (!n || rmp_rec[0].F != F) {
         rmp_why[5]++;
         return;
@@ -942,6 +990,9 @@ static void rmp_prepass(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t F)
         rt_log("[verify] tower remap prepass: %u sets, %u done first (%u calls, %u moved); not: no list %u, an empty page %u, an empty slot %u, "
                "too many %u, two calls with one entity %u, not the first slot %u; %u calls checked, %u differ\n", rmp_sets, rmp_used, rmp_calls,
                rmp_moved, rmp_why[0], rmp_why[1], rmp_why[2], rmp_why[3], rmp_why[4], rmp_why[5], rmp_checked, rmp_bad);
+    if (rmp_verify && rmp_sets % 256 == 0)
+        rt_log("[verify] tower remap prepass, the sets with an empty slot: %u slots, %u empty; %u calls would move their thing, "
+               "%u of them before the first empty slot; %u sets done up to it\n", rmp_e_slots, rmp_e_empty, rmp_e_moved, rmp_e_head, rmp_e_used);
     rmp_n = n;
     rmp_jobs = jobs;
     if (!jobs)
