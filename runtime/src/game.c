@@ -7934,7 +7934,9 @@ void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
         if (ga_ab < 0)
             ga_ab = getenv("MINA_GA_AB") != NULL;
         const int plain = ga_ab && (ga_n++ & 1);
-        if (plain || !ga_render_again(c, gm_, (uint32_t)O))
+        const int newf = *(uint8_t *)GP(O + 0x174) && !*(uint8_t *)GP(O + 0x1c9);
+        const int again = !plain && ga_render_again(c, gm_, (uint32_t)O);
+        if (!again)
 #else
         if (!ga_render_again(c, gm_, (uint32_t)O))
 #endif
@@ -7955,6 +7957,24 @@ void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
 #endif
             GA_S(54, "GameAnim::Update: UpdateRenderFrame", t2, t3);
         GA_S(55, "GameAnim::Update: UpdateFrame after (+0x1c9)", t3, t4);
+#ifdef MINA_PROBE
+        /* (the same parts by the frame: a new one from the first UpdateFrame or the same) */
+        if (newf)
+            GA_S(63, "GameAnim::Update: UpdateFrame, a new frame", t1, t2);
+        else
+            GA_S(64, "GameAnim::Update: UpdateFrame, the same frame", t1, t2);
+        if (again)
+            GA_S(65, "GameAnim::Update: UpdateRenderFrame skipped (render again)", t2, t3);
+        else if (newf)
+            GA_S(66, "GameAnim::Update: UpdateRenderFrame after a new frame", t2, t3);
+        else
+            GA_S(67, "GameAnim::Update: UpdateRenderFrame, the same frame", t2, t3);
+        {
+            GA_T(ta);
+            GA_T(tb);
+            GA_S(68, "GameAnim::Update: probe: two counter reads in a row", ta, tb);
+        }
+#endif
     }
     GA_T(t5);
     if (rt_ld64(GP(O + 0x3d8)) || (rt_ld32(GP(O + 0x1e4)) & (1u << 26))) {
@@ -18368,7 +18388,7 @@ void nat__ZN14EnemyComponent6UpdateEf(Ctx *c)
  * guest instructions counted: calls, inclusive and own (the probed functions they call taken off),
  * by fixed update, logged every 100 fixed updates. The game's code runs. */
 typedef struct { const char *name; uint64_t n, ins, own; } Probe;
-enum { PR_MAX = 64 };
+enum { PR_MAX = 72 };
 static Probe pr_t[PR_MAX];
 static uint64_t pr_child;
 static int pr_on = -1;
@@ -18578,7 +18598,7 @@ PROBE(17, _ZN6Player18UpdateInteractableEP17InteractComponent, a2f138, "Player::
 PROBE(18, _ZN11LongNoseNPC16IsInLongNoseDropEP5World6ycVec3, 333fe8, "LongNoseNPC::IsInLongNoseDrop")
 PROBE(19, _ZNK16PhysicsComponent7GetAABBEbj, 96b63c, "PhysicsComponent::GetAABB")
 PROBE(20, _ZN10AnimNumber12UpdateDigitsEb, 564c18, "AnimNumber::UpdateDigits")
-PROBE(21, _ZN9HealthBar6UpdateEf, 2c2004, "HealthBar::Update")
+/* (21, HealthBar::Update: a native of its own now, palset.c) */
 PROBE(22, _ZN9PlayerHUD11UpdateMoneyEb, a45e3c, "PlayerHUD::UpdateMoney")
 PROBE(23, _ZN9PlayerHUD16UpdateTwoSidearmEb, a467a8, "PlayerHUD::UpdateTwoSidearm")
 PROBE(24, _ZN16PlayerHUDLevelUp13UpdateLevelUpEb, 60a160, "PlayerHUDLevelUp::UpdateLevelUp")
