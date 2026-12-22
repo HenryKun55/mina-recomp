@@ -14802,6 +14802,11 @@ static inline __attribute__((always_inline)) void uq_loop(Ctx *c, uint8_t *gm_, 
             if (fnh == 0 && fnl == 0x19a7af0u) {
                 UQI_SET(UQI_GA_UPD);
                 UQI_MARK(icat);
+#if defined(MINA_PROFILE)
+                if (__builtin_expect(cpcb_fn != 0, 0) && cpcb_match(fn) && cpcb_window(c))
+                    ;
+                else
+#endif
                 UQ_CB_(nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(c));
                 UQI_CB(icat);
             } else if (fnh == 0 && fnl == 0x1981fc4u) {
@@ -15022,6 +15027,11 @@ static void uq_update(Ctx *c)
                 if (fn == 0x19a7af0ull) {
                     UQI_SET(UQI_GA_UPD);
                     UQI_MARK(icat);
+#if defined(MINA_PROFILE)
+                    if (__builtin_expect(cpcb_fn != 0, 0) && cpcb_match(fn) && cpcb_window(c))
+                        ;
+                    else
+#endif
                     CBX(nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(c));
                     UQI_CB(icat);
                 } else if (fn == 0x19a7b04ull) {
@@ -15189,6 +15199,8 @@ void f_1b156c_orig(Ctx *c);
 static int pm_try(Ctx *c, float dt);
 static void pm_after(Ctx *c, uint64_t comp);
 static void pm_verify(Ctx *c, uint64_t comp, const uint8_t *ents, uint64_t ne);
+static uint32_t pm_nan_turn;
+static void pm_nan_trial(Ctx *c, uint64_t comp, float dt);
 void nat__ZN18ycPaletteComponent6UpdateEf(Ctx *c)
 {
     CALLS(8);
@@ -15222,9 +15234,17 @@ void nat__ZN18ycPaletteComponent6UpdateEf(Ctx *c)
         const uint64_t vec = lp(comp + 0x198), ne = rt_ld64(GP(comp + 0x1a0));
         if (verify && ne <= 16)
             memcpy(ents, GP(vec), ne * 0x58);
+        if (verify && ne && ne <= 16 && (++pm_nan_turn & 63) == 0 && c != g_par_wc)
+            pm_nan_trial(c, comp, v0.f[0]);
         const int skip = pm_try(c, v0.f[0]);
         c->x[0] = x0;
         c->v[0] = v0;
+        if (skip < 0) {             /* (not the memo's thread) */
+            pal_scope = was;
+            pal_avoid = avoid;
+            f_1b156c_orig(c);
+            return;
+        }
         if (skip) {
             CALLS(17);
             if (verify && ne <= 16)
@@ -17393,10 +17413,17 @@ static int pm_signature(Ctx *c, uint8_t *gm_, uint64_t comp, float dt, uint32_t 
     return n;
 }
 static uint32_t pm_why[8];
+static uint32_t pm_res_skips;     /* (skips with the palette's +0x3e 0 before: the generalized ones) */
+static int pm_res_on = 1;
+static uint8_t pm_pre3e;
+static uint32_t pm_hdr_diff[0x40];     /* (MINA_CALLS: the header bytes that differed) */
 static int pm_same(uint8_t *gm_, const PalMemo *m, const PmState *s, uint64_t comp)
 {
     if (!pm_eq(m->hdr, s->hdr, 0x40)) {
         pm_why[0]++;
+        if (g_calls_on)
+            for (int i = 0; i < 0x40; i++)
+                pm_hdr_diff[i] += m->hdr[i] != s->hdr[i];
         return 0;
     }
     if (!pm_eq(m->ghdr, s->ghdr, 0x40) || m->gn != s->gn) {
@@ -17459,9 +17486,25 @@ static int pm_try(Ctx *c, float dt)
     static int off = -1;
     if (off < 0)
         off = rt_native_off("PalSkip");
-    pm_pending = NULL;
     if (off)
         return 0;
+    /* the memo's state is one (static): its thread's only, the first that comes (the game thread's
+     * update queue); any other (par_run's worker, a loader) runs the game's code, the memo untouched */
+    static uint32_t owner;
+    static int told;
+    if (__builtin_expect(owner != c->thread_id, 0)) {
+        if (!owner && c != g_par_wc) {
+            owner = c->thread_id;
+            rt_log("[pm] palette memo: thread %u\n", owner);
+        } else {
+            if (!told++)
+                rt_log("[pm] ycPaletteComponent::Update on thread %u (the memo's %u): the game's code\n", c->thread_id, owner);
+            return -1;
+        }
+    }
+    pm_pending = NULL;
+    if (__builtin_expect(pm_res_on == 1, 0))
+        pm_res_on = getenv("MINA_NO_PALSKIP_RES") ? 0 : 2;     /* (MINA_NO_PALSKIP_RES=1: as before) */
     GM_BEGIN;
     const uint64_t comp = c->x[0];
     if (!*(uint8_t *)GP(comp + 0xd0) || !*(uint8_t *)GP(comp + 0xd1) || !lp(comp + 0x88))
@@ -17477,9 +17520,29 @@ static int pm_try(Ctx *c, float dt)
     if (g_calls_on && (pm_use & 0x3fff) == 0)
         rt_log("[pm] not skipped: header %u, global %u, base %u, colors %u, indices %u, dirty %u, global colors %u, signature %u\n",
                pm_why[0], pm_why[1], pm_why[2], pm_why[3], pm_why[4], pm_why[5], pm_why[6], pm_why[7]);
+    if (g_calls_on && (pm_use & 0x3fff) == 0) {
+        char b[512];
+        int o = 0;
+        b[0] = 0;
+        for (int i = 0; i < 0x40; i++)
+            if (pm_hdr_diff[i])
+                o += snprintf(b + o, sizeof b - (size_t)o, " +%#x %u", i, pm_hdr_diff[i]);
+        rt_log("[pm] header bytes that differed:%s\n", b);
+    }
+    /* the base a resource (comp+0x90 and comp+0xce): the game's first store is the palette's +0x3e = 1
+     * (its colors the resource's), before anything reads it, so the step does not depend on what it
+     * was (it changes between the steps, e.g. ycPaletteComponent::Set making the colors its own copy):
+     * not compared; a skip stores what the recorded step left there. With +0x3c set the game clears it
+     * and queues the upload: not skipped then. MINA_NO_PALSKIP_RES=1: compared, as before */
+    const int res = lp(comp + 0x90) && *(uint8_t *)GP(comp + 0xce);
+    pm_pre3e = *(uint8_t *)GP(lp(comp + 0x88) + 0x3e);
     if (m->valid && (int)m->nsig == n && pm_eq(m->sig, pm_sig_tmp, n * 4) && pm_state(gm_, comp, &s) &&
-        pm_same(gm_, m, &s, comp)) {
+        (!res || !pm_res_on || (!*(uint8_t *)GP(lp(comp + 0x88) + 0x3c) && ((s.hdr[0x3e] = m->hdr[0x3e]), 1))) && pm_same(gm_, m, &s, comp)) {
         const uint64_t P = lp(comp + 0x88);
+        if (res && pm_res_on) {
+            pm_res_skips += *(uint8_t *)GP(P + 0x3e) != m->hdr[0x3e];
+            *(uint8_t *)GP(P + 0x3e) = m->hdr[0x3e];
+        }
         rt_st32(GP(P + 0x38), rt_ld32(GP(P + 0x38)) + m->dver);
         const uint64_t vec = lp(comp + 0x198), ne = rt_ld64(GP(comp + 0x1a0));
         for (uint64_t j = 0; j < ne; j++) {
@@ -17534,6 +17597,7 @@ static void pm_verify(Ctx *c, uint64_t comp, const uint8_t *ents, uint64_t ne)
     if (n && idx)
         memcpy(mine_i, GP(idx), n);
     memcpy(GP(vec), ents, ne * 0x58);
+    *(uint8_t *)GP(P + 0x3e) = pm_pre3e;       /* (the generalized skip stored 1 there: the game's from what it was) */
     const uint64_t sp = c->sp;
     f_1b156c_orig(c);
     c->sp = sp;
@@ -17553,7 +17617,82 @@ static void pm_verify(Ctx *c, uint64_t comp, const uint8_t *ents, uint64_t ne)
     if (what && bad++ < 20)
         rt_log("[verify] palette skip of %#llx differs: %s\n", (unsigned long long)comp, what);
     if ((checked & 0x3ff) == 0)
-        rt_log("[verify] palette skips: %u checked, %u differ\n", checked, bad);
+        rt_log("[verify] palette skips: %u checked (%u with the palette's +0x3e 0 before), %u differ\n", checked, pm_res_skips, bad);
+}
+
+/* MINA_VERIFY_PALSKIP: every 64th call, the same with a NaN or an infinity in an entry's time: when
+ * pm_try skips, its result against the game's code from the same state; then all put back (and the
+ * component's memo let go: the next call runs the game's code and records it) */
+static uint32_t pm_nan_n, pm_nan_skips, pm_nan_bad;
+static void pm_nan_trial(Ctx *c, uint64_t comp, float dt)
+{
+    GM_BEGIN;
+    const uint64_t P = lp(comp + 0x88), vec = lp(comp + 0x198), ne = rt_ld64(GP(comp + 0x1a0));
+    if (!P)
+        return;
+    const uint32_t n = rt_ld32(GP(P + 0x28));
+    const uint64_t cols = lp(P + 0x18), idx = lp(P + 0x10), dirty = lp(P + 0x20);
+    if (n > PM_COLS)
+        return;
+    static uint8_t e0[16 * 0x58], h0[0x40], c0[PM_COLS * 4], i0[PM_COLS], d0[PM_COLS];
+    static uint8_t e1[16 * 0x58], h1[0x40], c1[PM_COLS * 4], i1[PM_COLS];
+#define PMN_TAKE(e, h, cc, ii)                       \
+    do {                                             \
+        memcpy(e, GP(vec), ne * 0x58);               \
+        memcpy(h, GP(P), 0x40);                      \
+        if (n && cols)                               \
+            memcpy(cc, GP(cols), n * 4);             \
+        if (n && idx)                                \
+            memcpy(ii, GP(idx), n);                  \
+    } while (0)
+#define PMN_PUT()                                    \
+    do {                                             \
+        memcpy(GP(vec), e0, ne * 0x58);              \
+        memcpy(GP(P), h0, 0x40);                     \
+        if (n && cols)                               \
+            memcpy(GP(cols), c0, n * 4);             \
+        if (n && idx)                                \
+            memcpy(GP(idx), i0, n);                  \
+        if (n && dirty)                              \
+            memcpy(GP(dirty), d0, n);                \
+    } while (0)
+    PMN_TAKE(e0, h0, c0, i0);
+    if (n && dirty)
+        memcpy(d0, GP(dirty), n);
+    /* (NaNs only: an infinity in a looping entry's time hangs the game's own code, t - dur staying
+     * t for good in AnimEntry::Update's loop, and pm_signature's the same) */
+    static const uint32_t odd[4] = { 0x7fc00000u, 0xffc00000u, 0x7f800001u, 0xffc00001u };
+    const uint32_t at = (uint32_t)(vec + 0x58 * (pm_nan_n % ne) + 0x20), val = odd[pm_nan_n / 4 % 4];
+    pm_nan_n++;
+    const Ctx save = *c;
+    rt_st32(GP(at), val);
+    const int skip = pm_try(c, dt);
+    pm_pending = NULL;
+    if (skip) {
+        pm_nan_skips++;
+        PMN_TAKE(e1, h1, c1, i1);
+        PMN_PUT();
+        rt_st32(GP(at), val);
+        *c = save;
+        f_1b156c_orig(c);
+        h1[0x3c] = h1[0x3d] = 0;
+        uint8_t h2[0x40];
+        memcpy(h2, GP(P), 0x40);
+        h2[0x3c] = h2[0x3d] = 0;
+        if ((memcmp(e1, GP(vec), ne * 0x58) || memcmp(h1, h2, 0x40) || (n && cols && memcmp(c1, GP(cols), n * 4)) ||
+             (n && idx && memcmp(i1, GP(idx), n))) && pm_nan_bad++ < 10)
+            rt_log("[verify] palette skip with a NaN in an entry's time differs (component %#llx)\n", (unsigned long long)comp);
+    }
+    PMN_PUT();
+    *c = save;
+    PalMemo *m = pm_find((uint32_t)comp, 0);
+    if (m)
+        m->valid = 0;
+    if ((pm_nan_n & 63) == 0)
+        rt_log("[verify] palette skip with a NaN in an entry's time: %u tried, %u skipped, %u differ\n", pm_nan_n,
+               pm_nan_skips, pm_nan_bad);
+#undef PMN_TAKE
+#undef PMN_PUT
 }
 
 #if defined(__vita__)
