@@ -17,6 +17,7 @@
  * MINA_RP_STATS=1: per 600 calls, how many did each part, objects and lights looked at.
  * MINA_RP_AB=1: the game's code and this by turns, call by call, each timed on the game's clock. */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <arm_neon.h>
 #include <stdlib.h>
@@ -635,6 +636,7 @@ static void rp_verify(Ctx *c, uint64_t RP, uint64_t L, uint64_t T, uint64_t v, u
 static void rp_call(Ctx *c);
 void nat__ZN12ycRenderPass6RenderEP15ycRenderCmdListPK16ycRenderDrawCally(Ctx *c)
 {
+    THR_AUDIT(c);
     static int ab = -1;
     if (ab < 0) {
         rp_verify_on = getenv("MINA_VERIFY_RPRENDER") != NULL;

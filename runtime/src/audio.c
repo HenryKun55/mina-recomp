@@ -1,5 +1,6 @@
 /* Audio natives: the music banks stay on the card (see "lazy files" in libc.c). */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@ void lazy_fixup(void);
  * src: {u64 pos, item*}; item: +8 u32 length, +16 data pointer */
 void nat__ZN7ycAudio7Decoder9ycOggReadEPvmmS1_(Ctx *c)
 {
+    THR_AUDIT(c);
     uint64_t dst = A0, want = A1 * A2, src = A3;
     uint64_t pos = rt_ld64(G(src));
     uint64_t item = rt_ld64(G(src + 8));
@@ -105,6 +107,7 @@ static void ains_report(void)
 static int atrace_on(void);
 void nat_ov_open_callbacks(Ctx *c)
 {
+    THR_AUDIT(c);
     const uint64_t ains0 = ains_on() ? v3k_icount() : 0;
     uint64_t initial = A2, ibytes = A3;
     static int dbg = -1, n;
@@ -218,6 +221,7 @@ static void bank_no_predecode(uint64_t bank)
 
 void nat__ZN7ycAudio11FileManager10LoadEventsEPNS_10BankHandleEP15ycAudioItemBaseb(Ctx *c)
 {
+    THR_AUDIT(c);
     uint64_t bank = A0;
     if (atrace_on())
         rt_log("[atrace] LoadEvents bank %#llx items %#llx on thread %u\n", (unsigned long long)bank,
@@ -230,6 +234,7 @@ void nat__ZN7ycAudio11FileManager10LoadEventsEPNS_10BankHandleEP15ycAudioItemBas
 }
 void nat__ZN7ycAudio11FileManager11CacheEventsEPKNS_10BankHandleEP15ycAudioItemBaseb(Ctx *c)
 {
+    THR_AUDIT(c);
     if (atrace_on())
         rt_log("[atrace] CacheEvents bank %#llx items %#llx on thread %u\n", (unsigned long long)A0,
                (unsigned long long)A1, c->thread_id);
@@ -326,6 +331,7 @@ static void atrace_decode(Ctx *c)
 }
 void nat__ZN7ycAudio7Decoder9DecodeCtxEPNS0_3CtxE(Ctx *c)
 {
+    THR_AUDIT(c);
     /* The console crashed here once, in a long play: the sound's OggVorbis_File (ctx+0x20)
      * had a vorbis_info (vf+0x68) whose channel count read 2.6 billion, and the copy of the
      * decoded samples ran over that many channel pointers. A sound in that state is not

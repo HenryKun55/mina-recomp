@@ -1,6 +1,7 @@
 /* Natives for the game's own hot code (runtime/natives.txt): measured first,
  * then replaced where the recompiled code is too slow for the Vita. */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <arm_neon.h>
 #include <pthread.h>
@@ -21,6 +22,49 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 #endif
+
+/* MINA_THREAD_AUDIT (thraudit.h): -1 until read */
+int g_thr_audit = -1;
+Ctx *par_worker_ctx(void);
+void thr_audit(const char *fn, const void *cv)
+{
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    enum { NF = 512, NT = 8 };
+    static struct { const char *fn; const void *c[NT]; uint32_t tid[NT]; int n; } tab[NF];
+    static int nf;
+    if (g_thr_audit < 0) {
+        g_thr_audit = getenv("MINA_THREAD_AUDIT") != NULL;
+        if (!g_thr_audit)
+            return;
+        rt_log("[thr-audit] on: a native's second thread is logged\n");
+    }
+    const Ctx *c = cv;
+    pthread_mutex_lock(&lk);
+    int i;
+    for (i = 0; i < nf && tab[i].fn != fn; i++)
+        ;
+    if (i == nf) {
+        if (nf == NF) {
+            pthread_mutex_unlock(&lk);
+            return;
+        }
+        tab[nf].fn = fn;
+        tab[nf].n = 0;
+        nf++;
+    }
+    int k;
+    for (k = 0; k < tab[i].n && tab[i].c[k] != c; k++)
+        ;
+    if (k == tab[i].n && k < NT) {
+        tab[i].c[k] = c;
+        tab[i].tid[k] = c->thread_id;
+        tab[i].n++;
+        if (k > 0)
+            rt_log("[thr-audit] %s: thread %#x (ctx %p) after thread %#x (ctx %p)%s\n", fn, c->thread_id, (const void *)c,
+                   tab[i].tid[0], tab[i].c[0], c == par_worker_ctx() ? " [par_run's worker]" : "");
+    }
+    pthread_mutex_unlock(&lk);
+}
 
 /* Hot natives read the guest memory base once (GM_BEGIN): through the global
  * the compiler reloads it after every store to guest memory. A guest pointer's
@@ -639,6 +683,8 @@ uint32_t g_recalcs, g_recalc_same;      /* RecalcWorldTransform runs, and those 
  * scripted keys there */
 int g_in_play;
 static uint32_t composites_total, recalcs_total;
+/* (par_run's worker counts its own: a ++ of the game thread's from both threads at once lost some) */
+static uint32_t recalcs_worker;
 
 void f_99f430_orig(Ctx *c);
 void f_ae1690(Ctx *c);     /* StatusMenu::Warp(int level): the game's own warp (a transition to that level) */
@@ -710,6 +756,7 @@ void f_a1def0(Ctx *c);      /* Player::SetBurrow */
 void f_96b63c(Ctx *c);      /* the box of a GameAnim */
 void nat__ZN6Player6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1, wait;
     g_player_updates++;
     if (on < 0)
@@ -936,6 +983,7 @@ static int freeze_poll(void)
 
 void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 {
+    THR_AUDIT(c);
     if (g_frozen)
         return;
     {
@@ -958,7 +1006,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     gt_in(c, &gm);
     const uint64_t bs0 = bd_stamps;
     uint64_t t0 = now_us();
-    uint32_t before = recalcs_total;
+    uint32_t before = recalcs_total + recalcs_worker;
     g_fixed_updates++;
     g_fixed_mono++;
     g_in_fixed = 1;
@@ -1001,10 +1049,10 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
     if (spk_)
         spk_check(c, &spk, "fixed update");
     static int heavy;          /* consecutive fixed updates moving thousands of transforms */
-    heavy = recalcs_total - before > 1500 ? heavy + 1 : 0;
+    heavy = recalcs_total + recalcs_worker - before > 1500 ? heavy + 1 : 0;
     if (heavy == 20 && !g_in_play) {
         g_in_play = 1;
-        rt_log("[play] gameplay (%u world transforms in a fixed update)\n", recalcs_total - before);
+        rt_log("[play] gameplay (%u world transforms in a fixed update)\n", recalcs_total + recalcs_worker - before);
     }
     phys_stats_tick();
 }
@@ -1012,6 +1060,7 @@ void nat__ZN4Game11FixedUpdateEv(Ctx *c)
 void f_9a0638_orig(Ctx *c);
 void nat__ZN4Game6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     if (freeze_poll())
         c->v[0].f[0] = 0.0f;                    /* dt */
     gt_frame(c);
@@ -1070,20 +1119,55 @@ static int verify_xform(void)
         on = getenv("MINA_VERIFY_XFORM") != NULL;
     return on;
 }
-/* MINA_VERIFY_XFORM's buffers, one set per thread: the game thread and par_run's worker verify at
- * the same time (GameAnim::PostUpdate on two cores). Shared, one thread's snapshot was put back
+/* MINA_VERIFY_XFORM's buffers, one set per guest thread (thr_slot; __thread is one copy on the Vita): the game thread and par_run's worker
+ * verify at the same time (the tower's remap prepass), and other guest threads call some of these
+ * natives too. Shared, one thread's snapshot was put back
  * into the other's object (RecalcWorldTransform: an object given another's matrix, its vtable
  * cleared), and the objects read after it differed: 10 RecalcWorldTransform and 10 UpdateBounds
  * "differences" at the start of each climb, in a run without any native of the worker's too. */
 static Ctx *volatile g_par_wc;
 static inline int xf_thr(const Ctx *c) { return c == g_par_wc; }
+/* a small index per guest thread (its Ctx), 0..THR_SLOTS-1, for per-thread host buffers: on the
+ * Vita __thread is one global copy (runtime.h's HostTls), so a __thread buffer was shared there */
+int thr_slot(const Ctx *c)
+{
+    static const Ctx *slots[THR_SLOTS];
+    for (int i = 0; i < THR_SLOTS; i++) {
+        const Ctx *s = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+        if (s == c)
+            return i;
+        if (!s) {
+            const Ctx *exp = NULL;
+            if (__atomic_compare_exchange_n(&slots[i], &exp, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || exp == c)
+                return i;
+        }
+    }
+    rt_fatal("thr_slot: more than %d threads", THR_SLOTS);
+}
+/* MINA_PAR_AUDIT=1: the guest functions par_run's worker calls through RefreshWorldTransform's
+ * virtual calls (the provider's, the components' RecalcWorldTransform other than GameAnim's
+ * native) and render position hooks other than the tower's, each distinct one logged once: the code it runs besides the natives */
+static int par_audit_on = -1;
+static void par_audit_note(char k, uint32_t fn)
+{
+    static uint32_t seen[64];
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (seen[i] == fn)
+            return;
+    if (n < 64)
+        seen[n++] = fn;
+    rt_log("[par-audit] worker calls %s 0x1%08x\n", k == 'p' ? "a transform provider" : k == 'h' ? "a render position hook" : k == 'k' ? "a render sort key function" : k == 'i' ? "ycMtx4::Inverted (camera)" : "a component's RecalcWorldTransform",
+           fn - 0x1000000u);
+}
 static void verify_against(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const char *name, uint32_t out_size)
 {
-    static uint32_t scratches[2], checked, bad;
-    const int thr = xf_thr(c);
-    if (!scratches[thr])
-        scratches[thr] = gmalloc(4096);
-    const uint32_t scratch = scratches[thr];
+    static uint32_t checked, bad;
+    static uint32_t scratches[THR_SLOTS];   /* (each thread its own: xf_thr's note) */
+    uint32_t *const scratchp = &scratches[thr_slot(c)];
+    if (!*scratchp)
+        *scratchp = gmalloc(4096);
+    const uint32_t scratch = *scratchp;
     Ctx save = *c;
     uint32_t out = (uint32_t)c->x[0];
     memcpy(G(scratch), G(out), out_size);          /* the output's previous contents, for the original */
@@ -1124,9 +1208,9 @@ typedef struct NbCount {
 static void nanbox_call(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const char *name, NbCount *k,
                         const int *regs, int nregs)
 {
-    static uint32_t scratches[2];   /* (one each thread: xf_thr) */
-    static int busys[2];
-    const int thr = xf_thr(c);
+    static uint32_t scratches[THR_SLOTS];   /* (each thread its own: xf_thr's note) */
+    static int busys[THR_SLOTS];
+    const int thr = thr_slot(c);
     int *const busyp = &busys[thr];
 #define busy (*busyp)
     if (busy || (k->calls++ & 3) != 0)
@@ -1185,13 +1269,14 @@ static void nanbox_call(Ctx *c, void (*nat)(Ctx *), void (*orig)(Ctx *), const c
         rt_log("[verify] %s with a NaN put in: %u calls checked, %u differ\n", name, k->checked, k->bad);
     *c = save;
     busy = 0;
-#undef busy
 }
+#undef busy
 
 static int g_bs_on;
 static void composite_stats(Ctx *c, const void *ra);
 void nat__ZNK11ycTransform9CompositeERKS_y(Ctx *c)
 {
+    THR_AUDIT(c);
     g_composites++;
     composites_total++;
     if (__builtin_expect(g_bs_on != 0, 0)) {
@@ -1582,6 +1667,7 @@ static void composite_stats(Ctx *c, const void *ra)
 void f_d3e24_orig(Ctx *c);
 void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
 {
+    THR_AUDIT(c);
     __atomic_add_fetch(&g_bounds, 1, __ATOMIC_RELAXED);     /* (the worker too: the tower's UpdateRenderFrames) */
     if (__builtin_expect(g_bs_on != 0, 0) && bs_on()) {
         update_bounds_stats(c, __builtin_return_address(0));
@@ -1710,6 +1796,7 @@ static void calc_transform(Ctx *c)
 }
 void nat__ZN7IsoAnim13CalcTransformERK11ycTransformS2_ybb(Ctx *c)
 {
+    THR_AUDIT(c);
     if (verify_xform()) {
         if (nanbox_on()) {
             static NbCount k;
@@ -1827,6 +1914,8 @@ static void rwt_hook(Ctx *c, uint64_t h)
     }
     const uint64_t fn = lp(lp(h) + 0x60);
     if (!on || fn != 0x1728850) {
+        if (__builtin_expect(par_audit_on > 0, 0) && c == g_par_wc)
+            par_audit_note('h', (uint32_t)fn);
         rt_call(c, fn);
         return;
     }
@@ -2535,6 +2624,7 @@ static int g_sp_stats = -1;       /* MINA_SPAWN_STATS (read at the spawn manager
 void spx_note(int k, uint64_t t0);
 void nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(spx_in_shadow, 0))
         spx_shadow_rwt++;
     if (__builtin_expect(g_sp_stats > 0, 0)) {
@@ -2568,8 +2658,11 @@ static void nat_recalc_entry(Ctx *c)
  * restore: the snapshot from before put back after (the injected NaNs' runs) */
 static void rwt_cmp(Ctx *c, uint32_t *checked, uint32_t *bad, const char *what, int restore)
 {
-    static RwtSnap snaps[2][3];     /* (one set per thread: xf_thr) */
-    RwtSnap *const sn = snaps[xf_thr(c)];
+    static RwtSnap *sns[THR_SLOTS];     /* (each thread its own, on the heap: xf_thr's note) */
+    RwtSnap **const snp = &sns[thr_slot(c)];
+    if (!*snp)
+        *snp = malloc(3 * sizeof **snp);
+    RwtSnap *const sn = *snp;
 #define before sn[0]
 #define mine sn[1]
 #define theirs sn[2]
@@ -2624,7 +2717,10 @@ static void rwt_cmp(Ctx *c, uint32_t *checked, uint32_t *bad, const char *what, 
 }
 static void nat_recalc(Ctx *c)
 {
-    recalcs_total++;
+    if (c == g_par_wc)
+        recalcs_worker++;
+    else
+        recalcs_total++;
     if (arm_defer(c))
         return;
     if (verify_xform()) {
@@ -2717,6 +2813,8 @@ int g_ts_rwt;                  /* (tower.c's MINA_TOWER_STATS: inside the tower'
 void ts_comp_note(uint32_t fn, uint64_t ins);
 static void refresh_world_transform(Ctx *c)
 {
+    if (__builtin_expect(par_audit_on < 0, 0))
+        par_audit_on = getenv("MINA_PAR_AUDIT") != NULL;
     GM_BEGIN;
     const int ts = g_ts_rwt == 1;
     if (ts)
@@ -2744,6 +2842,8 @@ static void refresh_world_transform(Ctx *c)
             static const GuestFunc *ic;
             c->x[0] = prov;
             c->x[8] = sp;                        /* the transform comes back at sp */
+            if (__builtin_expect(par_audit_on, 0) && c == g_par_wc)
+                par_audit_note('p', (uint32_t)lp(lp(prov)));
             RT_CALL_IC(c, lp(lp(prov)), ic);
             flags = lp(E + 0x18);
         } else {
@@ -2816,7 +2916,11 @@ static void refresh_world_transform(Ctx *c)
             if (fn == 0x19a65c4 && !native_off_rwt)   /* GameAnim::RecalcWorldTransform: the native, directly */
                 nat__ZN8GameAnim20RecalcWorldTransformERK11ycTransformS2_(c);
             else
+            {
+                if (__builtin_expect(par_audit_on, 0) && c == g_par_wc)
+                    par_audit_note('c', (uint32_t)fn);
                 RT_CALL_IC(c, fn, ic);
+            }
             if (ts)
                 ts_comp_note((uint32_t)fn, v3k_icount() - i0);
         }
@@ -2831,6 +2935,7 @@ extern int g_rm_on;
 void rm_trace_rwt(uint32_t x0);
 void nat__ZN8ycEntity21RefreshWorldTransformEb(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_rm_on, 0))     /* (MINA_VERIFY_TOWER_REMAP: tower.c) */
         rm_trace_rwt((uint32_t)c->x[0]);
     static CallerHist h = { "ycEntity::RefreshWorldTransform" };
@@ -2922,6 +3027,7 @@ static void get_iso_depth(Ctx *c)
 }
 void nat__ZN7IsoAnim11GetIsoDepthEP11ycComponentRK6ycVec3fif(Ctx *c)
 {
+    THR_AUDIT(c);
     if (verify_xform()) {
         static uint32_t checked, bad;
         Ctx save = *c;
@@ -3585,6 +3691,8 @@ static CamCache *rpu_cam(Ctx *c, uint8_t *gm_, const uint64_t cam, const uint64_
     /* camera position: the translation of B's inverse (the game's code) */
     c->x[0] = cam + 0x40;
     c->x[8] = fr + 0x20;
+    if (__builtin_expect(par_audit_on > 0, 0) && c == g_par_wc)
+        par_audit_note('i', 0x1a33c0);
     f_a33c0(c);
     memcpy(cc->inv, GP(fr + 0x20), 64);
     /* M = B x A, by rows */
@@ -3810,6 +3918,8 @@ static int rpu_view(Ctx *c, uint8_t *gm_, const uint64_t RP, const uint32_t v, c
                 c->x[2] = fr + 0x10;
                 c->x[3] = fa;                    /* the object's flags (ycRenderObjectFlags) */
                 static const GuestFunc *ic;
+                if (__builtin_expect(par_audit_on > 0, 0) && c == g_par_wc)
+                    par_audit_note('k', (uint32_t)lp(RP + 0x128));
                 RT_CALL_IC(c, lp(RP + 0x128), ic);
                 key = (uint32_t)c->x[0];
                 RPU_RELOAD();
@@ -4883,6 +4993,7 @@ static int rpu_batch(Ctx *c)
 }
 void nat__ZN12ycRenderPass6UpdateEv(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0)
         off = getenv("MINA_NO_NATIVE_RPU") != NULL;
@@ -5098,6 +5209,7 @@ static void update_derived_state(Ctx *c)
 }
 void nat__ZN12ycInputState18UpdateDerivedStateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     if (verify_xform()) {
         static uint8_t before[0x1130], mine[0x1130];
         static uint32_t checked, bad;
@@ -5263,10 +5375,12 @@ static void update_frame(Ctx *c)
 }
 void nat__ZN21ycCutterAnimComponent11UpdateFrameEfb(Ctx *c)
 {
+    THR_AUDIT(c);
     if (verify_xform()) {
-        static uint8_t befores[2][0x200], mines[2][0x200];     /* (one each thread: xf_thr) */
+        static uint8_t befores[THR_SLOTS][0x200], mines[THR_SLOTS][0x200];   /* (each thread its own: xf_thr's note) */
+        const int thr = thr_slot(c);
+        uint8_t *const before = befores[thr], *const mine = mines[thr];
         static uint32_t checked, bad;
-        uint8_t *const before = befores[xf_thr(c)], *const mine = mines[xf_thr(c)];
         uint8_t *s = G(c->x[0]);
         memcpy(before, s, 0x200);
         Ctx save = *c;
@@ -5313,6 +5427,7 @@ typedef struct { uint32_t self, entry, tiles, map, cells, quarter, age; int32_t 
 static TowerKey g_tower[4];
 void nat__ZN16TowerScrollingBg10ResetTilesEv(Ctx *c)
 {
+    THR_AUDIT(c);
     memset(g_tower, 0, sizeof g_tower);
     f_723f7c_orig(c);
 }
@@ -6379,6 +6494,7 @@ extern int g_ts_on;
 extern uint64_t g_ts[32];
 void nat__ZN16TowerScrollingBg6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     if (g_ts_on <= 0) {
         tower_update(c);
         return;
@@ -6612,6 +6728,7 @@ extern int g_ts_on;
 extern uint64_t g_ts[32];
 void nat__ZN21ycCutterAnimComponent17UpdateRenderFrameEv(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_tw_stub | g_tw_rec, 0)) {
         const uint32_t a = (uint32_t)c->x[0];
         tw_stub_ev('U', a, rt_ld32(G(a + 344)), rt_ld32(G(a + 356)), *(uint8_t *)G(a + 372), rt_ld32(G(a + 380)));
@@ -6753,6 +6870,7 @@ static void shapes_stats_done(int k, int fast)
 extern int g_core_vgame;
 void nat__ZN11CombatShape12UpdateShapesEfPPKcj(Ctx *c)
 {
+    THR_AUDIT(c);
     CALLS(5);
     if (__builtin_expect(g_core_vgame, 0)) { /* MINA_VERIFY_CORE's second run: the game's code */
         f_987cac_orig(c);
@@ -7685,6 +7803,7 @@ orig:
 void f_9a7c54_orig(Ctx *c);
 void nat__ZN8GameAnim12UpdateFacingEv(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     const uint64_t O = c->x[0];
     const uint32_t f = rt_ld32(GP(O + 0x1e4));
@@ -7776,6 +7895,7 @@ static int ga_p = -1;
 #endif
 void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     if (gameanim_uq_off < 0)
         gameanim_uq_off = rt_native_off("GameAnimUQ");
     if (gameanim_uq_off) {
@@ -7861,6 +7981,7 @@ void nat__ZN8GameAnim6UpdateEP20ycUpdateQueueContext(Ctx *c)
 #undef GA_S
 void nat__ZN8GameAnim10PostUpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     if (gameanim_uq_off < 0)
         gameanim_uq_off = rt_native_off("GameAnimUQ");
     GM_BEGIN;
@@ -8084,6 +8205,7 @@ static void sm_ic(Ctx *c)
 #endif
 void nat__ZN12StateMachine6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1, verify = -1;
     if (off < 0) {
         off = rt_native_off("StateMachine");
@@ -8608,6 +8730,7 @@ static void core_verify(Ctx *c, int mode)
 }
 void nat__ZN10CombatCore6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1, verify = -1;
     if (off < 0) {
         off = rt_native_off("CoreUQ");
@@ -8849,6 +8972,7 @@ static void arm_flush_one(Ctx *c, int k)
 }
 void nat__ZN8GameAnim13GetFrameBoundEb(Ctx *c)
 {
+    THR_AUDIT(c);
     const int k = arm_active ? arm_find((uint32_t)c->x[0]) : -1;
     if (k >= 0)
         arm_flush_one(c, k);
@@ -8858,6 +8982,7 @@ void nat__ZN8GameAnim13GetFrameBoundEb(Ctx *c)
 }
 void nat__ZN16ShipIntroBossArm11ApplySplineEv(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0)
         off = getenv("MINA_NO_ARM_DEFER") != NULL;
@@ -8898,6 +9023,7 @@ void nat__ZN16ShipIntroBossArm11ApplySplineEv(Ctx *c)
 void f_99d1a8_orig(Ctx *c);
 void nat__ZN4Game12InitFromSaveEv(Ctx *c)
 {
+    THR_AUDIT(c);
     f_99d1a8_orig(c);
 #if defined(__vita__)
     GM_BEGIN;
@@ -8936,6 +9062,7 @@ void nat__ZN4Game12InitFromSaveEv(Ctx *c)
 void f_ac2490_orig(Ctx *c);
 void nat__ZNK9SpawnBase17GetPropertyEqualsEPKcPS1_yi(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1;
     if (on < 0)
         on = getenv("MINA_PROPLOG") != NULL;
@@ -8986,6 +9113,7 @@ void f_1ced98_orig(Ctx *c);
 void rt_tslot_set(int k, int on);     /* (memory.c: this thread's slot for its own caches) */
 void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
 {
+    THR_AUDIT(c);
     pin_to_core(0, "game thread");
     {
         void hle_set_thread(int k);
@@ -9023,6 +9151,7 @@ void nat__ZN12ycGameThread10ThreadMainEPv(Ctx *c)
 void f_1dfccc_orig(Ctx *c);
 void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
 {
+    THR_AUDIT(c);
     pin_to_core(1, "renderer");
     {
         void hle_set_thread(int k);
@@ -9035,12 +9164,14 @@ void nat__ZN10ycRenderer10ThreadMainEPv(Ctx *c)
 void f_d033c_orig(Ctx *c);
 void nat__ZN7ycAudio5Mixer10ThreadMainEPv(Ctx *c)
 {
+    THR_AUDIT(c);
     pin_to_core(2, "audio mixer");
     f_d033c_orig(c);
 }
 void f_cb1ac_orig(Ctx *c);
 void nat__ZN7ycAudio7Decoder10ThreadMainEPv(Ctx *c)
 {
+    THR_AUDIT(c);
     pin_to_core(2, "audio decoder");
 #if defined(__vita__)
     /* The decoders (Vorbis: the bank's short effects decoded whole when it loads, ~29 MiB
@@ -9397,6 +9528,7 @@ static uint8_t tile_cap_dc[2][0x220], tile_cap_k[2][0x100];
 static uint64_t tile_cap_list[2];
 void nat__ZN15ycRenderCmdList8DrawCallEPK16ycRenderDrawCall(Ctx *c)
 {
+    THR_AUDIT(c);
     if (tile_capture) {
         if (tile_cap_n < 2) {
             const int k = tile_cap_n;
@@ -9436,6 +9568,7 @@ static int cutter_prefill(void)
 }
 void nat__ZN24ycCutterAnimRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
 {
+    THR_AUDIT(c);
     static int verify = -1;
     if (verify < 0)
         verify = getenv("MINA_VERIFY_CUTTER") != NULL;
@@ -9570,11 +9703,13 @@ static void core_defense(uint8_t *gm_, uint64_t C)
 }
 void nat__ZN10CombatCore20UpdateCoreAttackDataEv(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     core_attack(gm_, c->x[0]);
 }
 void nat__ZN10CombatCore21UpdateCoreDefenseDataEv(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     core_defense(gm_, c->x[0]);
 }
@@ -9584,6 +9719,7 @@ void nat__ZN10CombatCore21UpdateCoreDefenseDataEv(Ctx *c)
  * blob (+0xdd), and the owner's sprite (S+0x80). */
 void nat__ZN15ShadowComponent10SetVisibleEb(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     const uint64_t S = c->x[0];
     const uint32_t vis = (uint32_t)c->x[1];
@@ -9639,6 +9775,7 @@ static uint64_t pal_group_tex(uint8_t *gm_, uint64_t tab, uint32_t idx)
 }
 void nat__ZNK16ycPaletteTexture13SetOnDrawCallEP16ycRenderDrawCallPf(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     const uint64_t P = c->x[0], D = c->x[1], out = c->x[2];
     uint64_t t = lp(P);
@@ -9847,6 +9984,7 @@ static void anim_tile_layer_props(Ctx *c)
 }
 void nat__ZN8AnimTile16UpdateLayerPropsEv(Ctx *c)
 {
+    THR_AUDIT(c);
     anim_tile_layer_props(c);
 }
 
@@ -9856,6 +9994,7 @@ void nat__ZN8AnimTile16UpdateLayerPropsEv(Ctx *c)
  * sprite's animation. */
 void nat__ZN8AnimTile10PostUpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     const uint64_t T = c->x[0], Q = c->x[1];
     if (*(uint8_t *)GP(T + 0x1bb)) {
@@ -9894,6 +10033,7 @@ void f_a907dc_orig(Ctx *c);
 int mina_start_level_index(void);
 void nat__ZN14SessionManager19StartActiveSaveSlotEv(Ctx *c)
 {
+    THR_AUDIT(c);
     f_a907dc_orig(c);
     const int idx = mina_start_level_index();
     if (idx >= 0) {
@@ -9944,6 +10084,7 @@ static inline void phys_rec(int w, uint32_t a, uint32_t b, uint32_t c_, uint32_t
 }
 void nat__ZN5ycGeo10IntersectsEjRK7ycShapeRK6ycVec3jS2_S5_j(Ctx *c)
 {
+    THR_AUDIT(c);
     if (phys_rec_on > 0)
         phys_rec(0, (uint32_t)c->x[1], (uint32_t)c->x[3], (uint32_t)c->x[4], (uint32_t)c->x[5]);
     f_1abdf4_orig(c);
@@ -9955,6 +10096,7 @@ static int tile_rec_on = -1, tile_rec_stop;
 void f_7bb798_orig(Ctx *c);
 void nat__ZN33PhysicsTileLevelCollisionCallback12CheckOverlapERKN26TileLevelCollisionCallback11CollideInfoEbRK6ycVec39ShapeTypePK7ycShape(Ctx *c)
 {
+    THR_AUDIT(c);
     if (tile_rec_on > 0 && !tile_rec_stop) {
         GM_BEGIN;
         const uint64_t ci = c->x[1];
@@ -9967,6 +10109,7 @@ void nat__ZN33PhysicsTileLevelCollisionCallback12CheckOverlapERKN26TileLevelColl
 }
 void nat__ZN18TileLevelCollision16TileLayerOverlapEPN26TileLevelCollisionCallback11CollideInfoERKNS_11CommonParamE9ShapeTypePK7ycShapeRK6ycVec3(Ctx *c)
 {
+    THR_AUDIT(c);
     if (phys_rec_on > 0) {
         GM_BEGIN;
         phys_rec(0, (uint32_t)c->x[0] | 0x80000000u, (uint32_t)c->x[4], rt_ld32(GP(c->x[1] + 0x18)), rt_ld32(GP(c->x[1] + 0x1c)));
@@ -11179,6 +11322,7 @@ void pr_probe(Ctx *c, int k, const char *name, void (*fn)(Ctx *));    /* (MINA_P
 #endif
 void nat__ZN14PhysicsManager7OverlapEjP17PhysicsQueryShapei6ycVec3P20PhysicsQueryListenerj(Ctx *c)
 {
+    THR_AUDIT(c);
 #ifdef MINA_MEMTRACE
     {   /* MINA_SLOTWATCH (memtrace.c): the pools' writers */
         void sw_pools(uint64_t T);
@@ -11280,12 +11424,14 @@ void f_7bd5bc_orig(Ctx *c);     /* TileLevelCollision::TileLayerSweep */
 void f_974fe0_orig(Ctx *c);     /* PhysicsManager::Sweep */
 void nat__ZN5ycGeo5SweepEPfP6ycVec3jRK7ycShapeRK9ycLineSegjS5_S8_j(Ctx *c)
 {
+    THR_AUDIT(c);
     if (phys_rec_on > 0)
         phys_rec(0, (uint32_t)c->x[3], (uint32_t)c->x[5], (uint32_t)c->x[6], (uint32_t)c->x[4]);
     f_1ad96c_orig(c);
 }
 void nat__ZN18TileLevelCollision14TileLayerSweepEPN26TileLevelCollisionCallback11CollideInfoERKNS_11CommonParamE9ShapeTypePK7ycShapeRK6ycVec3SC_(Ctx *c)
 {
+    THR_AUDIT(c);
     if (phys_rec_on > 0) {
         GM_BEGIN;
         phys_rec(0, (uint32_t)c->x[0] | 0x80000000u, (uint32_t)c->x[4], rt_ld32(GP(c->x[1] + 0x18)), rt_ld32(GP(c->x[1] + 0x1c)));
@@ -11733,6 +11879,7 @@ static void phys_sweep0(Ctx *c) { phys_sweep(c, 0); }
 #endif
 void nat__ZN14PhysicsManager5SweepEjP17PhysicsQueryShapeiRK9ycLineSegP20PhysicsQueryListenerj(Ctx *c)
 {
+    THR_AUDIT(c);
     if (phys_rec_on < 0)
         phys_rec_on = getenv("MINA_VERIFY_PHYS") != NULL;
     if (phys_rec_on > 0)
@@ -11799,6 +11946,7 @@ static float bez_len(const float *B, float t)
 }
 void nat__ZNK8ycBezier14GetLengthAppoxEf(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     float B[12];
     memcpy(B, GP(c->x[0]), 48);
@@ -11841,6 +11989,7 @@ static int combat_rec_on = -1, combat_rec_hit;
 static int combat_hit_any;      /* a hit ran the game's code (the defenders may have changed) */
 void nat__ZN11AttackShape18CheckAttackOverlapE16ycShapeContainerjjS0_jP12DefenseShapejb(Ctx *c)
 {
+    THR_AUDIT(c);
     if (combat_rec_on > 0 && !combat_rec_hit) {
         GM_BEGIN;
         phys_rec(0, (uint32_t)c->x[0], (uint32_t)c->x[4], (uint32_t)L64(c->sp), L32(c->sp + 8));
@@ -12313,6 +12462,7 @@ static void process_attack_list(Ctx *c, int dry)
 
 void nat__ZN13CombatManager17ProcessAttackListEi(Ctx *c)
 {
+    THR_AUDIT(c);
     CALLS(7);
     if (combat_rec_on < 0)
         combat_rec_on = getenv("MINA_VERIFY_COMBAT") != NULL;
@@ -12512,6 +12662,7 @@ cubic:
 }
 void nat__ZNK8ycSpline6GetPosEfb(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     float o[4] = { 0, 0, 0, 0 };
     const float t = c->v[0].f[0];
@@ -13828,6 +13979,7 @@ static int sp_snap(uint8_t *gm_, uint64_t W, SpSnap *sn, int max)
 }
 void nat__ZN5World18UpdateSpawnManagerEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     static int verify = -1;
     if (verify < 0) {
         const char *v = getenv("MINA_VERIFY_SPAWN");
@@ -13987,6 +14139,7 @@ void f_1e4bcc(Ctx *c);    /* ycTexture::CalcLinearMipChainSize */
 extern uint32_t g_stage_made, g_stage_kept, g_stage_gone;
 void nat__ZN9ycTexture15AllocStagingBufEj(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     if (getenv("MINA_STAGE_STATS") && (__atomic_add_fetch(&g_stage_made, 1, __ATOMIC_RELAXED) % 600) == 0)
         rt_log("[stage] records made %u, kept for reuse %u, let go %u\n", g_stage_made, g_stage_kept, g_stage_gone);
@@ -14193,6 +14346,7 @@ static void pal_report(const char *what, uint32_t got, uint32_t want)
 }
 void nat__ZNK16ycPaletteTexture12FindFromBaseERK7ycColorPKS_(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     {
         static CallerHist h = { .what = "ycPaletteTexture::FindFromBase" };
@@ -14209,6 +14363,7 @@ void nat__ZNK16ycPaletteTexture12FindFromBaseERK7ycColorPKS_(Ctx *c)
 }
 void nat__ZNK16ycPaletteTexture8GetIndexE7ycColorb(Ctx *c)
 {
+    THR_AUDIT(c);
     CALLS(10);
     GM_BEGIN;
     {
@@ -14671,6 +14826,7 @@ static void uqx_report(void)
 }
 void nat__ZN13ycUpdateQueue6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     const uint32_t uq = rwt_uq_fn;
     uq_update(c);
     rwt_uq_fn = uq;
@@ -15203,6 +15359,7 @@ static uint32_t pm_nan_turn;
 static void pm_nan_trial(Ctx *c, uint64_t comp, float dt);
 void nat__ZN18ycPaletteComponent6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     CALLS(8);
     static int skip = -1;               /* (measurement) */
     if (skip < 0)
@@ -15308,6 +15465,7 @@ ZONE_NATIVE(nat__ZN9HUDCamera6UpdateEv, f_9b30f0_orig, 4)
 void f_9a0b2c_orig(Ctx *c);
 void nat__ZN4Game6RenderEv(Ctx *c)
 {
+    THR_AUDIT(c);
     extern int g_rs_on;
     if (__builtin_expect(g_rs_on != 0, 0)) {
         if (g_rs_on < 0)
@@ -15732,6 +15890,7 @@ done:
 }
 void nat__ZN21TileLevelRenderObject6RenderERKN14ycRenderObject9RenderCtxE(Ctx *c)
 {
+    THR_AUDIT(c);
     static int mode = -1;
     if (__builtin_expect(mode < 0, 0)) {
         mode = getenv("MINA_NO_TILE_FAST") ? 0 : getenv("MINA_VERIFY_TILE") ? 2 : 1;
@@ -15835,6 +15994,7 @@ static int scratch_is_known(uint32_t a)
 static pthread_mutex_t scratch_lock = PTHREAD_MUTEX_INITIALIZER;
 void nat__ZN14ycSysAllocator5AllocEyy11ycAllocInfoPKcjy(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1;
     if (on < 0)
         on = getenv("MINA_BIGLOG") != NULL;
@@ -15867,6 +16027,7 @@ void nat__ZN14ycSysAllocator5AllocEyy11ycAllocInfoPKcjy(Ctx *c)
 static void ycsys_free(Ctx *c);
 void nat__ZN14ycSysAllocator4FreeEPvy(Ctx *c)
 {
+    THR_AUDIT(c);
     extern int g_lk_ab;
     if (g_lk_ab) {                          /* (MINA_LK_AB: its instructions) */
         void lk_meas(int m, uint64_t i0);
@@ -15913,12 +16074,14 @@ static ShopMemo shop_memo[8];
 static int shop_memo_n;
 void nat__ZN11NewShopSign6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     in_shop_sign++;
     f_39277c_orig(c);
     in_shop_sign--;
 }
 void nat__ZN4Shop12IsOutOfStockEPK7ShopDefRNS_7OutInfoE(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0)
         off = rt_native_off("__ZN4Shop12IsOutOfStockEPK7ShopDefRNS_7OutInfoE");
@@ -15967,6 +16130,7 @@ static uint32_t dm_gen;          /* one per DarknessManager::Update: what CalcTi
 static void darkness_update(Ctx *c);
 void nat__ZN15DarknessManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1, verify = -1;
     if (off < 0) {
         off = rt_native_off("__ZN15DarknessManager6UpdateEP20ycUpdateQueueContext");
@@ -16024,6 +16188,7 @@ void nat__ZN15DarknessManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
 }
 void nat__ZNK13DarknessLight6GetPosEv(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0)
         off = rt_native_off("__ZNK13DarknessLight6GetPosEv");
@@ -16243,6 +16408,7 @@ static void calc_tile(Ctx *c)
 }
 void nat__ZN15DarknessManager8CalcTileEib(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1, verify = -1;
     if (off < 0) {
         off = rt_native_off("__ZN15DarknessManager8CalcTileEib");
@@ -16347,6 +16513,7 @@ static int hs_on = -1;
 static void hash_stats(Ctx *c);
 void nat__Z10hashlittlePKvmj(Ctx *c)
 {
+    THR_AUDIT(c);
     static int verify = -1, off = -1;
     if (off < 0) {
         off = rt_native_off("__Z10hashlittlePKvmj");
@@ -16757,6 +16924,7 @@ static void write_from_base(Ctx *c)
 }
 void nat__ZN16ycPaletteTexture13WriteFromBaseEPKS_S1_(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1, verify = -1;
     if (off < 0) {
         off = rt_native_off("__ZN16ycPaletteTexture13WriteFromBaseEPKS_S1_");
@@ -17114,6 +17282,7 @@ static uint32_t pal_anim_entry(Ctx *c)
 }
 void nat__ZN18ycPaletteAnimEntry6UpdateEfPNS_10UpdateInfoE(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0)
         off = rt_native_off("__ZN18ycPaletteAnimEntry6UpdateEfPNS_10UpdateInfoE");
@@ -17753,6 +17922,7 @@ static void cjk_fonts_load(Ctx *c, const char *why)
 }
 void nat__ZN10ycTextFont7GetFontEPKcj(Ctx *c)
 {
+    THR_AUDIT(c);
     const uint64_t name = c->x[0];
     const uint32_t size = (uint32_t)c->x[1];
     static int all = -1;
@@ -17771,6 +17941,7 @@ void nat__ZN10ycTextFont7GetFontEPKcj(Ctx *c)
 void f_1c2190_orig(Ctx *c);        /* ycTextLocalizer::ReloadLanguage */
 void nat__ZN15ycTextLocalizer14ReloadLanguageEv(Ctx *c)
 {
+    THR_AUDIT(c);
     if (language_is_cjk())
         cjk_fonts_load(c, "the language");
     f_1c2190_orig(c);
@@ -17778,6 +17949,7 @@ void nat__ZN15ycTextLocalizer14ReloadLanguageEv(Ctx *c)
 void f_77c45c_orig(Ctx *c);        /* OptionsMenuLanguagePopup::UpdateState */
 void nat__ZN24OptionsMenuLanguagePopup11UpdateStateEv(Ctx *c)
 {
+    THR_AUDIT(c);
     cjk_fonts_load(c, "the language list");
     f_77c45c_orig(c);
 }
@@ -17802,6 +17974,7 @@ void nat__ZZN9ycTexture6UploadEPvEN3__18__invokeES0_S0_(Ctx *c) { __atomic_add_f
 void f_1e833c_orig(Ctx *c);
 void nat__ZN11ycGpuBuffer6UploadEPv(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1, keep = -1;
     if (on < 0) {
         on = getenv("MINA_STAGE_STATS") != NULL;
@@ -17916,6 +18089,7 @@ static void uq_fix(uint64_t Q, uint64_t key)
 }
 void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueCallback(Ctx *c)
 {
+    THR_AUDIT(c);
     const uint64_t t = g_sp_in ? now_us() : 0;
     if (uq_lazy())
         uq_fix(c->x[0], rt_ld64(G((uint32_t)c->x[1])));
@@ -17927,6 +18101,7 @@ void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueCallback(Ctx *c)
 void f_1e60cc_orig(Ctx *c);
 void nat__ZN13ycUpdateQueue3AddERK21ycUpdateQueueCallback(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_sp_in, 0)) {
         const uint64_t t = now_us();
         f_1e60cc_orig(c);
@@ -17938,6 +18113,7 @@ void nat__ZN13ycUpdateQueue3AddERK21ycUpdateQueueCallback(Ctx *c)
 void f_a94818_orig(Ctx *c);
 void nat__ZN15ShadowComponentC2EP13GameComponentP8GameAnimPKcS5_b(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_sp_stats > 0, 0)) {
         spx_shadow[0]++;
         const uint32_t r0 = spx_shadow_rwt;
@@ -18038,6 +18214,7 @@ static int uq_remove_marked(Ctx *c, uint64_t Q, uint64_t F)
 static void uq_remove_item(Ctx *c);
 void nat__ZN13ycUpdateQueue6RemoveERK21ycUpdateQueueItemInfo(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_sp_in, 0)) {
         const uint64_t t = now_us();
         uq_remove_item(c);
@@ -18142,6 +18319,7 @@ static int ec_cmp(const void *a, const void *b)
 }
 void nat__ZN14EnemyComponent6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1;
     if (on < 0)
         on = getenv("MINA_ENEMY_STATS") && v3k_icount_on();

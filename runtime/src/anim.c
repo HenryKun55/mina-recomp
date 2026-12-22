@@ -17,6 +17,7 @@
  * both (the component, the frame, its vertices, the 4 boxes). MINA_NO_NATIVES=AnimRender: the
  * game's code for both. MINA_ANIM_AB=1: the game's code and these by turns (one profile). */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -169,6 +170,7 @@ static int add_urf(uint8_t *gm_, Snap *s, uint32_t O, uint32_t F)
 
 void nat__ZN17ycCutterAnimFrame9InitVertsEv(Ctx *c)
 {
+    THR_AUDIT(c);
     GM_BEGIN;
     const uint32_t F = (uint32_t)c->x[0];
     if (rt_ld32(GP(F + 0x40)) & 2)
@@ -184,7 +186,15 @@ void nat__ZN17ycCutterAnimFrame9InitVertsEv(Ctx *c)
         init_verts(gm_, F);
         return;
     }
-    static Snap before, mine;
+    /* (each guest thread its own, on the heap: par_run's worker runs this too; thr_slot, as
+     * __thread is one copy on the Vita) */
+    static Snap *snapss_[THR_SLOTS];
+    Snap **const snapsp_ = &snapss_[thr_slot(c)];
+    if (!*snapsp_)
+        *snapsp_ = malloc(2 * sizeof(Snap));
+    Snap *const snaps_ = *snapsp_;
+#define before (snaps_[0])
+#define mine (snaps_[1])
     static uint32_t checked, bad, skipped;
     before.nr = 0;
     before.used = 0;
@@ -210,6 +220,8 @@ void nat__ZN17ycCutterAnimFrame9InitVertsEv(Ctx *c)
     if ((checked & 0xff) == 0)
         rt_log("[verify] InitVerts: %u checked, %u differ, %u not checked\n", checked, bad, skipped);
 }
+#undef before
+#undef mine
 
 /* UpdateRenderFrame's change: O the component, F its frame (index f), texture set up */
 static void render_change(Ctx *c, uint8_t *gm_, uint32_t O, uint64_t F64, uint32_t f)
@@ -246,7 +258,15 @@ int anim_render_change(Ctx *c, uint32_t O, uint32_t f)
         c->x[0] = O;
         return 1;
     }
-    static Snap before, mine;
+    /* (each guest thread its own, on the heap: par_run's worker runs this too; thr_slot, as
+     * __thread is one copy on the Vita) */
+    static Snap *snapss_[THR_SLOTS];
+    Snap **const snapsp_ = &snapss_[thr_slot(c)];
+    if (!*snapsp_)
+        *snapsp_ = malloc(2 * sizeof(Snap));
+    Snap *const snaps_ = *snapsp_;
+#define before (snaps_[0])
+#define mine (snaps_[1])
     static uint32_t checked, bad, skipped;
     before.nr = 0;
     before.used = 0;
@@ -277,6 +297,8 @@ int anim_render_change(Ctx *c, uint32_t O, uint32_t f)
     c->x[0] = O;
     return 1;
 }
+#undef before
+#undef mine
 
 /* the tower's UpdateRenderFrames on two cores (game.c, tfp_*): these natives on, no A/B by turns */
 int anim_par_ok(void)
@@ -324,7 +346,15 @@ static void urf_orig(Ctx *c, uint32_t O)
 void anim_verify_same(Ctx *c, uint32_t O, uint32_t F)
 {
     GM_BEGIN;
-    static Snap before, after;
+    /* (each guest thread its own, on the heap: par_run's worker runs this too; thr_slot, as
+     * __thread is one copy on the Vita) */
+    static Snap *snapss_[THR_SLOTS];
+    Snap **const snapsp_ = &snapss_[thr_slot(c)];
+    if (!*snapsp_)
+        *snapsp_ = malloc(2 * sizeof(Snap));
+    Snap *const snaps_ = *snapsp_;
+#define before (snaps_[0])
+#define after (snaps_[1])
     static uint32_t checked, bad, skipped, in_par, again, not_again;
     const int wide = anim_verify_urf() == 2;
     before.nr = 0;
@@ -380,3 +410,5 @@ void anim_verify_same(Ctx *c, uint32_t O, uint32_t F)
                "%u not checked, %u while the worker runs\n",
                wide ? " (wide)" : "", checked, bad, again, not_again, skipped, in_par);
 }
+#undef before
+#undef after

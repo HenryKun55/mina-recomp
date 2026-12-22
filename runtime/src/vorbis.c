@@ -12,6 +12,7 @@
  * bitstream state (decode_packed_entry_number), the vorbis_block, every
  * channel's n PCM floats and the block's local store used by the call (mapping0_inverse). */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -169,6 +170,7 @@ static long dpen_native(uint64_t book, uint64_t b)
 static uint32_t dpen_checked, dpen_differ;
 void nat_decode_packed_entry_number(Ctx *c)
 {
+    THR_AUDIT(c);
     const int mode = vorbis_mode();
     if (mode == 1 && vorbis_ab()) {
         const int side = ab_side(&ab_dpen);
@@ -628,6 +630,7 @@ static void m0_native(Ctx *c)
 static uint32_t m0_checked, m0_differ, m0_skipped;
 void nat_mapping0_inverse(Ctx *c)
 {
+    THR_AUDIT(c);
     const int mode = vorbis_mode();
     if (mode == 1 && vorbis_ab()) {
         /* the floor and residue it calls are the game's either way (their decode_packed_entry_number

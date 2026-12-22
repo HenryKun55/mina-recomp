@@ -8,6 +8,7 @@
  * fields hold guest addresses.
  */
 #include "objc_rt.h"
+#include "thraudit.h"
 
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -154,6 +155,7 @@ static void wake_init(void);
 
 void nat_SDL_Init(Ctx *c)
 {
+    THR_AUDIT(c);
     uint32_t flags = (uint32_t)A0;
     main_tid = SDL_ThreadID();
     if (!jobs_lock)
@@ -170,6 +172,7 @@ void nat_SDL_Init(Ctx *c)
 }
 void nat_SDL_SetHint(Ctx *c)
 {
+    THR_AUDIT(c);
     const char *n = gstr(A0), *v = gstr(A1);
     if (g_trace_imports)
         rt_log("SDL_SetHint(%s, %s)\n", n, v ? v : "(null)");
@@ -183,12 +186,14 @@ void nat_SDL_free(Ctx *c) { gfree((uint32_t)A0); }
 void nat_SDL_memset(Ctx *c) { memset(G(A0), (int)A1, (size_t)A2); }
 void nat_SDL_GetBasePath(Ctx *c)
 {
+    THR_AUDIT(c);
     char p[1024];
     snprintf(p, sizeof p, "%s/Contents/Resources/", g_bundle_path);
     RET(gstrdup(p));
 }
 void nat_SDL_GetPrefPath(Ctx *c)
 {
+    THR_AUDIT(c);
     /* a separate folder, so the recompiled game never touches the original's saves */
     char app[256];
     snprintf(app, sizeof app, "%s (recomp)", gstr(A1));
@@ -289,6 +294,7 @@ void nat_SDL_DestroyWindow(Ctx *c)
 void nat_SDL_GetWindowID(Ctx *c) { RET(SDL_GetWindowID(window_host(A0))); }
 void nat_SDL_GetWindowSize(Ctx *c)
 {
+    THR_AUDIT(c);
 #if defined(__vita__)
     put_int(A1, 960);
     put_int(A2, 544);
@@ -322,6 +328,7 @@ void nat_SDL_SetWindowOpacity(Ctx *c) { ON_MAIN(nat_SDL_SetWindowOpacity); RET((
 void nat_SDL_GetWindowDisplayIndex(Ctx *c) { ON_MAIN(nat_SDL_GetWindowDisplayIndex); RET((uint64_t)(int64_t)SDL_GetWindowDisplayIndex(window_host(A0))); }
 void nat_SDL_GetWindowWMInfo(Ctx *c)
 {
+    THR_AUDIT(c);
     /* version (3 bytes), subsystem (int at +4): report Cocoa, no native handles */
     uint8_t *info = G(A1);
     memset(info + 4, 0, 64);
@@ -356,6 +363,7 @@ void nat_SDL_GetDisplayUsableBounds(Ctx *c)
 
 void nat_SDL_GetMouseState(Ctx *c)
 {
+    THR_AUDIT(c);
     int x, y;
     Uint32 b = SDL_GetMouseState(&x, &y);
     put_int(A0, x);
@@ -364,6 +372,7 @@ void nat_SDL_GetMouseState(Ctx *c)
 }
 void nat_SDL_GetGlobalMouseState(Ctx *c)
 {
+    THR_AUDIT(c);
     int x, y;
     Uint32 b = SDL_GetGlobalMouseState(&x, &y);
     put_int(A0, x);
@@ -376,6 +385,7 @@ void nat_SDL_SetRelativeMouseMode(Ctx *c) { ON_MAIN(nat_SDL_SetRelativeMouseMode
 void nat_SDL_WarpMouseGlobal(Ctx *c) { ON_MAIN(nat_SDL_WarpMouseGlobal); RET((uint64_t)(int64_t)SDL_WarpMouseGlobal((int)A0, (int)A1)); }
 void nat_SDL_ShowCursor(Ctx *c)
 {
+    THR_AUDIT(c);
 #if defined(__vita__)
     /* no cursor: answered here (the game asks during play; through the main
      * thread it waited for it, up to 100 ms on the console) */
@@ -426,12 +436,14 @@ static int SDLCALL host_filter(void *ud, SDL_Event *e)
 
 void nat_SDL_SetEventFilter(Ctx *c)
 {
+    THR_AUDIT(c);
     filter_fn = A0;
     filter_ud = A1;
     SDL_SetEventFilter(filter_fn ? host_filter : NULL, NULL);
 }
 void nat_SDL_FilterEvents(Ctx *c)
 {
+    THR_AUDIT(c);
     uint64_t fn = A0, ud = A1;
     SDL_Event ev[64];
     /* run the guest filter over the queue, keeping what it accepts */
@@ -835,6 +847,7 @@ static void wake_init(void)
  * every argument is read before calling into SDL. */
 void nat_SDL_PollEvent(Ctx *c)
 {
+    THR_AUDIT(c);
     uint64_t out = A0;
     SDL_Event e;
     wake_init();
@@ -855,6 +868,7 @@ void nat_SDL_PollEvent(Ctx *c)
 }
 void nat_SDL_WaitEvent(Ctx *c)
 {
+    THR_AUDIT(c);
     uint64_t out = A0;
     SDL_Event e;
     wake_init();
@@ -877,6 +891,7 @@ void nat_SDL_WaitEvent(Ctx *c)
 }
 void nat_SDL_PeepEvents(Ctx *c)
 {
+    THR_AUDIT(c);
     uint64_t events = A0;
     int n = (int)A1, action = (int)A2;
     Uint32 minT = (Uint32)A3, maxT = (Uint32)A4;
@@ -897,22 +912,26 @@ void nat_SDL_NumJoysticks(Ctx *c) { RET((uint64_t)(int64_t)SDL_NumJoysticks()); 
 void nat_SDL_IsGameController(Ctx *c) { RET(SDL_IsGameController((int)A0)); }
 void nat_SDL_GameControllerOpen(Ctx *c)
 {
+    THR_AUDIT(c);
     SDL_GameController *gc = SDL_GameControllerOpen((int)A0);
     RET(gc ? handle_new(H_CTRL, gc) : 0);
 }
 void nat_SDL_GameControllerClose(Ctx *c)
 {
+    THR_AUDIT(c);
     SDL_GameController *gc = handle_host(A0, H_CTRL);
     if (gc) SDL_GameControllerClose(gc);
 }
 void nat_SDL_GameControllerGetJoystick(Ctx *c)
 {
+    THR_AUDIT(c);
     SDL_GameController *gc = handle_host(A0, H_CTRL);
     SDL_Joystick *j = gc ? SDL_GameControllerGetJoystick(gc) : NULL;
     RET(j ? handle_new(H_JOY, j) : 0);
 }
 void nat_SDL_JoystickInstanceID(Ctx *c)
 {
+    THR_AUDIT(c);
     SDL_Joystick *j = handle_host(A0, H_JOY);
     RET((uint64_t)(int64_t)(j ? SDL_JoystickInstanceID(j) : -1));
 }
@@ -927,6 +946,7 @@ void nat_SDL_GameControllerPathForIndex(Ctx *c) { RET(guest_name(SDL_GameControl
 void nat_SDL_GameControllerTypeForIndex(Ctx *c) { RET((uint64_t)(int64_t)SDL_GameControllerTypeForIndex((int)A0)); }
 void nat_SDL_GameControllerSetLED(Ctx *c)
 {
+    THR_AUDIT(c);
     SDL_GameController *gc = handle_host(A0, H_CTRL);
     RET((uint64_t)(int64_t)(gc ? SDL_GameControllerSetLED(gc, (Uint8)A1, (Uint8)A2, (Uint8)A3) : -1));
 }
@@ -989,6 +1009,7 @@ static void spec_to_guest(uint64_t g, const SDL_AudioSpec *s)
 
 void nat_SDL_OpenAudioDevice(Ctx *c)
 {
+    THR_AUDIT(c);
     SDL_AudioSpec want, have;
     spec_from_guest(&want, A2);
     audio_cb = rt_ld64(G(A2 + 16));

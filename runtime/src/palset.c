@@ -42,6 +42,7 @@
  * the instructions of the calls made from outside (children included) by turns of 256 such calls
  * on and off. */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -206,6 +207,7 @@ static void ps_run(Ctx *c, int on)
 
 void nat__ZN18ycPaletteComponent3SetEP16ycPaletteTexture(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(ps_mode < 0, 0)) {
         ps_mode = rt_native_off("__ZN18ycPaletteComponent3SetEP16ycPaletteTexture") ? 0
                   : getenv("MINA_NO_PALSET")                                        ? 0
@@ -240,6 +242,7 @@ void nat__ZN18ycPaletteComponent3SetEP16ycPaletteTexture(Ctx *c)
 void f_a259dc_orig(Ctx *c);
 void nat__ZN6Player9UpdatePalEv(Ctx *c)
 {
+    THR_AUDIT(c);
 #if defined(MINA_PROFILE)
     int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
     static int on = -1;
@@ -256,6 +259,7 @@ void nat__ZN6Player9UpdatePalEv(Ctx *c)
 void f_2c2004_orig(Ctx *c);
 void nat__ZN9HealthBar6UpdateEf(Ctx *c)
 {
+    THR_AUDIT(c);
 #if defined(MINA_PROFILE)
     int cp_window(Ctx *c, const char *what, void (*fn)(Ctx *));
     static int on = -1;

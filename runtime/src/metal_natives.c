@@ -12,6 +12,7 @@
  * calls) is the original's.
  */
 #include "runtime.h"
+#include "thraudit.h"
 #include "objc_rt.h"
 #include "metal_gl.h"
 #include <string.h>
@@ -262,6 +263,7 @@ static int vf_add(uint64_t f, uint64_t mask)
 void f_1e6bcc_orig(Ctx *c);
 void nat__ZN15ycVertexFormats3GetEy(Ctx *c)
 {
+    THR_AUDIT(c);
     const uint64_t mask = c->x[0];
     f_1e6bcc_orig(c);
     vf_take();
@@ -290,6 +292,7 @@ static void vf_scan(uint8_t *gm_)
 void f_1e6acc_orig(Ctx *c);
 void nat__ZN14ycVertexFormat7DestroyEv(Ctx *c)
 {
+    THR_AUDIT(c);
     __atomic_add_fetch(&vf_destroyed, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_vf_gen, 1, __ATOMIC_RELEASE);
     rt_log("[verify] vertex format %llx destroyed\n", (unsigned long long)c->x[0]);
@@ -1042,6 +1045,7 @@ ds_done:
 /* (MINA_DC_AB: see g_dc_old) */
 void nat__ZN14ycRenderDevice8DrawCallEPv(Ctx *c)
 {
+    THR_AUDIT(c);
     static int mode = -1;
     if (__builtin_expect(mode < 0, 0)) {
         g_verify_dc = getenv("MINA_VERIFY_DC") != NULL;
