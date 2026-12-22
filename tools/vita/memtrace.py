@@ -247,20 +247,21 @@ def main():
         return
     if sys.argv[2] == "urf":
         # TowerScrollingBg::Update's calls where something moved (game.c, tower_full, a MINA_MEMTRACE
-        # build): its UpdateRenderFrame calls (site 0xf0c001, the anim the object), its palette Sets
-        # (0xf0c002) and its own code between them (0x721e44). Could the UpdateRenderFrames run after
-        # the loop, two at a time? Against what each would be moved after (the loop's code and Sets after
-        # it in the same Update) and alongside (the other UpdateRenderFrames): words it writes that the
-        # other reads or writes, words it reads that the other writes. And where an UpdateRenderFrame
-        # writes: its own anim (obj .. obj + 0x400) or elsewhere (by page, with how many calls write it)
+        # build): its UpdateRenderFrame calls (site 0xf0c001, the anim the object; with the frame's
+        # InitTexture / InitVerts inside them, when they ran, merged in), its palette Sets (0xf0c002)
+        # and its own code between them (0x721e44). Can the UpdateRenderFrames run after the loop, two
+        # at a time? Each Update is either one with an anim called twice, a Set or a frame set up the
+        # first time (InitTexture / InitVerts) -- run as the game's, in order -- or not; in those not:
+        # against what each call would be moved after (the loop's code after it) and alongside (the
+        # other calls): words it writes that the other reads or writes, words it reads that the other
+        # writes (0: they can). And where a call writes: its own anim (obj .. obj + 0x400) or elsewhere.
         k = int(sys.argv[3]) if len(sys.argv) > 3 else 15
-        UPD, URF, SET = 0x721e44, 0xf0c001, 0xf0c002
-        nspan = nurf = nset = 0
-        own_w = other_w = 0
+        UPD, URF, SET, ITEX, IVERT = 0x721e44, 0xf0c001, 0xf0c002, 0xd24ac, 0xd22f0
+        inside = (URF, SET, ITEX, IVERT)
+        stats = defaultdict(int)
         later, along = defaultdict(int), defaultdict(int)
-        pages_w = defaultdict(lambda: [0, 0])       # page: words written outside the own anim, calls
-        hot = defaultdict(int)                       # word address: calls sharing it (conflicts)
-        clean = 0
+        own_w = other_w = 0
+        hot = defaultdict(int)
         def words(pg, mask):
             out = []
             while mask:
@@ -271,13 +272,17 @@ def main():
         def shared(a, b):
             """word addresses a writes that b reads or writes, or a reads that b writes"""
             out = []
-            for no, (ar, aw) in a.pages.items():
-                if no in b.pages:
-                    br, bw = b.pages[no]
+            for no, (ar, aw) in a.items():
+                if no in b:
+                    br, bw = b[no]
                     m = (aw & (br | bw)) | (ar & bw)
                     if m:
                         out += words(no, m)
             return out
+        def merge(d, pages):
+            for no, (r, w) in pages.items():
+                x = d.get(no, (0, 0))
+                d[no] = (x[0] | r, x[1] | w)
         for fr in frames:
             fs = sorted((s for s in segs if s.frame == fr), key=lambda s: s.seq)
             i = 0
@@ -286,60 +291,83 @@ def main():
                     i += 1
                     continue
                 j = i + 1
-                while j < len(fs) and (fs[j].site in (URF, SET) or (fs[j].site == UPD and fs[j].kind == 2)):
+                while j < len(fs) and (fs[j].site in inside or (fs[j].site == UPD and fs[j].kind == 2)):
                     j += 1
                 span = fs[i:j]
                 i = j
-                us = [s for s in span if s.site == URF]
+                # units: [kind, obj, pages, rare]; a call's pieces (its kind 2 rest, InitTexture/Verts) merged
+                units = []
+                for sg in span:
+                    if sg.kind == 0 and sg.site in (URF, SET):
+                        units.append([sg.site, sg.obj, {}, 0])
+                    elif sg.site in (ITEX, IVERT) or (sg.kind == 2 and sg.site in (URF, SET)):
+                        if units and units[-1][0] in (URF, SET):
+                            if sg.site in (ITEX, IVERT):
+                                units[-1][3] |= 1 if sg.site == ITEX else 2
+                        else:
+                            units.append([sg.site, sg.obj, {}, 0])
+                    else:
+                        units.append([UPD, 0, {}, 0])
+                    merge(units[-1][2], sg.pages)
+                us = [u for u in units if u[0] == URF]
                 if not us:
                     continue
-                nspan += 1
-                nurf += len(us)
-                nset += sum(1 for s in span if s.site == SET)
+                objs = defaultdict(int)
                 for u in us:
-                    bad = 0
-                    for no, (r, w) in u.pages.items():
+                    objs[u[1]] += 1
+                dup = any(v > 1 for v in objs.values())
+                nset = sum(1 for u in units if u[0] == SET)
+                tex = sum(1 for u in us if u[3] & 1)
+                vert = sum(1 for u in us if u[3] & 2)
+                stats["updates"] += 1
+                stats["calls"] += len(us)
+                stats["sets"] += nset
+                stats["init texture"] += tex
+                stats["init verts"] += vert
+                serial = dup or nset or tex or vert
+                stats["serial updates" if serial else "parallel updates"] += 1
+                stats["serial calls" if serial else "parallel calls"] += len(us)
+                if serial:
+                    continue
+                for x, u in enumerate(us):
+                    for no, (r, w) in u[2].items():
                         for a in words(no, w):
-                            if u.obj <= a < u.obj + 0x400:
+                            if u[1] <= a < u[1] + 0x400:
                                 own_w += 1
                             else:
                                 other_w += 1
-                                pages_w[no][0] += 1
-                        if w and not (u.obj >> 12 <= no <= (u.obj + 0x400) >> 12):
-                            pages_w[no][1] += 1
-                    for o in span:
+                    ux = units.index(u)
+                    for y, o in enumerate(units):
                         if o is u:
                             continue
-                        if o.site == URF:
-                            if o.seq < u.seq:
+                        if o[0] == URF:
+                            if y < ux:
                                 continue
-                            sh = shared(u, o) + shared(o, u)
+                            sh = set(shared(u[2], o[2]) + shared(o[2], u[2]))
                             if sh:
-                                along["UpdateRenderFrame / UpdateRenderFrame"] += len(set(sh))
-                        elif o.seq > u.seq:
-                            sh = shared(u, o)
+                                along["UpdateRenderFrame / UpdateRenderFrame"] += len(sh)
+                        elif y > ux:
+                            sh = set(shared(u[2], o[2]))
                             if sh:
-                                later["the loop's own code" if o.site == UPD else "ycPaletteTexture::Set"] += len(set(sh))
+                                later["the loop's own code"] += len(sh)
                         else:
                             continue
-                        for a in set(sh):
+                        for a in sh:
                             hot[a] += 1
-                        bad += len(sh)
-                    clean += bad == 0
-        print("%d Updates where something moved traced, %d UpdateRenderFrame calls (%d sharing nothing), %d palette Sets"
-              % (nspan, nurf, clean, nset))
-        print("words UpdateRenderFrame writes: %d in its own anim (obj .. +0x400), %d elsewhere" % (own_w, other_w))
-        for title, d in (("moved after the loop's code and Sets: words shared", later),
-                         ("alongside each other: words shared", along)):
+        print("%(updates)d Updates where something moved traced, %(calls)d UpdateRenderFrame calls, %(sets)d palette Sets, "
+              "%(init texture)d calls with InitTexture, %(init verts)d with InitVerts" % stats)
+        print("run as the game's (an anim twice, a Set, a frame set up): %d Updates (%d calls); the others: %d Updates (%d calls)"
+              % (stats["serial updates"], stats["serial calls"], stats["parallel updates"], stats["parallel calls"]))
+        print("in the others, words the calls write: %d in their own anim (obj .. +0x400), %d elsewhere" % (own_w, other_w))
+        for title, d in (("in the others, moved after the loop's code: words shared", later),
+                         ("in the others, alongside each other: words shared", along)):
             print("\n== %s: %d" % (title, sum(d.values())))
             for name, n in sorted(d.items(), key=lambda x: -x[1]):
                 print("%9d  %s" % (n, name))
-        print("\n== pages written outside the own anim (words, calls)")
-        for no, (n, c) in sorted(pages_w.items(), key=lambda x: -x[1][1])[:k]:
-            print("  %#010x  %7d words  %6d calls" % (no << 12, n, c))
-        print("\n== the words shared most (calls)")
-        for a, n in sorted(hot.items(), key=lambda x: -x[1])[:k]:
-            print("  %#010x  %d" % (a, n))
+        if hot:
+            print("\n== the words shared most (calls)")
+            for a, n in sorted(hot.items(), key=lambda x: -x[1])[:k]:
+                print("  %#010x  %d" % (a, n))
         return
     raise SystemExit(__doc__)
 

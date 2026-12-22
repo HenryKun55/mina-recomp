@@ -350,11 +350,11 @@ static BdQ bd_q[2][3];      /* [1]: fixed updates timed callback by callback, [0
 static int bd_fine;
 static int bd_cur;          /* the level of the queue running (pu_flush's) */
 /* par_run, by kind (0: PostUpdate's transforms, 1: Game::Update's render passes, 2: the tower's
- * remapped things' world transforms, tower.c): calls, units, the
+ * remapped things' world transforms, tower.c; 3: the tower's UpdateRenderFrames): calls, units, the
  * worker's units, total, the game thread's units, its wait; the worker's busy time, wake latency,
  * wakes too late for any unit */
 static int par_tag;
-enum { PAR_KINDS = 3 };
+enum { PAR_KINDS = 4 };
 static uint64_t bd_par_n[PAR_KINDS], bd_par_units[PAR_KINDS], bd_par_us[PAR_KINDS], bd_par_mine[PAR_KINDS], bd_par_wait[PAR_KINDS];
 static volatile uint64_t bd_w_busy[PAR_KINDS], bd_w_lat[PAR_KINDS], bd_w_units[PAR_KINDS], bd_w_wakes[PAR_KINDS], bd_w_late[PAR_KINDS];
 static volatile uint64_t bd_par_t_sig;
@@ -609,7 +609,7 @@ void bd_report(int frames, uint64_t window_us, uint64_t swap_us)
         for (unsigned k = 0; k < sizeof hs / sizeof *hs; k++)
             bd_hreset(hs[k]);
     }
-    static const char *const kind[PAR_KINDS] = { "PostUpdate transforms", "render passes", "tower remap transforms" };
+    static const char *const kind[PAR_KINDS] = { "PostUpdate transforms", "render passes", "tower remap transforms", "tower UpdateRenderFrames" };
     for (int k = 0; k < PAR_KINDS; k++)
         if (bd_par_n[k])
             rt_log("[bd] par_run %s per frame: %.1f calls, %.1f units (worker %.1f); %.3f ms = game thread's units %.3f + waiting %.3f; "
@@ -1582,7 +1582,7 @@ static void composite_stats(Ctx *c, const void *ra)
 void f_d3e24_orig(Ctx *c);
 void nat__ZN21ycCutterAnimComponent12UpdateBoundsEv(Ctx *c)
 {
-    g_bounds++;
+    __atomic_add_fetch(&g_bounds, 1, __ATOMIC_RELAXED);     /* (the worker too: the tower's UpdateRenderFrames) */
     if (__builtin_expect(g_bs_on != 0, 0) && bs_on()) {
         update_bounds_stats(c, __builtin_return_address(0));
         return;
@@ -5507,16 +5507,193 @@ void mt_leave(int kind);
 #define TF_IN(k, o) ((void)0)
 #define TF_OUT() ((void)0)
 #endif
-static inline void tf_set(Ctx *c, uint64_t sp, uint64_t a0, uint64_t a1)
+/* ---- tower_full's UpdateRenderFrames on two cores ------------------------------------------------
+ * In a call where the angle crossed a quarter, ~1000 of the tiles' anims get a new quarter and
+ * their UpdateRenderFrame (~430 instructions each: two towers, ~2100 in the fixed update). The
+ * memory traces of the climb (MINA_MEMTRACE: each call a segment, site 0xf0c001; memtrace.py TRACE
+ * urf): a call on one anim shares no word with a call on another anim, nor with the loop's code
+ * after it (it writes its own anim, ~10 words, and its bounds box, 6; reads the frame data); the
+ * only sharing was an anim called twice in one Update (with a palette change: its frame searched,
+ * then its quarter). So here each UpdateRenderFrame is put off to the end of the call, and the ones
+ * put off run there, split between the game thread and the worker (par_run), when each is the
+ * native's common case, worked out first from the same memory (urf_plan): the frame's indices good,
+ * its texture set up (flag 4) and either the same frame and texture as shown (it writes nothing)
+ * or a new frame whose quads are made (flag 2): render_change and UpdateBounds, natives, on guest
+ * memory only. Anything else and the ones put off run first, in order, on the game thread, and the
+ * rest of the call is as before: a call not in the common case (a frame to set up: InitVerts,
+ * InitTexture, the game's code), an anim already put off (the same anim twice), a palette Set.
+ * The frame search's UpdateRenderFrame (the first of an anim's two) runs in its place. The host
+ * statics UpdateRenderFrame touches end as the calls in order leave them: urf_shown_o/f (the last
+ * call's: the last one put off, or one run in place after it), g_calls[3]/[4]/[23] (added after),
+ * g_bounds (atomic). Not with the tower's checks and traces (MINA_VERIFY_TOWER_FULL, MINA_TOWER_STATS),
+ * MINA_VERIFY_URF, MINA_ANIM_AB, the natives off, a memory trace. MINA_NO_TOWER_URF_PAR=1: in their
+ * places. MINA_VERIFY_TOWER_URF_PAR=1: each batch's plans made again at the end (a change between
+ * a call's place and the end: logged), the batch run in order and on two cores from the same memory,
+ * compared; every 8th with a NaN or an infinity put in one anim's transform for both runs (then put
+ * back and run for real). */
+static inline int ptr_ok_heap_first(uint32_t a);
+static uint32_t urf_shown_o, urf_shown_f;
+extern int g_tw_stub, g_tw_rec, g_ts_on;
+int anim_verify_urf(void);
+int anim_par_ok(void);
+void anim_render_change_par(Ctx *c, uint32_t O, uint64_t F64, uint32_t f);
+typedef struct { uint32_t O, F, f, same, seq; uint64_t F64; } TfpRec;
+enum { TFP_MAX = 4096, TFP_MIN = 48, TFP_CHUNK = 32, TFP_HASH = 8192 };
+static TfpRec tfp_rec[TFP_MAX];
+static int tfp_on = -1, tfp_verify, tfp_mode, tfp_n;
+static uint32_t tfp_seq, tfp_inl_seq, tfp_inl_set;
+static uint32_t tfp_hkey[TFP_HASH], tfp_hgen[TFP_HASH], tfp_gen;
+/* calls, batches on two cores, their calls, then why in order: not the common case, an anim twice,
+ * a Set, too many, a batch too small (those calls) */
+static uint32_t tfp_st[8];
+static int tfp_pending(uint32_t O, int add)
 {
-    TF_IN(2, a0);
-    c->x[0] = a0;
-    c->x[1] = a1;
-    c->sp = sp;
-    f_1b4914(c);
-    TF_OUT();
+    uint32_t h = (O >> 3) * 2654435761u >> 19;
+    while (tfp_hgen[h] == tfp_gen) {
+        if (tfp_hkey[h] == O)
+            return 1;
+        h = (h + 1) & (TFP_HASH - 1);
+    }
+    if (add) {
+        tfp_hgen[h] = tfp_gen;
+        tfp_hkey[h] = O;
+    }
+    return 0;
 }
-static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
+/* urf_body's tests, from the same memory, nothing written: 1 when the native's common case */
+static int urf_plan(uint8_t *gm_, uint32_t O, TfpRec *r)
+{
+    const uint32_t an = rt_ld32(GP(O + 0x17c));
+    if ((int32_t)an < 0)
+        return 0;
+    const uint32_t anim = rt_ld32(GP(O + 0x40));
+    if (!ptr_ok_heap_first(anim))
+        return 0;
+    const uint32_t data = rt_ld32(GP(anim + 0x10));
+    if (!ptr_ok_heap_first(data) || an >= rt_ld32(GP(data + 0x2c)) >> 2)
+        return 0;
+    const uint32_t lst = rt_ld32(GP(data + 0x30));
+    if (!ptr_ok_heap_first(lst))
+        return 0;
+    const uint32_t A = lst + 0x38u * an, fi = rt_ld32(GP(O + 0x158));
+    if (fi >= rt_ld32(GP(A + 0x1c)) >> 2)
+        return 0;
+    const uint32_t trk = rt_ld32(GP(A + 0x20));
+    if (!ptr_ok_heap_first(trk))
+        return 0;
+    const uint32_t f = rt_ld32(GP(trk + 0x18u * fi));
+    if (f >= rt_ld32(GP(anim + 0x18)))
+        return 0;
+    const uint32_t frames = rt_ld32(GP(anim + 0x28));
+    if (!ptr_ok_heap_first(frames))
+        return 0;
+    const uint32_t F = frames + 0x58u * f, fl = rt_ld32(GP(F + 0x40));
+    if (!(fl & 4))
+        return 0;
+    r->O = O;
+    r->F = F;
+    r->f = f;
+    r->same = rt_ld32(GP(O + 0x48)) == F && rt_ld64(GP(O + 0x110)) == rt_ld64(GP(F + 0x10));
+    if (!r->same && !(fl & 2))
+        return 0;          /* (its quads to make: InitVerts) */
+    r->F64 = rt_ld64(GP(anim + 0x28)) + 0x58 * (uint64_t)(int64_t)(int32_t)f;
+    return 1;
+}
+static void tfp_exec(Ctx *c, const TfpRec *r)
+{
+    if (!r->same)
+        anim_render_change_par(c, r->O, r->F64, r->f);
+    c->x[0] = r->O;
+}
+static void tfp_unit(Ctx *c, int i, int thr)
+{
+    (void)thr;
+    const int end = (i + 1) * TFP_CHUNK < tfp_n ? (i + 1) * TFP_CHUNK : tfp_n;
+    for (int k = i * TFP_CHUNK; k < end; k++)
+        tfp_exec(c, &tfp_rec[k]);
+}
+/* the host statics as the calls in order leave them */
+static void tfp_after(void)
+{
+    uint32_t same = 0;
+    for (int k = 0; k < tfp_n; k++)
+        same += tfp_rec[k].same;
+    g_calls[3] += (uint32_t)tfp_n;
+    g_calls[4] += same;
+    g_calls[23] += (uint32_t)tfp_n - same;
+    const TfpRec *l = &tfp_rec[tfp_n - 1];
+    if (!tfp_inl_set || l->seq > tfp_inl_seq) {
+        urf_shown_o = l->O;
+        urf_shown_f = l->F;
+    }
+}
+/* the ones put off, in order, on the game thread; the rest of the call in place */
+static void tfp_flush(Ctx *c, uint64_t sp)
+{
+    if (tfp_n) {
+        for (int k = 0; k < tfp_n; k++) {
+            c->sp = sp;
+            tfp_exec(c, &tfp_rec[k]);
+        }
+        tfp_after();
+    }
+    tfp_n = 0;
+    tfp_mode = 0;
+}
+static void tfp_begin(void)
+{
+    if (__builtin_expect(tfp_on < 0, 0)) {
+#ifdef MINA_MEMTRACE
+        tfp_on = 0;     /* (the trace sees the calls in their places) */
+#else
+        tfp_on = !getenv("MINA_NO_TOWER_URF_PAR") && !rt_native_off("__ZN21ycCutterAnimComponent17UpdateRenderFrameEv") &&
+                 anim_par_ok() && !anim_verify_urf();
+#endif
+        tfp_verify = tfp_on && getenv("MINA_VERIFY_TOWER_URF_PAR") != NULL;
+        rt_log("[tower] the Update's UpdateRenderFrames: %s\n", !tfp_on ? "in their places" : tfp_verify ? "at its end, on two cores (verified)" :
+               "at its end, on two cores");
+    }
+    tfp_mode = tfp_on && !tf_log && !g_tw_stub && !g_tw_rec && !g_tw_trace_on && g_ts_on <= 0;
+    tfp_n = 0;
+    tfp_seq = tfp_inl_set = 0;
+    if (tfp_mode && ++tfp_gen == 0) {
+        memset(tfp_hgen, 0, sizeof tfp_hgen);
+        tfp_gen = 1;
+    }
+}
+static void tfp_verify_run(Ctx *c, uint64_t sp);
+static void tfp_end(Ctx *c, uint64_t sp)
+{
+    if (!tfp_mode || !tfp_n) {
+        tfp_mode = 0;
+        return;
+    }
+    if (tfp_n < TFP_MIN) {
+        tfp_st[7] += (uint32_t)tfp_n;
+        tfp_flush(c, sp);
+        return;
+    }
+    tfp_st[1]++;
+    tfp_st[2] += (uint32_t)tfp_n;
+    if (tfp_verify) {
+        tfp_verify_run(c, sp);
+    } else {
+        const uint64_t sp0 = c->sp;
+        c->sp = sp;
+        par_tag = 3;
+        par_run(c, tfp_unit, (tfp_n + TFP_CHUNK - 1) / TFP_CHUNK);
+        c->sp = sp0;
+        tfp_after();
+    }
+    if ((tfp_st[1] & 255) == 0)
+        rt_log("[tower] UpdateRenderFrames: %u calls, %u batches on two cores (%u calls); the rest in place after: not the common case %u, "
+               "an anim twice %u, a Set %u, too many %u; batches too small (in order at the end) %u calls\n", tfp_st[0], tfp_st[1], tfp_st[2],
+               tfp_st[3], tfp_st[4], tfp_st[5], tfp_st[6], tfp_st[7]);
+    tfp_n = 0;
+    tfp_mode = 0;
+}
+/* an UpdateRenderFrame of the loop (inl: the frame search's, run in its place) */
+static void tf_urf_call(Ctx *c, uint64_t sp, uint64_t a0)
 {
     TF_IN(1, a0);
     c->x[0] = a0;
@@ -5524,10 +5701,144 @@ static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
     f_d3d2c(c);
     TF_OUT();
 }
+static void tf_urf_at(Ctx *c, uint64_t sp, uint64_t a0, int inl)
+{
+    if (tfp_mode) {
+        GM_BEGIN;
+        const uint32_t seq = ++tfp_seq;
+        tfp_st[0]++;
+        const int pend = tfp_pending((uint32_t)a0, 0);
+        TfpRec r;
+        const int common = !pend && urf_plan(gm_, (uint32_t)a0, &r);
+        if (common && !inl && tfp_n < TFP_MAX) {
+            r.seq = seq;
+            tfp_rec[tfp_n++] = r;
+            tfp_pending((uint32_t)a0, 1);
+            return;
+        }
+        if (common && inl) {
+            /* in its place (another anim than those put off): which urf_shown it leaves */
+            const uint32_t so = urf_shown_o, sf = urf_shown_f;
+            urf_shown_o = 0;
+            tf_urf_call(c, sp, a0);
+            if (urf_shown_o) {
+                tfp_inl_set = 1;
+                tfp_inl_seq = seq;
+            } else {
+                urf_shown_o = so;
+                urf_shown_f = sf;
+            }
+            return;
+        }
+        tfp_st[pend ? 4 : common ? 6 : 3]++;
+        tfp_flush(c, sp);
+    }
+    tf_urf_call(c, sp, a0);
+}
+static inline void tf_urf(Ctx *c, uint64_t sp, uint64_t a0)
+{
+    tf_urf_at(c, sp, a0, 0);
+}
+static inline void tf_set(Ctx *c, uint64_t sp, uint64_t a0, uint64_t a1)
+{
+    if (tfp_mode) {
+        tfp_st[5]++;
+        tfp_flush(c, sp);
+    }
+    TF_IN(2, a0);
+    c->x[0] = a0;
+    c->x[1] = a1;
+    c->sp = sp;
+    f_1b4914(c);
+    TF_OUT();
+}
+/* MINA_VERIFY_TOWER_URF_PAR: the regions a batch writes or its NaN changes (each anim's frame fields,
+ * its boxes, its transform): taken (0), compared (1: nonzero when any differs), put back (2) */
+static uint8_t *tfp_vbuf[2];
+static uint32_t tfp_vst[5];      /* batches, calls, with a NaN or an infinity, differ, plans changed */
+static int tfp_regions(uint8_t *gm_, int k, int which)
+{
+    uint8_t *b = tfp_vbuf[which];
+    int d = 0;
+    for (int i = 0; i < tfp_n; i++) {
+        const uint32_t O = tfp_rec[i].O;
+        uint32_t at[8], len[8], nr = 0;
+        at[nr] = O + 0x48, len[nr++] = 8;
+        at[nr] = O + 0x110, len[nr++] = 0x18;
+        at[nr] = O + 0x1bc, len[nr++] = 8;
+        at[nr] = (uint32_t)lp(O + 0x60), len[nr++] = 64;
+        for (int j = 0; j < 4; j++) {
+            const uint32_t p = (uint32_t)lp(O + 0x80 + 8 * j);
+            if (!p)
+                break;
+            at[nr] = p, len[nr++] = 24;
+        }
+        for (uint32_t q = 0; q < nr; q++) {
+            if (k == 0)
+                memcpy(b, GP(at[q]), len[q]);
+            else if (k == 1)
+                d |= memcmp(b, GP(at[q]), len[q]) != 0;
+            else
+                memcpy(GP(at[q]), b, len[q]);
+            b += len[q];
+        }
+    }
+    return d;
+}
+static void tfp_verify_run(Ctx *c, uint64_t sp)
+{
+    GM_BEGIN;
+    if (!tfp_vbuf[0]) {
+        tfp_vbuf[0] = malloc(TFP_MAX * 224);
+        tfp_vbuf[1] = malloc(TFP_MAX * 224);
+    }
+    /* the plans as the memory is now (anything between a call's place and here that changed them) */
+    for (int i = 0; i < tfp_n; i++) {
+        TfpRec r;
+        const TfpRec *p = &tfp_rec[i];
+        if ((!urf_plan(gm_, p->O, &r) || r.F != p->F || r.f != p->f || r.same != p->same || r.F64 != p->F64) && tfp_vst[4]++ < 10)
+            rt_log("[verify] tower UpdateRenderFrame put off: its frame changed before the end (component %#x, frame %#x)\n", p->O, p->F);
+    }
+    const uint64_t sp0 = c->sp;
+    const int inj = (tfp_vst[0] & 7) == 7;
+    const uint32_t ik = tfp_vst[0] % (uint32_t)tfp_n, im = (uint32_t)lp(tfp_rec[ik].O + 0x60);
+    const uint32_t iat = im + 4 * (12 + tfp_vst[0] / 8 % 3);
+    static const uint32_t odd[4] = { 0x7fc00000u, 0x7f800000u, 0xff800000u, 0xffc00001u };
+    const uint32_t ival = odd[tfp_vst[0] / 8 % 4];
+    tfp_regions(gm_, 0, 0);
+    for (int round = 0; round < 1 + inj; round++) {
+        const int bad = round == 0 && inj;
+        if (bad)
+            rt_st32(GP(iat), ival);
+        for (int i = 0; i < tfp_n; i++) {
+            c->sp = sp;
+            tfp_exec(c, &tfp_rec[i]);
+        }
+        tfp_regions(gm_, 0, 1);     /* the calls in order */
+        tfp_regions(gm_, 2, 0);
+        if (bad)
+            rt_st32(GP(iat), ival);
+        c->sp = sp;
+        par_tag = 3;
+        par_run(c, tfp_unit, (tfp_n + TFP_CHUNK - 1) / TFP_CHUNK);
+        if (tfp_regions(gm_, 1, 1) && tfp_vst[3]++ < 10)
+            rt_log("[verify] tower UpdateRenderFrames on two cores differ from in order (%d calls%s)\n", tfp_n, bad ? ", a NaN put in" : "");
+        if (bad)
+            tfp_regions(gm_, 2, 0);
+        tfp_vst[2] += bad;
+    }
+    c->sp = sp0;
+    tfp_after();
+    tfp_vst[0]++;
+    tfp_vst[1] += (uint32_t)tfp_n;
+    if ((tfp_vst[0] & 63) == 0)
+        rt_log("[verify] tower UpdateRenderFrames on two cores: %u batches checked (%u calls, %u with a NaN or an infinity put in), "
+               "%u differ, %u with a frame changed before the end\n", tfp_vst[0], tfp_vst[1], tfp_vst[2], tfp_vst[3], tfp_vst[4]);
+}
 /* 1: done; 0: a path left to the original (the +0x7d0 link of the second tower, no manager) */
 static uint64_t tf_searched;    /* (MINA_TOWER_STATS: the anims called twice in a row, after the frame search and the quarter) */
 uint32_t tf_double;
-static int tower_full(Ctx *c)
+static int tower_full_body(Ctx *c)
 {
     const uint64_t O = c->x[0];
     const uint64_t sp = c->sp - 0x140;
@@ -5698,7 +6009,7 @@ static int tower_full(Ctx *c)
                                                         TS32(a + 368, 0xffffffffu);
                                                         TS32(a + 376, 0);
                                                         TS8(a + 372, 1);
-                                                        tf_urf(c, sp, a), tf_searched = a;
+                                                        tf_urf_at(c, sp, a, 1), tf_searched = a;
                                                     }
                                                     break;
                                                 }
@@ -5800,7 +6111,7 @@ static int tower_full(Ctx *c)
                                                         TS32(a + 368, 0xffffffffu);
                                                         TS32(a + 376, 0);
                                                         TS8(a + 372, 1);
-                                                        tf_urf(c, sp, a), tf_searched = a;
+                                                        tf_urf_at(c, sp, a, 1), tf_searched = a;
                                                     }
                                                     break;
                                                 }
@@ -5909,6 +6220,18 @@ static int tower_full(Ctx *c)
         }
     }
     return 1;
+}
+/* the whole call: its UpdateRenderFrames put off, run at the end (above) */
+static int tower_full(Ctx *c)
+{
+    const uint64_t sp = c->sp - 0x140;
+    tfp_begin();
+    const int r = tower_full_body(c);
+    if (r)
+        tfp_end(c, sp);
+    else
+        tfp_flush(c, sp);
+    return r;
 }
 
 /* the callees while MINA_VERIFY_TOWER_FULL compares: recorded, not run (tower.c's Set too) */

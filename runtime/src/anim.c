@@ -278,6 +278,23 @@ int anim_render_change(Ctx *c, uint32_t O, uint32_t f)
     return 1;
 }
 
+/* the tower's UpdateRenderFrames on two cores (game.c, tfp_*): these natives on, no A/B by turns */
+int anim_par_ok(void)
+{
+    if (anim_off < 0) {
+        anim_ab = getenv("MINA_ANIM_AB") != NULL;
+        anim_off = rt_native_off("AnimRender");
+    }
+    return !anim_off && !anim_ab;
+}
+/* render_change on either thread (its frame's quads made already: no InitVerts), not verified */
+void anim_render_change_par(Ctx *c, uint32_t O, uint64_t F64, uint32_t f)
+{
+    GM_BEGIN;
+    render_change(c, gm_, O, F64, f);
+    c->x[0] = O;
+}
+
 /* MINA_VERIFY_URF=1, the native's "same frame" return (it writes nothing): the game's code run on
  * the same component, what it would write (add_urf) compared with before */
 int anim_verify_urf(void)

@@ -9,3 +9,6 @@
 0 __ZN12ycRenderPass6UpdateEv
 # the tower's per-thing remapping (TowerScrollingBg::UpdateApplyPositionRemapping's loop): each call a segment
 0 __ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrollingInfoRK6ycVec3RjS6_
+# the cutter anims' frames set up the first time (inside UpdateRenderFrame: memtrace.py TRACE urf counts them)
+0 __ZN17ycCutterAnimFrame11InitTextureEv
+0 __ZN17ycCutterAnimFrame9InitVertsEv
