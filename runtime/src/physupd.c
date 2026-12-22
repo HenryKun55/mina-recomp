@@ -17,6 +17,7 @@
  * and the registers. The game's outcome stays. A call that allocates or frees (the heap's state is
  * not in the log) keeps this one's outcome and counts as skipped. */
 #include "funcs.h"
+#include "thraudit.h"
 #include "runtime.h"
 #include <stdlib.h>
 #include <string.h>
@@ -4879,6 +4880,7 @@ static void pu_verify(Ctx *c)
 
 void nat__ZN14PhysicsManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     static int verify = -1;
     if (verify < 0) {
         verify = getenv("MINA_VERIFY_PHYSUPD") != NULL;

@@ -355,18 +355,19 @@ static ssize_t lazy_pread_fd(LazyBlob *b, void *dst, uint32_t n, uint32_t off)
     }
     if (delay)
         usleep(delay);
-    ssize_t r = pread(b->fd, dst, n, (off_t)off);
+    ssize_t r = pread(__atomic_load_n(&b->fd, __ATOMIC_ACQUIRE), dst, n, (off_t)off);
     for (int t = 0; t < 3 && r != (ssize_t)n; t++) {
         const int e = errno;
         if (t == 1) {
+            /* the file opened anew; the old descriptor is left open: big reads (no lock) of other
+             * threads may be using it, and a number closed here could be given to another file
+             * while they read through it */
             const int fd = open(b->path, O_RDONLY);
-            if (fd >= 0) {
-                close(b->fd);
-                b->fd = fd;
-            }
+            if (fd >= 0)
+                __atomic_store_n(&b->fd, fd, __ATOMIC_RELEASE);
         }
         rt_log("[lazy] read of %u bytes at %u of %s: %d (errno %d), try %d\n", n, off, b->path, (int)r, e, t + 2);
-        r = pread(b->fd, dst, n, (off_t)off);
+        r = pread(__atomic_load_n(&b->fd, __ATOMIC_ACQUIRE), dst, n, (off_t)off);
     }
     return r;
 }

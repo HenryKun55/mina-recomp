@@ -20,6 +20,7 @@
  * the game's Cull calls then only recorded (not made: no entity culled for it), the float put back
  * after; the frame's culling waits for the next call. */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -211,6 +212,7 @@ static void rm_cull(Ctx *c, uint8_t *gm_, uint64_t R, uint64_t sp, int dry)
 /* SpawnComponent::Cull(bool): recorded while the game's loop runs (verify) */
 void nat__ZN14SpawnComponent4CullEb(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(rmc_rec, 0)) {
         if (rmc_ngot < RMC_MAX)
             rmc_got[rmc_ngot] = (uint32_t)c->x[0];
@@ -286,6 +288,7 @@ void rm_cull_done(void)
 void f_a711fc_orig(Ctx *c);
 void nat__ZN11RoomManager6UpdateEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(rmc_ab > 0, 0)) {
         static uint64_t ic[2], n[2];
         static uint32_t calls;

@@ -13,6 +13,7 @@
  * MINA_NO_TOWER_SKEW=1: the recompiled original. MINA_VERIFY_TOWER_SKEW=1: each call done by both
  * (from the same memory), the four outputs compared byte for byte. */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -312,6 +313,7 @@ int g_rm_on;
 static void rm_ev(char k, uint32_t a, uint32_t b, uint32_t cc, uint32_t d, uint32_t e, uint32_t f);
 void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycVec3PfPiPbf(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1, verify;
     if (on < 0) {
         verify = getenv("MINA_VERIFY_TOWER_SKEW") != NULL;
@@ -337,7 +339,9 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
     }
     /* both, from the same memory: the position (x, y), the angle, the int, the bool */
     static uint32_t checked_[2], bad_[2];
-    static __thread int inj;
+    static int injs[THR_SLOTS];     /* (each guest thread its own: thr_slot) */
+    int *const injp = &injs[thr_slot(c)];
+#define inj (*injp)
     GM_BEGIN;
     const uint32_t P = (uint32_t)c->x[3], ANG = (uint32_t)c->x[4], OI = (uint32_t)c->x[5], OB = (uint32_t)c->x[6];
     {
@@ -402,6 +406,7 @@ void nat__ZN16TowerScrollingBg31GetPerspectiveSkewedPosAndAngleEP8GameAnimbP6ycV
                __atomic_load_n(bad_p, __ATOMIC_RELAXED),
                sk_hits[0] + sk_hits[1] + sk_hits[2], sk_calls[0] + sk_calls[1] + sk_calls[2]);
 }
+#undef inj
 
 /* ---- TowerScrollingBg::ApplyPositionRemapping(float, float, GameComponent*, TowerScrollingInfo*,
  * ycVec3 const&, unsigned&, ycVec3 const&) (0x100721200), the common case natively: the flags
@@ -576,6 +581,7 @@ static void ts_report(void)
 void f_71fab4_orig(Ctx *c);
 void nat__ZN16TowerScrollingBg28UpdateApplyPositionRemappingEP20ycUpdateQueueContext(Ctx *c)
 {
+    THR_AUDIT(c);
     if (!ts_on()) {
         f_71fab4_orig(c);
         return;
@@ -591,6 +597,7 @@ static int rmp_armed, rmp_n, rmp_cur;
 static int rmp_init(void);
 void nat__ZN16TowerScrollingBg22ApplyPositionRemappingERK6ycVec3b(Ctx *c)
 {
+    THR_AUDIT(c);
     rmp_armed = rmp_init();
     rmp_n = rmp_cur = 0;
     if (!ts_on()) {
@@ -1119,6 +1126,7 @@ static void remap_b6_verify(Ctx *c, uint32_t *checked, uint32_t *bad)
 
 void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrollingInfoRK6ycVec3RjS6_(Ctx *c)
 {
+    THR_AUDIT(c);
     static int on = -1, verify;
     static uint32_t checked, bad, fast, all;
     if (on < 0) {
@@ -1235,6 +1243,7 @@ extern int g_tw_stub, g_tw_rec;
 void tw_stub_ev(uint32_t k, uint32_t a, uint32_t b, uint32_t c3, uint32_t d, uint32_t e);
 void nat__ZN16ycPaletteTexture3SetEPKc(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_tw_stub | g_tw_rec, 0)) {
         tw_stub_ev('S', (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)(c->x[0] >> 32), (uint32_t)(c->x[1] >> 32), 0);
         if (g_tw_stub)
@@ -1256,12 +1265,14 @@ void f_1b2c80_orig(Ctx *c);
 void f_1b2c38_orig(Ctx *c);
 void nat__ZN18ycPaletteComponent3SetEP17ycPaletteResource(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_rm_on, 0))
         rm_ev('S', (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, 0, 0);
     f_1b2c80_orig(c);
 }
 void nat__ZN18ycPaletteComponent10SetDefaultEv(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(g_rm_on, 0))
         rm_ev('D', (uint32_t)c->x[0], 0, 0, 0, 0, 0);
     f_1b2c38_orig(c);

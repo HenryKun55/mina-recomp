@@ -9,6 +9,7 @@
  * Made by: python3 tools/recomp/mk_execute.py build/gen/funcs_011.c runtime/src/execute.c
  * MINA_NO_NATIVES=ycRenderCmdList7Execute runs the generated one. */
 #include "funcs.h"
+#include "thraudit.h"
 #include "runtime.h"
 #include <stdlib.h>
 #include "metal_gl.h"
@@ -1743,6 +1744,7 @@ L_1df5b0:
 void f_1de5a4_orig(Ctx *c);
 void nat__ZN15ycRenderCmdList7ExecuteEv(Ctx *c)
 {
+    THR_AUDIT(c);
     if (__builtin_expect(!g_exec_draw_type, 0))
         exec_init();
     static int ab = -1;

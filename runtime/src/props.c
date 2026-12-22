@@ -8,6 +8,7 @@
  * MINA_PROPS_AB=1: the game's code and the native by turns, call by call, in guest instructions
  * (v3k_icount, the Vita3K-icount fork) and on the game's clock. MINA_NO_NATIVES=<name>: the game's. */
 #include "runtime.h"
+#include "thraudit.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -145,6 +146,7 @@ static void ab_log(const char *what, uint64_t *ic, uint64_t *us, uint32_t *n)
 
 void nat__ZNK21ycCutterAnimComponent11GetPropertyEjii(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0) {
         off = rt_native_off("__ZNK21ycCutterAnimComponent11GetPropertyEjii");
@@ -192,6 +194,7 @@ void nat__ZNK21ycCutterAnimComponent11GetPropertyEjii(Ctx *c)
 
 void nat__ZNK9SpawnBase11GetPropertyEPKc11ycStringRef(Ctx *c)
 {
+    THR_AUDIT(c);
     static int off = -1;
     if (off < 0) {
         off = rt_native_off("__ZNK9SpawnBase11GetPropertyEPKc11ycStringRef");
