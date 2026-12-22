@@ -22,7 +22,16 @@ until [ -n "$pid" ] || [ $t -gt 180 ]; do
 done
 [ -n "$pid" ] || { echo "no Vita3K after 180 s"; "$ROOT/tools/vita/stop.sh"; exit 1; }
 # (its every line kept in $BUILD/drive.txt: a boot that never reaches the title says why)
-"$ROOT/tools/vita/drive.py" 300 --until title 2>&1 | tee "$BUILD/drive.txt" | tail -1
+# (no title seen: drive.py sends no key and says so; the run ends here, no warp into a screen
+# not known)
+"$ROOT/tools/vita/drive.py" 300 --until title > "$BUILD/drive.txt" 2>&1
+drv=$?
+tail -1 "$BUILD/drive.txt"
+if [ $drv -ne 0 ]; then
+    "$ROOT/tools/vita/stop.sh"
+    echo MINA_FPS=1 > "$D/env.txt"
+    exit 1
+fi
 st=0; n=0
 for l in $LEVELS; do
     n=$((n + 1))
