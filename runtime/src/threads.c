@@ -574,7 +574,19 @@ static void imp_pthread_mutex_destroy(Ctx *c)
  * groups, sleeps): the [spike] lines say how much of a long update was waiting */
 uint64_t g_spk_wait_us[32];
 uint64_t a_now(void);
-#define WAIT_T0 const uint64_t wt0_ = a_now()
+/* the watchdog's view (metal.c): what each guest thread is blocked in now (the import, its
+ * object, since when; g_tw_fn 0: not waiting) */
+const char *volatile g_tw_fn[32];
+volatile uint32_t g_tw_obj[32];
+volatile uint64_t g_tw_t0[32];
+#define WAIT_T0                                                   \
+    const uint64_t wt0_ = a_now();                                \
+    do {                                                          \
+        const uint32_t twi_ = c->thread_id < 32 ? c->thread_id : 0; \
+        g_tw_obj[twi_] = (uint32_t)A0;                            \
+        g_tw_t0[twi_] = wt0_;                                     \
+        g_tw_fn[twi_] = __func__;                                 \
+    } while (0)
 #define WAIT_T1 WAIT_T1K(5)
 /* the game thread's waits by kind (MINA_BREAKDOWN: mutex, condition variable, semaphore, group,
  * sleep, other), and the semaphores it waits on most (by guest object) */
@@ -599,21 +611,39 @@ static inline void gt_wait_note(Ctx *c, int k, uint64_t us, uint32_t obj)
 }
 #define WAIT_T1K(k) WAIT_T1KO(k, 0)
 #define WAIT_T1KO(k, o) do { const uint64_t wus_ = a_now() - wt0_; \
+        g_tw_fn[c->thread_id < 32 ? c->thread_id : 0] = NULL; \
         g_spk_wait_us[c->thread_id < 32 ? c->thread_id : 0] += wus_; gt_wait_note(c, k, wus_, o); } while (0)
+/* a guest mutex's owner (the watchdog's view): its thread id at +16 (macOS's opaque bytes, which
+ * only these imports touch) while held, 0 after (a recursive one's inner unlock clears it too) */
+#define MX_OWNER(c) rt_st32(G(A0 + 16), (c)->thread_id)
+#define MX_FREE() rt_st32(G(A0 + 16), 0)
 static void imp_pthread_mutex_lock(Ctx *c)
 {
     pthread_mutex_t *m = host_mutex((uint32_t)A0, 0);
     if (pthread_mutex_trylock(m) == 0) {
+        MX_OWNER(c);
         RET(0);
         return;
     }
     WAIT_T0;
     const int r = pthread_mutex_lock(m);
     WAIT_T1K(0);
+    MX_OWNER(c);
     RET(r);
 }
-static void imp_pthread_mutex_trylock(Ctx *c) { RET(pthread_mutex_trylock(host_mutex((uint32_t)A0, 0))); }
-static void imp_pthread_mutex_unlock(Ctx *c) { RET(pthread_mutex_unlock(host_mutex((uint32_t)A0, 0))); }
+static void imp_pthread_mutex_trylock(Ctx *c)
+{
+    const int r = pthread_mutex_trylock(host_mutex((uint32_t)A0, 0));
+    if (r == 0)
+        MX_OWNER(c);
+    RET(r);
+}
+static void imp_pthread_mutex_unlock(Ctx *c)
+{
+    pthread_mutex_t *m = host_mutex((uint32_t)A0, 0);
+    MX_FREE();
+    RET(pthread_mutex_unlock(m));
+}
 
 static pthread_cond_t *host_cond(uint32_t g)
 {
@@ -648,7 +678,9 @@ static void imp_pthread_cond_broadcast(Ctx *c) { RET(pthread_cond_broadcast(host
 static void imp_pthread_cond_wait(Ctx *c)
 {
     WAIT_T0;
+    rt_st32(G(A1 + 16), 0);
     const int r = pthread_cond_wait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0));
+    rt_st32(G(A1 + 16), c->thread_id);
     WAIT_T1K(1);
     RET(r);
 }
@@ -658,7 +690,9 @@ static void imp_pthread_cond_timedwait(Ctx *c)
     ts.tv_sec = (time_t)rt_ld64(G(A2));
     ts.tv_nsec = (long)rt_ld64(G(A2 + 8));
     WAIT_T0;
+    rt_st32(G(A1 + 16), 0);
     int r = pthread_cond_timedwait(host_cond((uint32_t)A0), host_mutex((uint32_t)A1, 0), &ts);
+    rt_st32(G(A1 + 16), c->thread_id);
     WAIT_T1K(1);
     RET(r == ETIMEDOUT ? 60 : r);   /* macOS ETIMEDOUT = 60 */
 }

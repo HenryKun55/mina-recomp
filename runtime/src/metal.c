@@ -323,17 +323,30 @@ void gpu_locksites_report(void)
                    locksite[i].n, locksite[i].ra);
     memset(locksite, 0, sizeof locksite);
 }
+/* the watchdog's view: the GPU lock's holder (its guest thread id + 1, 0x100 + 0 for a thread
+ * without a guest context; 0 free) and where it took it, and where each thread waits for it */
+volatile uint32_t g_gpu_owner;
+void *volatile g_gpu_owner_ra;
+void *volatile g_gpu_wait_ra[32];
+static int gpu_depth;
 void gpu_lock(void)
 {
     if (pthread_mutex_trylock(&gpu_mutex) != 0) {
         const uint64_t t0 = spk_now();
+        g_gpu_wait_ra[spk_tid()] = __builtin_return_address(0);
         pthread_mutex_lock(&gpu_mutex);
+        g_gpu_wait_ra[spk_tid()] = NULL;
         const uint64_t dt = spk_now() - t0;
         g_spk_lock_us[spk_tid()] += dt;
         if (locksites < 0)
             locksites = getenv("MINA_LOCKSITES") != NULL;
         if (locksites)
             locksite_note(__builtin_return_address(0), spk_tid(), dt);
+    }
+    if (gpu_depth++ == 0) {
+        Ctx *thread_ctx(void);
+        g_gpu_owner = thread_ctx() ? spk_tid() + 1 : 0x100;
+        g_gpu_owner_ra = __builtin_return_address(0);
     }
     if (__atomic_load_n(&ntexq, __ATOMIC_ACQUIRE))
         texq_drain();
@@ -351,7 +364,14 @@ void gpu_lock(void)
         gl_owned = 1;
     }
 }
-void gpu_unlock(void) { pthread_mutex_unlock(&gpu_mutex); }
+void gpu_unlock(void)
+{
+    if (--gpu_depth == 0) {
+        g_gpu_owner = 0;
+        g_gpu_owner_ra = NULL;
+    }
+    pthread_mutex_unlock(&gpu_mutex);
+}
 
 /* ---- property bags --------------------------------------------------------------------- */
 
@@ -3283,6 +3303,30 @@ volatile RDbg g_rdbg;
 /* No frame for 15 s (after the first; level loads take a few): where the renderer is and what the game
  * thread does, once per stall - for the rare hangs at level loads */
 extern volatile int g_game_stage;
+/* each guest thread blocked in a wait (threads.c), a mutex's holder; the GPU lock's holder and
+ * waiters; the last draw call */
+static void watchdog_threads(void)
+{
+    extern const char *volatile g_tw_fn[32];
+    extern volatile uint32_t g_tw_obj[32];
+    extern volatile uint64_t g_tw_t0[32];
+    extern volatile int g_par_active;
+    uint64_t a_now(void);
+    const uint64_t now = a_now();
+    rt_log("[watchdog]   last draw call: prim %#x, %u, %u instances; %u render encoders; GPU lock: holder %#x (from %p); "
+           "par_run active %d\n", g_rdbg.prim, g_rdbg.count, g_rdbg.instances, g_rdbg.passes, g_gpu_owner, g_gpu_owner_ra,
+           g_par_active);
+    for (int t = 0; t < 32; t++) {
+        const char *fn = g_tw_fn[t];
+        const uint32_t obj = g_tw_obj[t];
+        if (fn)
+            rt_log("[watchdog]   thread %d: in %s on %#x for %.1f s\n", t, fn, obj, (now - g_tw_t0[t]) / 1e6);
+        if (fn && strstr(fn, "mutex_lock") && obj)
+            rt_log("[watchdog]     mutex %#x held by thread %u\n", obj, rt_ld32(G(obj + 16)));
+        if (g_gpu_wait_ra[t])
+            rt_log("[watchdog]   thread %d: waits for the GPU lock (from %p)\n", t, g_gpu_wait_ra[t]);
+    }
+}
 static int watchdog_entry(SceSize args, void *argp)
 {
     (void)args;
@@ -3317,6 +3361,13 @@ static int watchdog_entry(SceSize args, void *argp)
                 const MPipeline *p = g_rdbg.pipe;
                 rt_log("[watchdog]   pipeline now: vs %d fs %d ntex %d prog %u\n", p->vs, p->fs, p->ntex, p->prog);
             }
+            watchdog_threads();
+        }
+        if (told && (still == 30 || still == 60 || still == 120)) {
+            rt_log("[watchdog] still no frame after %d s: renderer stage %d, %u draws (last: prim %#x, %u, %u instances), "
+                   "%u render encoders, game thread stage %d\n", still, g_rdbg.stage, g_rdbg.draws, g_rdbg.prim,
+                   g_rdbg.count, g_rdbg.instances, g_rdbg.passes, g_game_stage);
+            watchdog_threads();
         }
     }
     return 0;
@@ -3340,6 +3391,7 @@ static void watchdog_start(void) {}
 int g_present_frames;
 void metal_present(uint64_t drawable)
 {
+    g_rdbg.stage = 19;
     GL_DIRTY();
     objc_frame_end();         /* GPU resources released 3 frames ago are freed */
     {
@@ -3421,6 +3473,7 @@ void metal_present(uint64_t drawable)
         }
         g_rdbg.stage = 20;
         vglSwapBuffers(GL_FALSE);
+        g_rdbg.stage = 21;
         g_rdbg.presents++;
 #ifdef MINA_GXD
         {

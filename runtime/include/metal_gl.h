@@ -224,10 +224,14 @@ extern const char *const g_shader_names[];    /* "cutteranim_PALETTE.frag" (the 
 /* Where the renderer is (a watchdog reports it when no frame comes for seconds):
  * cheap stores at the steps of a draw */
 typedef struct RDbg {
-    int stage;               /* 1 draw_setup ... 9 drawn; 20 present */
+    int stage;               /* 1 draw_setup ... 9 set up; 10/11 in/after a draw call, 12/13 a batch's;
+                              * 19 metal_present, 20 in the swap, 21 after; 30 pass begin, 31/32 in/after
+                              * endEncoding, 33 a render encoder made, 34/35 in/after a blit copy, 36/37
+                              * in/after a texture upload */
     const void *pipe;
     int vs, fs, ntex, k;
     uint32_t draws, presents;
+    uint32_t count, prim, instances, passes;   /* the last draw call's; render encoders made */
 } RDbg;
 extern volatile RDbg g_rdbg;
 
