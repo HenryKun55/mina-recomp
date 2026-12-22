@@ -475,6 +475,72 @@ void f_721a4c(Ctx *c);
 void f_1b2c80(Ctx *c);
 void f_1b2c38(Ctx *c);
 
+/* fmodf, the same result in fewer instructions: fmod's result is exact (always representable), so
+ * any way that gets the exact value gets fmodf's bits. In double: q = trunc(|x| / |y|) (off by at
+ * most one, fixed after), |x| - q|y| exact (q < 2^28 and |y|'s 24 bits: the product fits 53 bits;
+ * the difference is a multiple of |y|'s last bit below 2|y|: it fits too), the sign x's. Anything
+ * else (x or y not finite, y zero or so small the result could be subnormal, a quotient from 2^28
+ * on) goes to fmodf itself. ~20 instructions where newlib's fmodf (a loop on the bits, one step a
+ * bit of exponent between them) was ~90 in the climb's calls: two a thing in the remapping.
+ * (Checked on the Mac against libm's fmodf: 400M pairs (random bits, the tower's ranges, near
+ * multiples), 0 differ.) MINA_NO_TOWER_FMOD=1: fmodf. MINA_VERIFY_TOWER_FMOD=1: each call both
+ * ways, the bits compared. */
+static inline float tw_fmodf(float x, float y)
+{
+    const uint32_t ux = f2u(x) & 0x7fffffffu, uy = f2u(y) & 0x7fffffffu;
+    if (ux >= 0x7f800000u || uy >= 0x7f800000u || uy < 0x0c800000u)
+        return fmodf(x, y);
+    if (ux < uy)
+        return x;
+    const double ax = (double)u2f(ux), ay = (double)u2f(uy);
+    const double qd = ax / ay;
+    if (!(qd < 268435456.0))
+        return fmodf(x, y);
+    const double q = (double)(int32_t)qd;
+    double r = ax - q * ay;
+    if (r < 0.0)
+        r += ay;
+    else if (r >= ay)
+        r -= ay;
+    return u2f(f2u((float)r) | (f2u(x) & 0x80000000u));
+}
+static int twf_on = -1, twf_verify;
+static uint32_t twf_calls, twf_bad, twf_odd;
+static float rm_fmod(float x, float y)
+{
+    if (__builtin_expect(twf_on <= 0 || twf_verify, 0)) {
+        if (twf_on < 0) {
+            twf_on = getenv("MINA_NO_TOWER_FMOD") == NULL;
+            twf_verify = twf_on && getenv("MINA_VERIFY_TOWER_FMOD") != NULL;
+            rt_log("[tower] the remapping's fmodf: %s\n", !twf_on ? "newlib's" : twf_verify ? "in double, verified" : "in double");
+        }
+        if (!twf_on)
+            return fmodf(x, y);
+        if (twf_verify) {
+            const float a = fmodf(x, y), b = tw_fmodf(x, y);
+            const uint32_t n = ++twf_calls;
+            if (f2u(a) != f2u(b) && !(a != a && b != b) && ++twf_bad <= 10)
+                rt_log("[verify] tower fmodf differs: %#x %#x: %#x, fmodf's %#x\n", f2u(x), f2u(y), f2u(b), f2u(a));
+            if ((n & 63) == 0) {
+                /* (and with this call's x, y made NaN, inf, zero, -0, tiny: compared, not used) */
+                static const uint32_t odd[] = { 0x7fc00000u, 0xffc00001u, 0x7f800000u, 0xff800000u, 0, 0x80000000u, 1, 0x00800000u, 0x0c7fffffu };
+                for (unsigned i = 0; i < sizeof odd / sizeof odd[0]; i++)
+                    for (int w = 0; w < 2; w++) {
+                        const float xx = w ? x : u2f(odd[i]), yy = w ? u2f(odd[i]) : y;
+                        const float a2 = fmodf(xx, yy), b2 = tw_fmodf(xx, yy);
+                        twf_odd++;
+                        if (f2u(a2) != f2u(b2) && !(a2 != a2 && b2 != b2) && ++twf_bad <= 10)
+                            rt_log("[verify] tower fmodf differs: %#x %#x: %#x, fmodf's %#x\n", f2u(xx), f2u(yy), f2u(b2), f2u(a2));
+                    }
+            }
+            if ((n & 0xffff) == 0)
+                rt_log("[verify] tower fmodf: %u calls checked (and %u with NaN, inf, zeros, tiny), %u differ\n", n, twf_odd, twf_bad);
+            return a;
+        }
+    }
+    return tw_fmodf(x, y);
+}
+
 /* the new position (pure): the tower O, the call's s0, s1 (lo, hi), s2 and d3's lanes */
 static void rm_pos_v(uint8_t *gm_, uint32_t O, float lo, float hi, float s2, float s3a, float s3b, float *xn, float *y2,
                      float *z2)
@@ -482,9 +548,9 @@ static void rm_pos_v(uint8_t *gm_, uint32_t O, float lo, float hi, float s2, flo
     const float a = ldf(O + 2104) + s2;
     *y2 = ldf(O + 2108) + s3a;
     *z2 = ldf(O + 2112) + s3b;
-    const float r = fmodf(a - lo, hi - lo);
+    const float r = rm_fmod(a - lo, hi - lo);
     const float xw = r + (!(pos_nz(r) || is_zero(r)) ? hi : lo);
-    const float r2 = fmodf(xw - s2, K_0_4);
+    const float r2 = rm_fmod(xw - s2, K_0_4);
     *xn = xw - (r2 + (!(pos_nz(r2) || is_zero(r2)) ? K_0_4 : 0.0f));
 }
 static void rm_pos(uint8_t *gm_, const Ctx *c, float *xn, float *y2, float *z2)
@@ -1117,6 +1183,111 @@ static void remap_b6_verify(Ctx *c, uint32_t *checked, uint32_t *bad)
     }
 }
 
+/* the 0x20c case's part (and the bit 0 case's after its x): the side from x to C+0x15c, C+0xb0's IsA
+ * and its +0x1e8 and +0xf8's +0x3c, the flags' bit 5 */
+static void remap_common(Ctx *c, uint8_t *gm_, uint32_t O, uint32_t C, uint32_t F, float x)
+{
+    const uint64_t sp = c->sp - 0xc0;
+    const int32_t side = remap_side(gm_, O, x);
+    uint64_t x0, x1 = c->x[1];
+    rt_st32(GP(C + 348), (uint32_t)side);
+    x0 = rt_ld64(GP(C + 176));
+    if (x0) {
+        c->x[0] = x0;
+        c->x[1] = 0x9e39a155e35e877eull;
+        remap_call(c, sp, lp(lp(x0) + 24), 0);
+        x0 = c->x[0];
+        x1 = c->x[1];
+        const uint32_t a = lp(C + 176);
+        if ((uint32_t)x0 != 0 && a) {
+            rt_st32(GP(a + 488), (uint32_t)side);
+            rt_st32(GP(lp(a + 248) + 60), (uint32_t)side);
+        }
+    }
+    const uint32_t f2 = rt_ld32(GP(F));
+    if ((f2 & 0x22) == 2) {
+        rt_st32(GP(F), f2 | 0x20);
+        c->x[0] = C;
+        c->x[1] = rt_ld64(GP(O + 376));
+        remap_call(c, sp, lp(lp(C) + 152), 1);
+        x0 = c->x[0];
+        x1 = c->x[1];
+    }
+    c->x[0] = x0;
+    c->x[1] = x1;
+}
+
+/* ---- the flags with bit 0 and bit 3 and none of 4, 6, 7, 8, 10, 11 (0x2f: ~40 calls a fixed update in
+ * the climb, all of the "others"): the thing's x wrapped into [lo, hi) (s0, s1): fmodf(x - lo, hi - lo)
+ * plus hi when below zero (or unordered), else lo. Not the x it has (T+0xdc): the three set at T+0x9c
+ * (x, then T's +0xe0, +0xe4: the game's copies T+0x80..+0x9c back as they were) and T's
+ * RefreshWorldTransform (x1 = C, as the game's); then the 0x20c case's part with that x (the x it
+ * had when the same). The recompiled original (0x100721220..0x721490) the same way: its loads,
+ * compares and stores; x0, x1 at the end as its. */
+static float remap_wrap_x(uint8_t *gm_, const Ctx *c, uint32_t T, int *moved)
+{
+    const float x = ldf(T + 220), lo = c->v[0].f[0], hi = c->v[1].f[0];
+    const float r = rm_fmod(x - lo, hi - lo);
+    const float xw = r + (!(pos_nz(r) || is_zero(r)) ? hi : lo);
+    *moved = !(xw == x);
+    return *moved ? xw : x;
+}
+static void remap_wrap(Ctx *c, uint8_t *gm_)
+{
+    const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1], F = (uint32_t)c->x[3];
+    const uint32_t T = lp(C + 16);
+    int moved;
+    const float x = remap_wrap_x(gm_, c, T, &moved);
+    if (moved) {
+        const uint32_t y = rt_ld32(GP(T + 224)), z = rt_ld32(GP(T + 228));
+        rt_st32(GP(T + 160), y);
+        rt_st32(GP(T + 164), z);
+        stf(T + 156, x);
+        const uint64_t sp = c->sp;
+        c->x[0] = T;
+        c->x[1] = C;
+        c->sp = sp - 0xc0;
+        g_rwt_tag = "TowerScrollingBg::ApplyPositionRemapping (native, bit 0)";
+        f_1cb43c(c);
+        g_rwt_tag = NULL;
+        c->sp = sp;
+    } else
+        c->x[1] = C;
+    remap_common(c, gm_, O, C, F, x);
+}
+/* MINA_VERIFY_TOWER_REMAP for it: the native's outcome worked out from the same memory, the game's
+ * code run (its RefreshWorldTransform recorded), then compared: T+0x9c..+0xa8 (when moved), the
+ * RefreshWorldTransform call (one, on T, only when moved), C+0x15c */
+static void remap_wrap_verify(Ctx *c, uint32_t *checked, uint32_t *bad)
+{
+    GM_BEGIN;
+    const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1];
+    const uint32_t T = lp(C + 16);
+    int moved;
+    const float x = remap_wrap_x(gm_, c, T, &moved);
+    const int32_t side = remap_side(gm_, O, x);
+    const uint32_t y = rt_ld32(GP(T + 224)), z = rt_ld32(GP(T + 228));
+    g_rm_n = 0;
+    g_rm_on = 1;
+    f_721200_orig(c);
+    g_rm_on = 0;
+    (*checked)++;
+    uint32_t nr = 0, other = 0;
+    for (uint32_t k = 0; k < g_rm_n && k < 64; k++)
+        if (g_rm_ev[k].k == 'R')
+            nr += g_rm_ev[k].a == T ? 1 : 0, other += g_rm_ev[k].a != T;
+    const char *why = NULL;
+    if ((int32_t)rt_ld32(GP(C + 348)) != side)
+        why = "the side";
+    else if (nr != (uint32_t)moved || other)
+        why = "RefreshWorldTransform";
+    else if (moved && (rt_ld32(GP(T + 156)) != f2u(x) || rt_ld32(GP(T + 160)) != y || rt_ld32(GP(T + 164)) != z))
+        why = "the position";
+    if (why && ++*bad <= 10)
+        rt_log("[verify] tower remap (bit 0) differs: %s: tower %#x thing %#x x %#x moved %d side %d / the game's %d, %u RefreshWorldTransform\n",
+               why, O, C, f2u(x), moved, side, (int32_t)rt_ld32(GP(C + 348)), nr);
+}
+
 void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18TowerScrollingInfoRK6ycVec3RjS6_(Ctx *c)
 {
     static int on = -1, verify;
@@ -1124,18 +1295,21 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
     if (on < 0) {
         verify = getenv("MINA_VERIFY_TOWER_REMAP") != NULL;
         on = getenv("MINA_NO_TOWER_REMAP") == NULL;
-        rt_log("[tower] ApplyPositionRemapping: %s\n", !on ? "the original" : verify ? "native 0x20c and bit 6 cases, verified" : "native 0x20c and bit 6 cases");
+        rt_log("[tower] ApplyPositionRemapping: %s\n", !on ? "the original" : verify ? "native 0x20c, bit 6 and bit 0 cases, verified" : "native 0x20c, bit 6 and bit 0 cases");
     }
     GM_BEGIN;
     const uint32_t O = (uint32_t)c->x[0], C = (uint32_t)c->x[1], F = (uint32_t)c->x[3];
     const uint32_t fl = rt_ld32(GP(F));
     const int common = on && (fl & 0x8) && !(fl & (0x1 | 0x10 | 0x40 | 0x80 | 0x100 | 0x800));
     const int b6 = on && (fl & 0x40);
-    static uint32_t checked6, bad6;
+    const int wrap = on && (fl & 0x9) == 0x9 && !(fl & (0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800));
+    static uint32_t checked6, bad6, checkedw, badw;
     if (verify) {
         all++;
         if (b6)
             remap_b6_verify(c, &checked6, &bad6);
+        else if (wrap)
+            remap_wrap_verify(c, &checkedw, &badw);
         else if (common) {
             const int32_t mine = remap_side(gm_, O, ldf(lp(C + 16) + 220));
             f_721200_orig(c);
@@ -1154,8 +1328,8 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
                 break;
             }
         if (all % 4096 == 0) {
-            rt_log("[verify] tower remap: %u calls, %u of the 0x20c case checked, %u differ; %u of the bit 6 case checked, %u differ\n", all, checked,
-                   bad, checked6, bad6);
+            rt_log("[verify] tower remap: %u calls, %u of the 0x20c case checked, %u differ; %u of the bit 6 case checked, %u differ; %u of the bit 0 case checked, %u differ\n",
+                   all, checked, bad, checked6, bad6, checkedw, badw);
             for (int i = 0; i < N && cnt[i]; i++)
                 rt_log("[tower] remap flags %#x: %u calls\n", key[i], cnt[i]);
         }
@@ -1183,6 +1357,15 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
         }
         return;
     }
+    if (wrap) {
+        remap_wrap(c, gm_);
+        if (g_ts_on > 0) {
+            g_ts[TS_OTHER]++;
+            g_ts[TS_OTHER_I] += v3k_icount() - ti;
+            ts_k(ts_fl, fl, v3k_icount() - ti);
+        }
+        return;
+    }
     if (!common) {
         f_721200_orig(c);
         if (g_ts_on > 0) {
@@ -1192,34 +1375,7 @@ void nat__ZN16TowerScrollingBg22ApplyPositionRemappingEffP13GameComponentP18Towe
         }
         return;
     }
-    const uint64_t sp = c->sp - 0xc0;
-    const int32_t side = remap_side(gm_, O, ldf(lp(C + 16) + 220));
-    uint64_t x0, x1 = c->x[1];
-    rt_st32(GP(C + 348), (uint32_t)side);
-    x0 = rt_ld64(GP(C + 176));
-    if (x0) {
-        c->x[0] = x0;
-        c->x[1] = 0x9e39a155e35e877eull;
-        remap_call(c, sp, lp(lp(x0) + 24), 0);
-        x0 = c->x[0];
-        x1 = c->x[1];
-        const uint32_t a = lp(C + 176);
-        if ((uint32_t)x0 != 0 && a) {
-            rt_st32(GP(a + 488), (uint32_t)side);
-            rt_st32(GP(lp(a + 248) + 60), (uint32_t)side);
-        }
-    }
-    const uint32_t f2 = rt_ld32(GP(F));
-    if ((f2 & 0x22) == 2) {
-        rt_st32(GP(F), f2 | 0x20);
-        c->x[0] = C;
-        c->x[1] = rt_ld64(GP(O + 376));
-        remap_call(c, sp, lp(lp(C) + 152), 1);
-        x0 = c->x[0];
-        x1 = c->x[1];
-    }
-    c->x[0] = x0;
-    c->x[1] = x1;
+    remap_common(c, gm_, O, C, F, ldf(lp(C + 16) + 220));
     if (g_ts_on > 0) {
         g_ts[TS_COMMON]++;
         g_ts[TS_COMMON_I] += v3k_icount() - ti;
