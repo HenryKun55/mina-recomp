@@ -56,7 +56,6 @@ def main():
             refs[name] = subprocess.run(["magick", p, "-depth", "8", "gray:-"], capture_output=True).stdout
     start = time.time()
     nopic = 0
-    near = 0
     while time.time() - start < limit:
         if not subprocess.run([V3PID], capture_output=True).stdout.strip():
             print("no Vita3K running", file=sys.stderr)
@@ -95,20 +94,27 @@ def main():
         if until and state == until:
             print("%s after %d s" % (until, time.time() - start))
             return 0
+        if until == "title":
+            # Only looked at, never pressed, until the screen asked for is seen (under 15 from its
+            # reference): on 2026-12-17/18 a title still fading in (25-33 from its reference, the
+            # machine loaded) took the blind "x, start" of an unknown screen, which chose the
+            # title's first item: a new game (name, profile, its intro) or the save's game, the
+            # pause menu open; the climb then stood there with no warp. The title comes by itself
+            # (7-25 s after the boot); a screen not known is kept and the run ends at the timeout.
+            if not state:
+                shutil.copyfile(TMP, TMP[:-4] + "-other.png")
+            time.sleep(1)
+            continue
         if state:
             subprocess.run([VKEY, ""] + ACTIONS[state])
-        elif until and best == until and dist < 25 and near < 15:
-            # The screen asked for, not settled yet (the title fades in: 20-23 from its reference
-            # at 9-22 s). The blind "x, start" of an unknown screen pressed there started a new
-            # game (name, profile, its intro): no title, and on 2026-12-17 three climbs of four
-            # stood 240 s on the intro (25.3 from every reference) with no [play] and no warp.
-            near += 1
-            time.sleep(2)
-            continue
         else:
             # (the last screen known as none of the references, kept: a boot stuck on one shows it)
             shutil.copyfile(TMP, TMP[:-4] + "-other.png")
             subprocess.run([VKEY, "", "x", "wait:0.5", "enter:3", "wait:2"])
+    if until == "title":
+        print("ABORT: no %s screen seen in %d s (no key sent; the last unknown screen: %s)" %
+              (until, limit, TMP[:-4] + "-other.png"), file=sys.stderr)
+        return 3
     print("no gameplay after %d s" % limit, file=sys.stderr)
     return 1
 
